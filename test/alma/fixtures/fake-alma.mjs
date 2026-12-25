@@ -74,11 +74,60 @@ export async function startFakeAlma(options = {}) {
     sendSnapshot: options.sendSnapshot !== false,
     threadOverrides: options.threadOverrides ?? null,
     resolveWorkspace: options.resolveWorkspace ?? null,
+    models: options.models ?? [],
+    messagesForThread: options.messagesForThread ?? null,
+    branchOverrides: options.branchOverrides ?? null,
     runStatus: new Map(),
     holds: new Map(),
   };
+  const messages = [];
   let workspaceSeq = 0;
   let threadSeq = 0;
+  let messageSeq = 0;
+
+  function nextThreadId() {
+    let id;
+    do {
+      id = 'thread-' + ++threadSeq;
+    } while (threads.some((t) => t.id === id));
+    return id;
+  }
+
+  function getOrCreateWorkspace(target) {
+    if (typeof state.resolveWorkspace === 'function') return state.resolveWorkspace(target);
+    let workspace = workspaces.get(target);
+    if (!workspace) {
+      workspace = { id: 'ws-' + ++workspaceSeq, path: target, name: path.basename(target) || target, isTemporary: false, showInList: false };
+      workspaces.set(target, workspace);
+    }
+    return workspace;
+  }
+
+  function ensureRunStatus(thread) {
+    if (!state.runStatus.has(thread.id)) {
+      state.runStatus.set(thread.id, {
+        id: thread.id,
+        title: thread.title,
+        busy: false,
+        reasons: [],
+        state: 'idle',
+        activity: { generating: false, sending: 0, queuedSteers: 0, pendingResumes: 0, backgroundShells: 0, backgroundTasks: 0, goalRunning: false },
+      });
+    }
+  }
+
+  function activeMessagesFor(thread) {
+    const list = messages.filter((m) => m.threadId === thread.id);
+    const pathIds = thread.metadata && Array.isArray(thread.metadata.activePath) ? thread.metadata.activePath.filter((x) => typeof x === 'string') : null;
+    if (pathIds && pathIds.length > 0) {
+      const byId = new Map(list.map((m) => [m.id, m]));
+      return pathIds.map((id) => byId.get(id)).filter(Boolean);
+    }
+    return list
+      .filter((m) => !m.parentToolCallId)
+      .slice()
+      .sort((a, b) => String(a.timestamp).localeCompare(String(b.timestamp)) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  }
 
   function createConnection(socket) {
     let buffer = Buffer.alloc(0);
@@ -181,7 +230,7 @@ export async function startFakeAlma(options = {}) {
         body = raw;
       }
     }
-    const record = { method: req.method, path: url.pathname, body, headers: req.headers };
+    const record = { method: req.method, path: url.pathname, url: req.url ?? '', query: Object.fromEntries(url.searchParams), body, headers: req.headers };
     requests.push(record);
     const key = req.method + ' ' + url.pathname;
     const holds = state.holds.get(key);
@@ -213,16 +262,7 @@ export async function startFakeAlma(options = {}) {
         res.end(JSON.stringify({ error: 'path is required' }));
         return;
       }
-      let workspace;
-      if (typeof state.resolveWorkspace === 'function') {
-        workspace = state.resolveWorkspace(target);
-      } else {
-        workspace = workspaces.get(target);
-        if (!workspace) {
-          workspace = { id: 'ws-' + ++workspaceSeq, path: target, name: path.basename(target) || target, isTemporary: false, showInList: false };
-          workspaces.set(target, workspace);
-        }
-      }
+      const workspace = getOrCreateWorkspace(target);
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify(workspace));
       return;
@@ -234,11 +274,13 @@ export async function startFakeAlma(options = {}) {
         return;
       }
       const thread = {
-        id: 'thread-' + ++threadSeq,
+        id: nextThreadId(),
         title: body.title,
         workspaceId: typeof body.workspaceId === 'string' ? body.workspaceId : null,
         model: null,
+        reasoningEffort: null,
         isGenerating: false,
+        metadata: {},
         createdAt: '2026-01-01T00:00:00.000Z',
         updatedAt: '2026-01-01T00:00:00.000Z',
       };
@@ -256,7 +298,126 @@ export async function startFakeAlma(options = {}) {
       res.end(JSON.stringify(thread));
       return;
     }
+    if (req.method === 'GET' && url.pathname === '/api/models') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ data: state.models }));
+      return;
+    }
+    if (req.method === 'GET' && url.pathname === '/api/threads') {
+      const idsParam = url.searchParams.get('ids');
+      if (!idsParam) {
+        res.writeHead(404, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Not found' }));
+        return;
+      }
+      const ids = idsParam.split(',').filter(Boolean);
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(threads.filter((t) => ids.includes(t.id))));
+      return;
+    }
+    if (req.method === 'PUT') {
+      const threadMatch = /^\/api\/threads\/([^/]+)$/.exec(url.pathname);
+      if (threadMatch) {
+        const id = decodeURIComponent(threadMatch[1]);
+        const thread = threads.find((t) => t.id === id);
+        if (!thread) {
+          res.writeHead(404, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Thread not found' }));
+          return;
+        }
+        const updates = body && typeof body === 'object' ? body : {};
+        const metadata = updates.metadata && typeof updates.metadata === 'object' && !Array.isArray(updates.metadata) ? { ...updates.metadata } : null;
+        if (typeof updates.title === 'string' && updates.title.trim() && thread.title !== updates.title) {
+          thread.title = updates.title;
+          if (metadata) metadata.titleByUser = true;
+          else thread.metadata = { ...(thread.metadata || {}), titleByUser: true };
+        }
+        if (metadata) thread.metadata = { ...(thread.metadata || {}), ...metadata };
+        for (const key of ['model', 'reasoningEffort', 'isGenerating']) {
+          if (updates[key] !== undefined) thread[key] = updates[key];
+        }
+        if (updates.skipUpdatedAt !== true) thread.updatedAt = '2026-01-02T00:00:00.000Z';
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(thread));
+        return;
+      }
+    }
+    if (req.method === 'POST') {
+      const branchMatch = /^\/api\/threads\/([^/]+)\/branch$/.exec(url.pathname);
+      if (branchMatch) {
+        const sourceId = decodeURIComponent(branchMatch[1]);
+        const source = threads.find((t) => t.id === sourceId);
+        if (!source) {
+          res.writeHead(404, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Source thread not found' }));
+          return;
+        }
+        if (!body || typeof body.targetMessageId !== 'string' || !body.targetMessageId) {
+          res.writeHead(400, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: 'targetMessageId is required' }));
+          return;
+        }
+        const active = activeMessagesFor(source);
+        const targetIndex = active.findIndex((m) => m.id === body.targetMessageId);
+        if (targetIndex === -1) {
+          res.writeHead(404, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Target message not found in source thread' }));
+          return;
+        }
+        const newThread = {
+          id: nextThreadId(),
+          title: typeof body.title === 'string' && body.title ? body.title : 'Branch of ' + source.title,
+          workspaceId: source.workspaceId ?? null,
+          model: source.model ?? null,
+          reasoningEffort: source.reasoningEffort ?? null,
+          isGenerating: false,
+          metadata: { branchOf: source.id },
+          createdAt: '2026-01-01T00:00:00.000Z',
+          updatedAt: '2026-01-01T00:00:00.000Z',
+        };
+        if (state.branchOverrides && typeof state.branchOverrides === 'object') Object.assign(newThread, state.branchOverrides);
+        const copied = [];
+        for (let index = 0; index <= targetIndex; index++) {
+          const old = active[index];
+          const id = newThread.id + '--m' + (index + 1);
+          const record = {
+            id,
+            threadId: newThread.id,
+            message: { ...(old.message || {}), id, role: old.message?.role ?? 'assistant', parts: structuredClone(old.message?.parts ?? []) },
+            timestamp: old.timestamp,
+            metadata: structuredClone(old.metadata || {}),
+            createdAt: old.createdAt,
+            updatedAt: old.updatedAt,
+          };
+          if (old.parentToolCallId) record.parentToolCallId = old.parentToolCallId;
+          copied.push(record);
+          messages.push(record);
+        }
+        newThread.metadata.activePath = copied.map((m) => m.id);
+        threads.push(newThread);
+        ensureRunStatus(newThread);
+        res.writeHead(201, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ...newThread, messages: copied }));
+        return;
+      }
+    }
     if (req.method === 'GET') {
+      const messagesMatch = /^\/api\/threads\/([^/]+)\/messages$/.exec(url.pathname);
+      if (messagesMatch) {
+        const id = decodeURIComponent(messagesMatch[1]);
+        if (typeof state.messagesForThread === 'function') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify(state.messagesForThread(id, messages)));
+          return;
+        }
+        const list = messages
+          .filter((m) => m.threadId === id)
+          .slice()
+          .sort((a, b) => String(a.timestamp).localeCompare(String(b.timestamp)) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(list));
+        return;
+      }
       const runStatusMatch = /^\/api\/threads\/([^/]+)\/run-status$/.exec(url.pathname);
       if (runStatusMatch) {
         const id = decodeURIComponent(runStatusMatch[1]);
@@ -372,6 +533,40 @@ export async function startFakeAlma(options = {}) {
     };
   }
 
+  function addMessage(threadId, opts = {}) {
+    const id = typeof opts.id === 'string' && opts.id ? opts.id : 'msg-' + ++messageSeq;
+    const timestamp = typeof opts.timestamp === 'string' ? opts.timestamp : new Date(Date.UTC(2026, 0, 1, 0, 0, 0) + messageSeq * 1000).toISOString();
+    const record = {
+      id,
+      threadId,
+      message: { id, role: opts.role ?? 'assistant', parts: Array.isArray(opts.parts) ? opts.parts : [] },
+      timestamp,
+      metadata: opts.metadata ?? {},
+      createdAt: timestamp,
+      updatedAt: timestamp,
+    };
+    if (opts.parentToolCallId) record.parentToolCallId = opts.parentToolCallId;
+    messages.push(record);
+    return record;
+  }
+
+  function seedThread(opts = {}) {
+    const thread = {
+      id: typeof opts.id === 'string' && opts.id ? opts.id : nextThreadId(),
+      title: typeof opts.title === 'string' ? opts.title : 'Seeded thread',
+      workspaceId: opts.workspaceId ?? null,
+      model: opts.model ?? null,
+      reasoningEffort: opts.reasoningEffort ?? null,
+      isGenerating: opts.isGenerating === true,
+      metadata: opts.metadata && typeof opts.metadata === 'object' ? opts.metadata : {},
+      createdAt: opts.createdAt ?? '2026-01-01T00:00:00.000Z',
+      updatedAt: opts.updatedAt ?? '2026-01-01T00:00:00.000Z',
+    };
+    threads.push(thread);
+    ensureRunStatus(thread);
+    return thread;
+  }
+
   async function close() {
     for (const conn of sockets) conn.drop();
     sockets.clear();
@@ -387,12 +582,16 @@ export async function startFakeAlma(options = {}) {
     requests,
     frames,
     threads,
+    messages,
     sockets,
     state,
     waitFor,
     close,
     setThreadStatus,
     hold,
+    addMessage,
+    seedThread,
+    ensureWorkspace: getOrCreateWorkspace,
     broadcast(frame) {
       for (const conn of sockets) conn.send(frame);
     },
@@ -475,6 +674,26 @@ export function generationErrorFrame(threadId, error) {
 
 export function generationStoppedFrame(threadId, extra = {}) {
   return { type: 'generation_stopped', data: { threadId, ...extra } };
+}
+
+export function titleGeneratedFrame(threadId, title) {
+  return { type: 'title_generated', data: { id: threadId, title, isGeneratingTitle: false } };
+}
+
+export function todoUpdateFrame(threadId, todos) {
+  return { type: 'todo_update', data: { threadId, todos } };
+}
+
+export function subagentMessageAddedFrame(context, message) {
+  return { type: 'subagent_message_added', data: { context, message } };
+}
+
+export function subagentMessageDeltaFrame(context, deltas) {
+  return { type: 'subagent_message_delta', data: { context, deltas } };
+}
+
+export function subagentMessageCompletedFrame(context, finalMessage) {
+  return { type: 'subagent_message_completed', data: { context, finalMessage } };
 }
 
 export function assertOnlyAllowedRequests(requests, server) {
