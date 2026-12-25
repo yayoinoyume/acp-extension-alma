@@ -112,9 +112,14 @@ export function createAlmaSession(options = {}) {
     if (typeof text !== 'string' || text.length === 0) return;
     if (kind === 'reasoning') {
       pushUpdate(turn, { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text }, messageId });
-    } else {
-      pushUpdate(turn, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text }, messageId });
+      return;
     }
+    const update = { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text }, messageId };
+    if (!turn.turnIdEmitted) {
+      update._meta = { lody: { turnId: messageId } };
+      turn.turnIdEmitted = true;
+    }
+    pushUpdate(turn, update);
   }
 
   function appendStreamText(turn, messageId, kind, text) {

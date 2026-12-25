@@ -10,10 +10,14 @@ acp-extension-alma / alma-acp 使用说明
 
 一、环境要求
 ------------
+连接器自身：
 - Node.js >= 22.19（本次验证环境：Node.js 26.13.1、npm 11.20.0、Git 2.56.0）。
-- 本机 Alma 服务，参考版本 v0.4.3056，监听回环 HTTP 地址，默认 http://127.0.0.1:23001。
+- 运行时不依赖任何第三方 npm 包；连接器不会安装、启动或修改 Alma，也不读取 Alma 的配置文件。
+
+实际对话另外需要（与连接器是否部署无关）：
+- 本机已有一个正在运行的 Alma，参考版本 v0.4.3056，监听回环 HTTP 地址，默认 http://127.0.0.1:23001。
+  没有在跑的 Alma 时，只有 --check 与进程启动可用，发送消息会失败。
 - 仅支持 http + 回环地址（127.0.0.0/8、localhost、::1）；拒绝非回环、带凭据、带路径或重定向的地址。
-- 运行时不依赖任何第三方 npm 包，也不需要安装 Alma 或修改其设置。
 
 二、源码启动
 ------------
@@ -134,13 +138,20 @@ Lody 的自定义 ACP 命令按 POSIX 风格分词后直接启动 argv，不经�
 - session/load：按 activePath 回放用户/助手文本、图片、推理和工具调用；
   不重放用量、不重计 usage；空 activePath 不回放废弃分支。
 - session/resume：恢复会话但不回放历史。
-- session/fork：支持普通分支（默认最后一条活动消息）和可证实的 turnId 定位
-  （turnId 为 Alma 助手消息 ID）；未知 turnId 明确拒绝，不会悄然改为最后一条。
+- session/fork：支持普通分支（默认最后一条活动消息）和可证实的 turnId 定位。
+  每轮第一段助手文本更新带 _meta.lody.turnId，值为本轮真实的 Alma 助手消息 ID；
+  Lody 记为 acpTurnId 并在编辑重发或分支时回传。定位只接受当前线程 activePath 上的
+  助手消息 ID：用户消息、子代理消息、未知或废弃分支的 ID 一律拒绝，不会悄然改为最后一条。
+  某一轮若只有推理或工具、没有任何助手文本，就不会发出 turnId；此时回传的定位 ID
+  会被拒绝，请改用普通分支。
 - session/set_title：活动会话走 session.setTitle；未打开或已关闭的列表项走
   backend.setTitle，经私有索引校验端点、记录、线程、工作区和路径归属后，
   用 PUT /api/threads/<threadId> 修改标题；无效记录不会创建隐藏工作区。
-- session/archive / session/unarchive：只修改本连接器拥有线程的 metadata.gtdStatus，
-  可恢复原状态；不会级联修改其他线程。
+- session/archive / session/unarchive：只对归属校验通过的线程修改 metadata.gtdStatus，
+  写入后用 GET /api/threads?ids= 复核实际状态，未生效即报错，不谎报成功。
+  参与 Lead 结构的线程（metadata.leadParentId 或已有 leadStatusCascade 记录）直接拒绝、不写入。
+  限制：Alma 自身在父线程状态变为 archived 时会级联其 Lead 子线程，而子线程无法在不读取
+  全库的前提下枚举；因此本连接器不声明“归档绝对不影响其他线程”，也不建议用它归档 Lead 父线程。
 - 模型与推理档位：从 GET /api/models 读取，经 configOptions 和
   session/set_config_option 切换，下一轮 generate_response 携带 model / reasoningEffort。
 - Lody 扩展：_lody/session/usage_update（多模型累计 modelUsage、delta、
@@ -164,6 +175,8 @@ Lody 的自定义 ACP 命令按 POSIX 风格分词后直接启动 argv，不经�
   不把全局工具注册当作会话隔离。
 - 不让模型回复自动执行命令；工具只能由显式 /tool 命令触发并逐次确认。
 - 不读取或修改非本连接器创建的线程；不直接访问 Alma 数据库或迁移。
+- 无法阻止 Alma 对 Lead 父线程的归档级联（枚举子线程需要全库读取）；只拒绝已知
+  参与 Lead 结构的子线程写入，并复核自己的写入是否生效。
 - 不发布 npm 包、不部署、不合并生产分支。
 - 未在真实 Lody 界面或真实 Alma 上做端到端联调（本机未安装 Alma 可执行文件）；
   已做的是真实命令入口 + 协议层 + Alma 后端 + 受控回环 HTTP/WebSocket 服务，
@@ -202,5 +215,6 @@ npm run verify 会串行运行 ACP、Alma、集成测试，并执行 scripts/ver
 - 本连接器只面向本机 Alma 回环 HTTP/WebSocket API，接口参考 Alma v0.4.3056。
 - 真实 Alma 的线程归属依赖私有记录；不要在多个状态目录间复制记录，也不要伪造记录。
 - 标题、fork、归档、用量等行为只在对应 Alma API 与私有记录校验通过时生效。
+- 归档的 Lead 级联边界见第七节：连接器只能识别子线程一侧，父线程一侧的级联属于 Alma 自身行为。
 - 默认状态目录只用于正常运行；自动化测试、验证和排查请始终显式传入隔离的 --state-dir。
 - 不要用本适配器修改 Alma 全局设置、登录凭据或计费配置。

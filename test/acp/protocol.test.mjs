@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { PassThrough, Writable } from "node:stream";
 import { serveAcp } from "../../src/acp/index.mjs";
 import { createFakeSession } from "./fixtures/fake-session.mjs";
+import { createUpdateFilter } from "../../src/acp/updates.mjs";
 import {
   spawnAdapter,
   makeStdioServer,
@@ -346,4 +347,20 @@ test("session prompt exceptions become safe protocol errors and keep the session
   } finally {
     await client.dispose();
   }
+});
+
+test("chunk metadata forwards a bounded turnId only on agent text chunks", () => {
+  const filter = createUpdateFilter({
+    clientCapabilities: { plan: false, booleanConfigOptions: false, notices: false, compaction: false, subagents: false, promptSuggestions: false, subagentEvents: true },
+  });
+  const base = { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "hi" }, messageId: "m1" };
+  assert.deepEqual(filter({ ...base, _meta: { lody: { turnId: "m1" } } })._meta, { lody: { turnId: "m1" } });
+  assert.deepEqual(filter({ ...base, _meta: { lody: { turnId: "m1", titleSource: "generated", extra: 1 } } })._meta, { lody: { turnId: "m1" } });
+  for (const bad of [5, "", "x".repeat(513), { id: "m1" }, ["m1"], null]) {
+    assert.equal(filter({ ...base, _meta: { lody: { turnId: bad } } })._meta, undefined);
+  }
+  assert.equal(filter({ ...base, _meta: { other: { turnId: "m1" } } })._meta, undefined);
+  assert.equal(filter({ ...base, _meta: "m1" })._meta, undefined);
+  assert.equal(filter({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "t" }, _meta: { lody: { turnId: "m1" } } })._meta, undefined);
+  assert.equal(filter({ sessionUpdate: "user_message_chunk", content: { type: "text", text: "u" }, _meta: { lody: { turnId: "m1" } } })._meta, undefined);
 });

@@ -129,16 +129,21 @@ function normalizeLocations(list) {
 }
 
 const TITLE_SOURCES = new Set(["explicit", "generated", "fallback", "unset"]);
+const MAX_TURN_ID_CHARS = 512;
+const CHUNK_META_KEYS = new Set(["turnId"]);
+const TITLE_META_KEYS = new Set(["titleSource"]);
 
-function normalizeMeta(meta) {
+function normalizeMeta(meta, allowed) {
   if (meta === undefined || meta === null) return undefined;
   if (!isPlainObject(meta)) return undefined;
   const keys = Object.keys(meta);
   if (keys.length !== 1 || keys[0] !== "lody") return undefined;
   const lody = meta.lody;
   if (!isPlainObject(lody)) return undefined;
-  if (typeof lody.titleSource === "string" && TITLE_SOURCES.has(lody.titleSource)) return { lody: { titleSource: lody.titleSource } };
-  return undefined;
+  const out = {};
+  if (allowed.has("titleSource") && typeof lody.titleSource === "string" && TITLE_SOURCES.has(lody.titleSource)) out.titleSource = lody.titleSource;
+  if (allowed.has("turnId") && typeof lody.turnId === "string" && lody.turnId.length > 0 && lody.turnId.length <= MAX_TURN_ID_CHARS) out.turnId = lody.turnId;
+  return Object.keys(out).length > 0 ? { lody: out } : undefined;
 }
 
 function chunkUpdate(update, kind) {
@@ -146,6 +151,10 @@ function chunkUpdate(update, kind) {
   if (!content) return null;
   const out = { sessionUpdate: kind, content };
   if (typeof update.messageId === "string") out.messageId = update.messageId;
+  if (kind === "agent_message_chunk") {
+    const meta = normalizeMeta(update._meta, CHUNK_META_KEYS);
+    if (meta) out._meta = meta;
+  }
   return out;
 }
 
@@ -263,7 +272,7 @@ export function createUpdateFilter(options) {
           if (!stringOrNull(raw.updatedAt)) return null;
           out.updatedAt = raw.updatedAt;
         }
-        const meta = normalizeMeta(raw._meta);
+        const meta = normalizeMeta(raw._meta, TITLE_META_KEYS);
         if (meta) out._meta = meta;
         return out;
       }

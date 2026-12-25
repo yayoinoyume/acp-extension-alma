@@ -556,6 +556,11 @@ function buildReplay(thread, messages) {
   return updates;
 }
 
+function threadGtdStatus(thread) {
+  const meta = isPlainObject(thread && thread.metadata) ? thread.metadata : {};
+  return typeof meta.gtdStatus === 'string' && meta.gtdStatus ? meta.gtdStatus : 'inbox';
+}
+
 async function verifyOwnership({ record, cwd, endpoint, baseUrl, timeouts, signal, needMessages, rejectBusy }) {
   checkAbort(signal);
   if (!record || record.endpoint !== endpoint) throw almaError('Alma session was not found', 'ALMA_NOT_FOUND');
@@ -728,7 +733,12 @@ export function createAlmaBackend(options = {}) {
       const activeMessages = getActiveMessages(verifiedSource.thread, verifiedSource.messages);
       let forkTarget;
       if (args.turnId !== undefined) {
-        const target = activeMessages.find((message) => message.id === args.turnId || (isPlainObject(message.message) && message.message.id === args.turnId));
+        const target = activeMessages.find(
+          (message) =>
+            isPlainObject(message.message) &&
+            message.message.role === 'assistant' &&
+            (message.id === args.turnId || message.message.id === args.turnId)
+        );
         if (!target) throw almaError('Fork turn was not found in the source session history', 'ALMA_INVALID_PARAMS');
         forkTarget = target.id;
       } else {
@@ -1017,27 +1027,38 @@ export function createAlmaBackend(options = {}) {
       rejectBusy: false,
     });
     const meta = isPlainObject(verified.thread.metadata) ? verified.thread.metadata : {};
-    const status = typeof meta.gtdStatus === 'string' && meta.gtdStatus ? meta.gtdStatus : 'inbox';
-    if (args.archived) {
-      if (status === 'archived') return {};
-      await requestJson(
-        baseUrl,
-        'PUT',
-        '/api/threads/' + encodeURIComponent(record.threadId),
-        { metadata: { gtdStatus: 'archived', archivedFrom: status }, skipUpdatedAt: true },
-        { timeoutMs: timeouts.requestMs, signal }
-      );
-      return {};
+    if ((typeof meta.leadParentId === 'string' && meta.leadParentId) || isPlainObject(meta.leadStatusCascade)) {
+      throw almaError('Alma thread belongs to a Lead structure; refusing to change its status', 'ALMA_LEAD_LINKED');
     }
-    if (status !== 'archived') return {};
+    const status = threadGtdStatus(verified.thread);
+    if (args.archived && status === 'archived') return {};
+    if (!args.archived && status !== 'archived') return {};
     const restore = typeof meta.archivedFrom === 'string' && meta.archivedFrom && meta.archivedFrom !== 'archived' ? meta.archivedFrom : 'inbox';
+    const target = args.archived ? 'archived' : restore;
     await requestJson(
       baseUrl,
       'PUT',
       '/api/threads/' + encodeURIComponent(record.threadId),
-      { metadata: { gtdStatus: restore, archivedFrom: null }, skipUpdatedAt: true },
+      args.archived
+        ? { metadata: { gtdStatus: 'archived', archivedFrom: status }, skipUpdatedAt: true }
+        : { metadata: { gtdStatus: restore, archivedFrom: null }, skipUpdatedAt: true },
       { timeoutMs: timeouts.requestMs, signal }
     );
+    checkAbort(signal);
+    const confirmed = await requestJson(
+      baseUrl,
+      'GET',
+      '/api/threads?ids=' + encodeURIComponent(record.threadId),
+      undefined,
+      { timeoutMs: timeouts.requestMs, signal }
+    );
+    checkAbort(signal);
+    if (!Array.isArray(confirmed) || confirmed.length !== 1 || !isPlainObject(confirmed[0]) || confirmed[0].id !== record.threadId || confirmed[0].workspaceId !== record.workspaceId) {
+      throw almaError('Alma did not confirm the thread status change', 'ALMA_BAD_RESPONSE');
+    }
+    if (threadGtdStatus(confirmed[0]) !== target) {
+      throw almaError('Alma did not apply the thread status change', 'ALMA_THREAD_STATE');
+    }
     return {};
   }
 

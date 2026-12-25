@@ -659,32 +659,49 @@ test("fork uses a proven assistant message id and rejects unknown positioning wi
   const server = await startFakeAlma({ models: MODELS });
   t.after(() => server.close());
   let turn = 0;
-  const mids = [];
   server.onGenerate = (frame, conn) => {
     turn += 1;
     const mid = frame.data.threadId + "--a" + turn;
-    mids.push(mid);
     simpleTurn(server, conn, frame, { mid, chunks: ["reply" + turn] });
   };
   const client = spawnAlmaAcp({ cwd, env: isolatedEnv(work), args: ["--port", String(server.port), "--state-dir", stateDir] });
   t.after(() => client.dispose());
   await initialize(client, 2);
   const session = await client.request("session/new", { cwd, mcpServers: [] });
+  const turnIds = [];
+  const collectTurnIds = (from) => {
+    for (const msg of client.messages.slice(from)) {
+      if (msg.method !== "session/update" || !msg.params || msg.params.sessionId !== session.sessionId) continue;
+      const update = msg.params.update;
+      const value = update && update._meta && update._meta.lody ? update._meta.lody.turnId : undefined;
+      if (typeof value === "string" && value.length > 0 && !turnIds.includes(value)) turnIds.push(value);
+    }
+  };
+  const markOne = client.messages.length;
   await client.request("session/prompt", { sessionId: session.sessionId, prompt: [{ type: "text", text: "one" }] }, { timeoutMs: 10000 });
+  collectTurnIds(markOne);
+  const markTwo = client.messages.length;
   await client.request("session/prompt", { sessionId: session.sessionId, prompt: [{ type: "text", text: "two" }] }, { timeoutMs: 10000 });
+  collectTurnIds(markTwo);
   const threadId = "thread-1";
   assert.equal(server.messages.filter((m) => m.threadId === threadId).length, 4);
+  const assistantIds = server.messages.filter((m) => m.threadId === threadId && m.message.role === "assistant").map((m) => m.id);
+  assert.equal(assistantIds.length, 2);
+  assert.deepEqual(turnIds, assistantIds);
+  assert.notEqual(turnIds[0], turnIds[1]);
+  const userId = server.messages.find((m) => m.threadId === threadId && m.message.role === "user").id;
   const branchRequests = () => server.requests.filter((r) => r.method === "POST" && r.path === "/api/threads/" + threadId + "/branch");
   const fork1 = await client.request("session/fork", {
     sessionId: session.sessionId,
     cwd,
     mcpServers: [],
-    _meta: { lody: { forkAtTurn: { version: 1, turnId: mids[0] } } },
+    _meta: { lody: { forkAtTurn: { version: 1, turnId: turnIds[0] } } },
   });
   assert.equal(typeof fork1.sessionId, "string");
   assert.notEqual(fork1.sessionId, session.sessionId);
   assert.equal(branchRequests().length, 1);
-  assert.deepEqual(branchRequests()[0].body, { targetMessageId: mids[0] });
+  assert.deepEqual(branchRequests()[0].body, { targetMessageId: assistantIds[0] });
+  assert.equal(turnIds[0], assistantIds[0]);
   const branchThread = server.threads[server.threads.length - 1];
   assert.equal(branchThread.metadata.branchOf, threadId);
   assert.equal(server.messages.filter((m) => m.threadId === branchThread.id).length, 2);
@@ -696,20 +713,24 @@ test("fork uses a proven assistant message id and rejects unknown positioning wi
   assert.ok(updatesSince(client, forkBefore, fork1.sessionId).some((u) => u.sessionUpdate === "agent_message_chunk"));
   const fork2 = await client.request("session/fork", { sessionId: session.sessionId, cwd, mcpServers: [] });
   assert.equal(branchRequests().length, 2);
-  assert.deepEqual(branchRequests()[1].body, { targetMessageId: mids[1] });
+  assert.deepEqual(branchRequests()[1].body, { targetMessageId: assistantIds[1] });
   const branchThread2 = server.threads[server.threads.length - 1];
   assert.equal(server.messages.filter((m) => m.threadId === branchThread2.id).length, 4);
+  server.addMessage(threadId, { id: "sub-1", role: "assistant", parts: [], parentToolCallId: "call-1" });
   const recordsBeforeInvalid = (await fs.readdir(stateDir)).length;
-  await assert.rejects(
-    () =>
-      client.request("session/fork", {
-        sessionId: session.sessionId,
-        cwd,
-        mcpServers: [],
-        _meta: { lody: { forkAtTurn: { version: 1, turnId: "missing-id" } } },
-      }),
-    (err) => err.rpcError && err.rpcError.code === -32602
-  );
+  for (const badId of [userId, "sub-1", "missing-id"]) {
+    await assert.rejects(
+      () =>
+        client.request("session/fork", {
+          sessionId: session.sessionId,
+          cwd,
+          mcpServers: [],
+          _meta: { lody: { forkAtTurn: { version: 1, turnId: badId } } },
+        }),
+      (err) => err.rpcError && err.rpcError.code === -32602,
+      "fork must reject turn id " + badId
+    );
+  }
   assert.equal(branchRequests().length, 2);
   assert.equal((await fs.readdir(stateDir)).length, recordsBeforeInvalid);
   await assert.rejects(
@@ -719,7 +740,7 @@ test("fork uses a proven assistant message id and rejects unknown positioning wi
   assert.equal((await fs.readdir(stateDir)).length, 3);
 });
 
-test("archive only touches owned threads and ownership mismatches and empty activePath never leak foreign history", async (t) => {
+test("archive refuses Lead-linked threads and unverified writes while ownership mismatches and empty activePath never leak foreign history", async (t) => {
   const work = await makeWorkDir(t, "int-archive-");
   const stateDir = path.join(work, "state");
   const cwd = path.join(work, "cwd");
@@ -754,12 +775,26 @@ test("archive only touches owned threads and ownership mismatches and empty acti
   assert.equal(server.requests.some((r) => r.method === "DELETE"), false);
   const afterArchive = await client.request("session/prompt", { sessionId: session1.sessionId, prompt: [{ type: "text", text: "after-archive" }] }, { timeoutMs: 10000 });
   assert.equal(afterArchive.stopReason, "end_turn");
-  assert.equal(server.requests.filter((r) => r.method === "PUT" && r.path === "/api/threads/" + thread1).length, 1);
   const still = await client.request("session/prompt", { sessionId: session2.sessionId, prompt: [{ type: "text", text: "still" }] }, { timeoutMs: 10000 });
   assert.equal(still.stopReason, "end_turn");
   assert.deepEqual(await client.request("_lody/session/unarchive", { sessionId: session1.sessionId }), {});
   const unarchivePut = server.requests.filter((r) => r.method === "PUT" && r.path === "/api/threads/" + thread1).slice(-1)[0];
   assert.deepEqual(unarchivePut.body, { metadata: { gtdStatus: "inbox", archivedFrom: null }, skipUpdatedAt: true });
+  assert.equal(server.threads.find((item) => item.id === thread1).metadata.gtdStatus, "inbox");
+  const putsBeforeLeadLinked = server.requests.filter((r) => r.method === "PUT").length;
+  server.threads.find((item) => item.id === thread1).metadata.leadParentId = "lead-1";
+  await assert.rejects(
+    () => client.request("_lody/session/archive", { sessionId: session1.sessionId }),
+    (err) => err.rpcError && err.rpcError.code === -32603 && /Lead structure/i.test(err.rpcError.message)
+  );
+  assert.equal(server.requests.filter((r) => r.method === "PUT").length, putsBeforeLeadLinked);
+  delete server.threads.find((item) => item.id === thread1).metadata.leadParentId;
+  server.state.failures["PUT /api/threads/" + thread1] = { status: 200, error: "noop" };
+  await assert.rejects(
+    () => client.request("_lody/session/archive", { sessionId: session1.sessionId }),
+    (err) => err.rpcError && err.rpcError.code === -32603 && /status change/i.test(err.rpcError.message)
+  );
+  delete server.state.failures["PUT /api/threads/" + thread1];
   assert.equal(server.threads.find((item) => item.id === thread1).metadata.gtdStatus, "inbox");
   const putsBeforeUnknown = server.requests.filter((r) => r.method === "PUT").length;
   await assert.rejects(
@@ -779,7 +814,10 @@ test("archive only touches owned threads and ownership mismatches and empty acti
       threadId: thread2,
     })
   );
-  await assert.rejects(() => client.request("_lody/session/archive", { sessionId: "foreign-archive" }), (err) => err.rpcError && err.rpcError.code === -32002);
+  await assert.rejects(
+    () => client.request("_lody/session/archive", { sessionId: "foreign-archive" }),
+    (err) => err.rpcError && err.rpcError.code === -32002
+  );
   assert.equal(server.threads.find((item) => item.id === thread2).metadata.gtdStatus, undefined);
   assert.equal(server.requests.filter((r) => r.method === "PUT" && r.path === "/api/threads/" + thread2).length, 0);
   await client.request("session/close", { sessionId: session1.sessionId });
