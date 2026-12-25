@@ -27,7 +27,7 @@ test('generation_error rejects with a bounded single-line diagnostic message', a
     conn.send(generationErrorFrame(id, 'model said no\nwith newline ' + 'x'.repeat(500)));
     conn.send(threadGenerating(id, false));
   };
-  const session = createAlmaSession({ sessionId: 's-error', cwd: '/work/project', baseUrl: server.url });
+  const session = createAlmaSession({ sessionId: 's-error', cwd: '/work/project', baseUrl: server.url, timeouts: { idleMs: 2000, requestMs: 500 } });
   await assert.rejects(
     () => session.prompt({ text: 'hi', onUpdate: () => {} }),
     (err) => {
@@ -37,8 +37,9 @@ test('generation_error rejects with a bounded single-line diagnostic message', a
       return true;
     }
   );
+  assert.equal(server.requests.some((r) => r.path === '/api/threads/thread-1/run-status'), true);
   await server.waitFor(() => server.sockets.size === 0);
-  assertOnlyAllowedRequests(server.requests);
+  assertOnlyAllowedRequests(server.requests, server);
 });
 
 test('websocket disconnect mid-turn rejects once and never resends the message', async (t) => {
@@ -58,7 +59,7 @@ test('websocket disconnect mid-turn rejects once and never resends the message',
   });
   await assert.rejects(() => session.prompt({ text: 'hi', onUpdate: () => {} }), /closed|connection/i);
   assert.equal(server.frames.filter((f) => f.type === 'generate_response').length, 1);
-  assertOnlyAllowedRequests(server.requests);
+  assertOnlyAllowedRequests(server.requests, server);
 });
 
 test('state-only events do not count as success; the turn times out and stops its own thread', async (t) => {
@@ -89,7 +90,7 @@ test('state-only events do not count as success; the turn times out and stops it
   const stop = server.frames.find((f) => f.type === 'stop_generation');
   assert.deepEqual(stop.data, { threadId: 'thread-1' });
   await server.waitFor(() => server.sockets.size === 0);
-  assertOnlyAllowedRequests(server.requests);
+  assertOnlyAllowedRequests(server.requests, server);
 });
 
 test('server error frame and HTTP failures surface safe errors without further requests', async (t) => {
@@ -109,7 +110,7 @@ test('server error frame and HTTP failures surface safe errors without further r
   );
   assert.equal(httpServer.requests.filter((r) => r.path === '/api/threads').length, 0);
   assert.equal(httpServer.sockets.size, 0);
-  assertOnlyAllowedRequests(httpServer.requests);
+  assertOnlyAllowedRequests(httpServer.requests, httpServer);
 
   const frameServer = await startFakeAlma();
   t.after(() => frameServer.close());
@@ -118,7 +119,7 @@ test('server error frame and HTTP failures surface safe errors without further r
   };
   const sessionB = createAlmaSession({ sessionId: 's-frame', cwd: '/work/project', baseUrl: frameServer.url });
   await assert.rejects(() => sessionB.prompt({ text: 'hi' }), /Alma rejected the request: bad frame/);
-  assertOnlyAllowedRequests(frameServer.requests);
+  assertOnlyAllowedRequests(frameServer.requests, frameServer);
 });
 
 test('generation_stopped not caused by this client still ends the turn as cancelled', async (t) => {
@@ -131,8 +132,9 @@ test('generation_stopped not caused by this client still ends the turn as cancel
     conn.send(generationStoppedFrame(id));
     conn.send(threadGenerating(id, false));
   };
-  const session = createAlmaSession({ sessionId: 's-stopped', cwd: '/work/project', baseUrl: server.url });
+  const session = createAlmaSession({ sessionId: 's-stopped', cwd: '/work/project', baseUrl: server.url, timeouts: { idleMs: 2000, requestMs: 500 } });
   const result = await session.prompt({ text: 'hi', onUpdate: () => {} });
   assert.equal(result.stopReason, 'cancelled');
-  assertOnlyAllowedRequests(server.requests);
+  assert.equal(server.requests.some((r) => r.path === '/api/threads/thread-1/run-status'), true);
+  assertOnlyAllowedRequests(server.requests, server);
 });

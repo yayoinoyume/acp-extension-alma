@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import path from 'node:path';
 
 const DEFAULT_HOST = '127.0.0.1';
@@ -42,7 +43,12 @@ function resolveEndpoint(options) {
     if (typeof resolvedPort !== 'number' || !Number.isInteger(resolvedPort) || resolvedPort < 1 || resolvedPort > 65535) {
       throw almaError('Alma port must be an integer between 1 and 65535', 'ALMA_INVALID_ENDPOINT');
     }
-    parsed = new URL('http://' + formatHost(options.host === undefined ? DEFAULT_HOST : options.host) + ':' + resolvedPort);
+    const hostPart = formatHost(options.host === undefined ? DEFAULT_HOST : options.host);
+    try {
+      parsed = new URL('http://' + hostPart + ':' + resolvedPort);
+    } catch {
+      throw almaError('Alma endpoint is not a valid URL', 'ALMA_INVALID_ENDPOINT');
+    }
   }
   if (parsed.protocol !== 'http:') throw almaError('Alma endpoint must use http on a loopback address', 'ALMA_INVALID_ENDPOINT');
   if (parsed.username !== '' || parsed.password !== '') throw almaError('Alma endpoint must not include credentials', 'ALMA_INVALID_ENDPOINT');
@@ -127,9 +133,25 @@ async function requestJson(baseUrl, method, apiPath, body, opts) {
   }
 }
 
-function isSameOrInside(root, dir) {
-  const rel = path.relative(path.resolve(root), path.resolve(dir));
-  return rel === '' || (rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel));
+function gitTopLevel(dir) {
+  let current = path.resolve(dir);
+  for (;;) {
+    try {
+      if (existsSync(path.join(current, '.git'))) return current;
+    } catch {}
+    const parent = path.dirname(current);
+    if (parent === current) return null;
+    current = parent;
+  }
+}
+
+function workspacePathMatches(workspacePath, cwd) {
+  const workspaceResolved = path.resolve(workspacePath);
+  const cwdResolved = path.resolve(cwd);
+  if (workspaceResolved === cwdResolved) return true;
+  const rel = path.relative(workspaceResolved, cwdResolved);
+  if (rel === '' || rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) return false;
+  return gitTopLevel(cwdResolved) === workspaceResolved;
 }
 
 function toWebSocketUrl(baseUrl) {
@@ -210,6 +232,15 @@ function mapStopReason(reason) {
   return 'end_turn';
 }
 
+function isThreadGenerationIdle(status) {
+  if (!status || typeof status !== 'object') return false;
+  if (status.activity && typeof status.activity === 'object' && typeof status.activity.generating === 'boolean') {
+    return status.activity.generating === false;
+  }
+  if (typeof status.busy === 'boolean') return status.busy === false;
+  return false;
+}
+
 function mapToolStatus(state) {
   switch (state) {
     case 'input-streaming':
@@ -272,6 +303,7 @@ export function createAlmaSession(options = {}) {
 
   let workspaceId = null;
   let threadId = null;
+  let threadUncertain = false;
   let activeTurn = null;
   let closed = false;
   let closing = null;
@@ -414,6 +446,80 @@ export function createAlmaSession(options = {}) {
     }
   }
 
+  async function fetchThreadIdle(turn) {
+    const status = await requestJson(
+      baseUrl,
+      'GET',
+      '/api/threads/' + encodeURIComponent(threadId) + '/run-status',
+      undefined,
+      { timeoutMs: timeouts.requestMs, signal: turn.abort.signal }
+    );
+    return isThreadGenerationIdle(status);
+  }
+
+  function applyConfirmedTerminal(turn, candidate) {
+    if (!candidate || turn.settled) return;
+    if (turn.cancelRequested) {
+      turn.confirmedEnd = true;
+      finishTurn(turn, { stopReason: 'cancelled' });
+      return;
+    }
+    if (candidate.kind === 'completed') {
+      const stopReason = mapStopReason(candidate.data ? candidate.data.turnEndReason : undefined);
+      if (stopReason === undefined) {
+        turn.confirmedEnd = true;
+        finishTurn(turn, null, almaError('Alma ended the turn with an error', 'ALMA_TURN_ERROR'));
+        return;
+      }
+      turn.confirmedEnd = true;
+      finishTurn(turn, { stopReason });
+      return;
+    }
+    if (candidate.kind === 'error') {
+      const message = candidate.data && typeof candidate.data.error === 'string' ? sanitizeSnippet(candidate.data.error, 300) : 'unknown error';
+      turn.confirmedEnd = true;
+      finishTurn(turn, null, almaError('Alma turn failed: ' + message, 'ALMA_TURN_ERROR'));
+      return;
+    }
+    if (candidate.kind === 'stopped') {
+      turn.confirmedEnd = true;
+      finishTurn(turn, { stopReason: 'cancelled' });
+    }
+  }
+
+  function queueTerminalVerification(turn, candidate) {
+    if (turn.settled) return;
+    if (turn.terminalCheck) {
+      turn.pendingTerminal = candidate;
+      return;
+    }
+    turn.terminalCheck = true;
+    (async () => {
+      let idle = false;
+      let failure = null;
+      try {
+        idle = await fetchThreadIdle(turn);
+      } catch (err) {
+        failure = err;
+      }
+      turn.terminalCheck = false;
+      const queued = turn.pendingTerminal || candidate;
+      turn.pendingTerminal = null;
+      if (turn.settled) return;
+      if (failure) {
+        turn.confirmedEnd = false;
+        if (turn.cancelRequested) {
+          finishTurn(turn, { stopReason: 'cancelled' });
+          return;
+        }
+        finishTurn(turn, null, almaError('Could not verify Alma thread state: ' + sanitizeSnippet(failure && failure.message ? failure.message : String(failure)), 'ALMA_THREAD_STATE', failure));
+        return;
+      }
+      if (!idle) return;
+      applyConfirmedTerminal(turn, queued);
+    })();
+  }
+
   function armIdleTimer(turn) {
     if (turn.settled || turn.cancelRequested) return;
     clearTimeout(turn.idleTimer);
@@ -451,6 +557,7 @@ export function createAlmaSession(options = {}) {
       } catch {}
     }
     if (activeTurn === turn) activeTurn = null;
+    if (turn.sent) threadUncertain = !turn.confirmedEnd;
     (async () => {
       try {
         await turn.queue;
@@ -518,12 +625,26 @@ export function createAlmaSession(options = {}) {
     const frameThreadId = data && typeof data === 'object' ? (type === 'thread_generating' ? data.id : data.threadId) : undefined;
     if (frameThreadId !== threadId) return;
     if (turn.cancelRequested) {
-      const acked =
-        type === 'generation_stopped' ||
-        type === 'generation_completed' ||
-        type === 'generation_error' ||
-        (type === 'thread_generating' && data.isGenerating === false);
-      if (acked) finishTurn(turn, { stopReason: 'cancelled' });
+      if (type === 'generation_completed') {
+        const assistantId = data && typeof data.assistantMessageId === 'string' && data.assistantMessageId ? data.assistantMessageId : '';
+        if (assistantId) {
+          if (!turn.messageIds.has(assistantId)) return;
+          turn.confirmedEnd = true;
+          finishTurn(turn, { stopReason: 'cancelled' });
+          return;
+        }
+      }
+      const candidate =
+        type === 'generation_stopped'
+          ? { kind: 'stopped', data }
+          : type === 'generation_error'
+            ? { kind: 'error', data }
+            : type === 'generation_completed'
+              ? { kind: 'completed', data }
+              : type === 'thread_generating' && data.isGenerating === false
+                ? { kind: 'stopped', data }
+                : null;
+      if (candidate) queueTerminalVerification(turn, candidate);
       return;
     }
     armIdleTimer(turn);
@@ -564,23 +685,24 @@ export function createAlmaSession(options = {}) {
       return;
     }
     if (type === 'generation_completed') {
-      if (!turn.sawStart && turn.messageIds.size === 0) return;
-      const stopReason = mapStopReason(data.turnEndReason);
-      if (stopReason === undefined) {
-        finishTurn(turn, null, almaError('Alma ended the turn with an error', 'ALMA_TURN_ERROR'));
+      const assistantId = data && typeof data.assistantMessageId === 'string' && data.assistantMessageId ? data.assistantMessageId : '';
+      if (assistantId) {
+        if (!turn.messageIds.has(assistantId)) return;
+        applyConfirmedTerminal(turn, { kind: 'completed', data });
         return;
       }
-      finishTurn(turn, { stopReason });
+      if (!turn.sawStart && turn.messageIds.size === 0) return;
+      queueTerminalVerification(turn, { kind: 'completed', data });
       return;
     }
     if (type === 'generation_error') {
       if (!turn.sawStart && turn.messageIds.size === 0) return;
-      const message = typeof data.error === 'string' ? sanitizeSnippet(data.error, 300) : 'unknown error';
-      finishTurn(turn, null, almaError('Alma turn failed: ' + message, 'ALMA_TURN_ERROR'));
+      queueTerminalVerification(turn, { kind: 'error', data });
       return;
     }
     if (type === 'generation_stopped') {
-      finishTurn(turn, { stopReason: 'cancelled' });
+      if (!turn.sawStart && turn.messageIds.size === 0) return;
+      queueTerminalVerification(turn, { kind: 'stopped', data });
     }
   }
 
@@ -598,7 +720,7 @@ export function createAlmaSession(options = {}) {
       if (!workspace || typeof workspace.id !== 'string' || !workspace.id) {
         throw almaError('Alma did not return a workspace id for the working directory', 'ALMA_WORKSPACE');
       }
-      if (typeof workspace.path !== 'string' || !path.isAbsolute(workspace.path) || !isSameOrInside(workspace.path, cwd)) {
+      if (typeof workspace.path !== 'string' || !path.isAbsolute(workspace.path) || !workspacePathMatches(workspace.path, cwd)) {
         throw almaError('Alma returned a workspace that does not match the working directory', 'ALMA_WORKSPACE');
       }
       workspaceId = workspace.id;
@@ -615,9 +737,33 @@ export function createAlmaSession(options = {}) {
       if (!thread || typeof thread.id !== 'string' || !thread.id) {
         throw almaError('Alma did not return a thread id', 'ALMA_THREAD');
       }
+      if (thread.workspaceId !== workspaceId) {
+        workspaceId = null;
+        throw almaError('Alma created the thread in a different workspace', 'ALMA_WORKSPACE');
+      }
       threadId = thread.id;
     }
     if (turn.cancelRequested) return;
+    if (threadId && threadUncertain) {
+      let status;
+      try {
+        status = await requestJson(
+          baseUrl,
+          'GET',
+          '/api/threads/' + encodeURIComponent(threadId) + '/run-status',
+          undefined,
+          { timeoutMs: timeouts.requestMs, signal: turn.abort.signal }
+        );
+      } catch (err) {
+        if (turn.cancelRequested) return;
+        throw almaError('Could not confirm that the previous Alma turn stopped; refusing to reuse the thread', 'ALMA_UNCERTAIN_STOP', err);
+      }
+      if (turn.cancelRequested) return;
+      if (!isThreadGenerationIdle(status)) {
+        throw almaError('The previous Alma turn is still running; refusing to reuse the thread', 'ALMA_UNCERTAIN_STOP');
+      }
+      threadUncertain = false;
+    }
     const ws = await connectWebSocket(wsUrl, timeouts.connectMs, turn.abort.signal);
     if (turn.cancelRequested) {
       try {
@@ -667,6 +813,9 @@ export function createAlmaSession(options = {}) {
         settled: false,
         cancelRequested: false,
         sent: false,
+        confirmedEnd: false,
+        terminalCheck: false,
+        pendingTerminal: null,
         sawStart: false,
         ws: null,
         idleTimer: null,

@@ -55,7 +55,7 @@ test('maps tool statuses, reasoning chunks and context usage to standard ACP upd
     updates.filter((u) => u.sessionUpdate === 'usage_update'),
     [{ sessionUpdate: 'usage_update', used: 100, size: 1000 }]
   );
-  assertOnlyAllowedRequests(server.requests);
+  assertOnlyAllowedRequests(server.requests, server);
 });
 
 test('final snapshot fills missing suffixed text once and maps refusal reason', async (t) => {
@@ -78,5 +78,36 @@ test('final snapshot fills missing suffixed text once and maps refusal reason', 
   const chunks = updates.filter((u) => u.sessionUpdate === 'agent_message_chunk').map((u) => u.content.text);
   assert.deepEqual(chunks, ['Hello', ' world', '!']);
   assert.equal(chunks.join(''), 'Hello world!');
-  assertOnlyAllowedRequests(server.requests);
+  assertOnlyAllowedRequests(server.requests, server);
+});
+
+test('completion without assistantMessageId is verified against thread state and stale ones are ignored', async (t) => {
+  const server = await startFakeAlma();
+  t.after(() => server.close());
+  let conn = null;
+  let threadId = null;
+  server.onGenerate = (frame, c) => {
+    conn = c;
+    threadId = frame.data.threadId;
+    server.setThreadStatus(threadId, { busy: true, state: 'running' });
+    const mid = threadId + '--m';
+    c.send(threadGenerating(threadId, true));
+    c.send(messageAddedFrame(chatMessage({ id: mid, threadId, role: 'assistant', parts: [] })));
+    c.send(messageDeltaFrame(threadId, mid, [textDelta(threadId, mid, 'final text', { seq: 1 })]));
+  };
+  const session = createAlmaSession({ sessionId: 's-no-id', cwd: '/work/project', baseUrl: server.url, timeouts: { idleMs: 2000, requestMs: 500 } });
+  const updates = [];
+  const pending = session.prompt({ text: 'hi', onUpdate: (u) => updates.push(u) });
+  await server.waitFor(() => conn && updates.length >= 1);
+  const checksBefore = server.requests.filter((r) => r.path.endsWith('/run-status')).length;
+  conn.send(generationCompletedFrame(threadId, { assistantMessageId: undefined, turnEndReason: 'length' }));
+  await server.waitFor(() => server.requests.filter((r) => r.path.endsWith('/run-status')).length > checksBefore);
+  server.setThreadStatus(threadId, { busy: false, state: 'done' });
+  conn.send(generationCompletedFrame(threadId, { assistantMessageId: undefined, turnEndReason: 'stop' }));
+  const result = await pending;
+  assert.equal(result.stopReason, 'end_turn');
+  assert.equal(updates.filter((x) => x.sessionUpdate === 'agent_message_chunk').map((x) => x.content.text).join(''), 'final text');
+  assert.equal(server.requests.filter((r) => r.path === '/api/threads/' + threadId + '/run-status').length, 2);
+  await server.waitFor(() => server.sockets.size === 0);
+  assertOnlyAllowedRequests(server.requests, server);
 });

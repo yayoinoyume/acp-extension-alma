@@ -72,6 +72,10 @@ export async function startFakeAlma(options = {}) {
     onGenerate: options.onGenerate ?? null,
     onStop: options.onStop ?? null,
     sendSnapshot: options.sendSnapshot !== false,
+    threadOverrides: options.threadOverrides ?? null,
+    resolveWorkspace: options.resolveWorkspace ?? null,
+    runStatus: new Map(),
+    holds: new Map(),
   };
   let workspaceSeq = 0;
   let threadSeq = 0;
@@ -164,6 +168,7 @@ export async function startFakeAlma(options = {}) {
   }
 
   const server = http.createServer(async (req, res) => {
+    res.on('error', () => {});
     const url = new URL(req.url ?? '/', 'http://127.0.0.1');
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
@@ -179,6 +184,11 @@ export async function startFakeAlma(options = {}) {
     const record = { method: req.method, path: url.pathname, body, headers: req.headers };
     requests.push(record);
     const key = req.method + ' ' + url.pathname;
+    const holds = state.holds.get(key);
+    if (holds && holds.length > 0) {
+      const gate = holds.shift();
+      await gate.promise;
+    }
     const failure = state.failures[key];
     if (failure) {
       res.writeHead(failure.status ?? 500, { 'content-type': 'application/json' });
@@ -203,10 +213,15 @@ export async function startFakeAlma(options = {}) {
         res.end(JSON.stringify({ error: 'path is required' }));
         return;
       }
-      let workspace = workspaces.get(target);
-      if (!workspace) {
-        workspace = { id: 'ws-' + ++workspaceSeq, path: target, name: path.basename(target) || target, isTemporary: false, showInList: false };
-        workspaces.set(target, workspace);
+      let workspace;
+      if (typeof state.resolveWorkspace === 'function') {
+        workspace = state.resolveWorkspace(target);
+      } else {
+        workspace = workspaces.get(target);
+        if (!workspace) {
+          workspace = { id: 'ws-' + ++workspaceSeq, path: target, name: path.basename(target) || target, isTemporary: false, showInList: false };
+          workspaces.set(target, workspace);
+        }
       }
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify(workspace));
@@ -227,10 +242,42 @@ export async function startFakeAlma(options = {}) {
         createdAt: '2026-01-01T00:00:00.000Z',
         updatedAt: '2026-01-01T00:00:00.000Z',
       };
+      if (state.threadOverrides && typeof state.threadOverrides === 'object') Object.assign(thread, state.threadOverrides);
       threads.push(thread);
+      state.runStatus.set(thread.id, {
+        id: thread.id,
+        title: thread.title,
+        busy: false,
+        reasons: [],
+        state: 'idle',
+        activity: { generating: false, sending: 0, queuedSteers: 0, pendingResumes: 0, backgroundShells: 0, backgroundTasks: 0, goalRunning: false },
+      });
       res.writeHead(201, { 'content-type': 'application/json' });
       res.end(JSON.stringify(thread));
       return;
+    }
+    if (req.method === 'GET') {
+      const runStatusMatch = /^\/api\/threads\/([^/]+)\/run-status$/.exec(url.pathname);
+      if (runStatusMatch) {
+        const id = decodeURIComponent(runStatusMatch[1]);
+        const thread = threads.find((t) => t.id === id);
+        if (!thread) {
+          res.writeHead(404, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Thread not found' }));
+          return;
+        }
+        const status = state.runStatus.get(id) || {
+          id,
+          title: thread.title,
+          busy: false,
+          reasons: [],
+          state: 'idle',
+          activity: { generating: false, sending: 0, queuedSteers: 0, pendingResumes: 0, backgroundShells: 0, backgroundTasks: 0, goalRunning: false },
+        };
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(status));
+        return;
+      }
     }
     res.writeHead(404, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ error: 'Not found' }));
@@ -284,6 +331,47 @@ export async function startFakeAlma(options = {}) {
     });
   }
 
+  function setThreadStatus(threadId, options = {}) {
+    const thread = threads.find((t) => t.id === threadId);
+    const busy = options.busy === true;
+    const generating = options.generating === undefined ? busy : options.generating === true;
+    state.runStatus.set(threadId, {
+      id: threadId,
+      title: thread ? thread.title : '',
+      busy,
+      reasons: busy ? ['generating'] : [],
+      state: options.state || (busy ? 'running' : 'idle'),
+      activity: {
+        generating,
+        sending: 0,
+        queuedSteers: 0,
+        pendingResumes: 0,
+        backgroundShells: 0,
+        backgroundTasks: 0,
+        goalRunning: false,
+      },
+      ...(options.error ? { error: options.error } : {}),
+    });
+  }
+
+  function hold(key) {
+    let resolveGate;
+    const promise = new Promise((resolve) => {
+      resolveGate = resolve;
+    });
+    const list = state.holds.get(key) || [];
+    list.push({ promise });
+    state.holds.set(key, list);
+    let released = false;
+    return {
+      release() {
+        if (released) return;
+        released = true;
+        resolveGate();
+      },
+    };
+  }
+
   async function close() {
     for (const conn of sockets) conn.drop();
     sockets.clear();
@@ -303,6 +391,8 @@ export async function startFakeAlma(options = {}) {
     state,
     waitFor,
     close,
+    setThreadStatus,
+    hold,
     broadcast(frame) {
       for (const conn of sockets) conn.send(frame);
     },
@@ -387,11 +477,15 @@ export function generationStoppedFrame(threadId, extra = {}) {
   return { type: 'generation_stopped', data: { threadId, ...extra } };
 }
 
-export function assertOnlyAllowedRequests(requests) {
+export function assertOnlyAllowedRequests(requests, server) {
   const allowed = new Set(['GET /api/health', 'POST /api/workspaces/resolve-path', 'POST /api/threads']);
   for (const request of requests) {
-    if (!allowed.has(request.method + ' ' + request.path)) {
-      throw new Error('unexpected request ' + request.method + ' ' + request.path);
+    if (allowed.has(request.method + ' ' + request.path)) continue;
+    const isThreadStatus = request.method === 'GET' && /^\/api\/threads\/[^/]+\/run-status$/.test(request.path);
+    if (isThreadStatus) {
+      const owner = server && server.threads.find((t) => '/api/threads/' + encodeURIComponent(t.id) + '/run-status' === request.path);
+      if (owner) continue;
     }
+    throw new Error('unexpected request ' + request.method + ' ' + request.path);
   }
 }

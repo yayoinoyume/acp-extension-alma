@@ -10,6 +10,7 @@ import {
   textDelta,
   threadGenerating,
   generationCompletedFrame,
+  generationErrorFrame,
   generationStoppedFrame,
 } from './fixtures/fake-alma.mjs';
 import { createAlmaSession } from '../../src/alma/index.mjs';
@@ -105,7 +106,7 @@ test('two turns reuse one workspace and thread with deduplicated chunks and no c
   assert.equal(generateFrames[1].data.threadId, generateFrames[0].data.threadId);
   assert.equal(generateFrames[1].data.noTools, true);
 
-  assertOnlyAllowedRequests(server.requests);
+  assertOnlyAllowedRequests(server.requests, server);
 });
 
 test('stop sends stop_generation, resolves cancelled, then a new turn runs without late pollution', async (t) => {
@@ -130,15 +131,20 @@ test('stop sends stop_generation, resolves cancelled, then a new turn runs witho
       firstThread = threadId;
       firstMessage = threadId + '--m1';
       firstConn = conn;
+      server.setThreadStatus(threadId, { busy: true, state: 'running' });
       conn.send(threadGenerating(threadId, true));
       conn.send(messageAddedFrame(chatMessage({ id: firstMessage, threadId, role: 'assistant', parts: [{ type: 'text', state: 'streaming', text: 'partial' }] })));
       conn.send(messageDeltaFrame(threadId, firstMessage, [textDelta(threadId, firstMessage, ' more', { seq: 1 })]));
     } else {
+      const m2 = threadId + '--m2';
+      server.setThreadStatus(threadId, { busy: true, state: 'running' });
+      conn.send(threadGenerating(threadId, true));
+      conn.send(messageAddedFrame(chatMessage({ id: m2, threadId, role: 'assistant', parts: [{ type: 'text', state: 'streaming', text: 'fresh ' }] })));
+      conn.send(messageDeltaFrame(threadId, m2, [textDelta(threadId, m2, 'start', { seq: 1 })]));
       releaseSecond = () => {
-        const m2 = threadId + '--m2';
-        conn.send(threadGenerating(threadId, true));
-        conn.send(messageAddedFrame(chatMessage({ id: m2, threadId, role: 'assistant', parts: [] })));
-        conn.send(messageDeltaFrame(threadId, m2, [textDelta(threadId, m2, 'fresh answer', { seq: 1 })]));
+        conn.send(messageDeltaFrame(threadId, m2, [textDelta(threadId, m2, ' answer', { seq: 2 })]));
+        conn.send(messageUpdatedFrame(chatMessage({ id: m2, threadId, role: 'assistant', parts: [{ type: 'text', state: 'done', text: 'fresh start answer' }] })));
+        server.setThreadStatus(threadId, { busy: false, state: 'done' });
         conn.send(generationCompletedFrame(threadId, { assistantMessageId: m2, turnEndReason: 'stop' }));
         conn.send(threadGenerating(threadId, false));
       };
@@ -147,6 +153,7 @@ test('stop sends stop_generation, resolves cancelled, then a new turn runs witho
 
   server.onStop = (frame, conn) => {
     stopFrames.push(frame);
+    server.setThreadStatus(frame.data.threadId, { busy: false, state: 'stopped' });
     conn.send(threadGenerating(firstThread, false));
     conn.send(generationStoppedFrame(firstThread));
   };
@@ -155,7 +162,7 @@ test('stop sends stop_generation, resolves cancelled, then a new turn runs witho
     sessionId: 'acp-session-2',
     cwd: '/work/project-b',
     baseUrl: server.url,
-    timeouts: { idleMs: 5000, cancelMs: 1000 },
+    timeouts: { idleMs: 5000, cancelMs: 1000, requestMs: 1000 },
   });
 
   const updates1 = [];
@@ -184,21 +191,29 @@ test('stop sends stop_generation, resolves cancelled, then a new turn runs witho
     return r;
   });
   await server.waitFor(() => generateFrames.length === 2);
+  await server.waitFor(() => updates2.some((u) => u.sessionUpdate === 'agent_message_chunk' && u.content.text === 'fresh '));
+  assert.equal(settled2, false);
   const conn2 = conns[1];
   assert.ok(conn2);
-  conn2.send(generationCompletedFrame(firstThread, { turnEndReason: 'length' }));
+  const statusChecksBefore = server.requests.filter((r) => r.path.endsWith('/run-status')).length;
+  conn2.send(generationCompletedFrame(firstThread, { assistantMessageId: firstMessage, turnEndReason: 'length' }));
+  conn2.send(generationCompletedFrame(firstThread, { assistantMessageId: undefined, turnEndReason: 'error' }));
+  conn2.send(generationErrorFrame(firstThread, 'stale old error'));
+  conn2.send(generationStoppedFrame(firstThread));
+  conn2.send(threadGenerating(firstThread, false));
   conn2.send(messageDeltaFrame(firstThread, firstMessage, [textDelta(firstThread, firstMessage, ' LATE', { seq: 2 })]));
-  await wait(60);
-  assert.equal(settled2, false);
+  await server.waitFor(() => server.requests.filter((r) => r.path.endsWith('/run-status')).length > statusChecksBefore);
   releaseSecond();
   const result2 = await pending2;
 
   assert.equal(result2.stopReason, 'end_turn');
   const text2 = updates2.filter((u) => u.sessionUpdate === 'agent_message_chunk').map((u) => u.content.text).join('');
-  assert.equal(text2, 'fresh answer');
+  assert.equal(text2, 'fresh start answer');
   assert.ok(updates2.every((u) => !JSON.stringify(u).includes('LATE')));
+  assert.ok(updates2.every((u) => !JSON.stringify(u).includes('stale old error')));
   assert.equal(generateFrames[1].data.threadId, generateFrames[0].data.threadId);
   assert.equal(server.requests.filter((r) => r.path === '/api/threads').length, 1);
   assert.equal(server.requests.filter((r) => r.path === '/api/workspaces/resolve-path').length, 1);
-  assertOnlyAllowedRequests(server.requests);
+  assert.equal(server.requests.some((r) => r.path === '/api/threads/' + firstThread + '/run-status'), true);
+  assertOnlyAllowedRequests(server.requests, server);
 });
