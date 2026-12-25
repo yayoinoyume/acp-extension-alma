@@ -2,6 +2,8 @@ import { randomUUID } from "node:crypto";
 import { isAbsolute } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { connectMcpServers, McpError } from "./mcp.mjs";
+import { parsePromptBlocks } from "./blocks.mjs";
+import { createUpdateFilter, normalizeConfigOptions, readClientCapabilities } from "./updates.mjs";
 
 const PROTOCOL_VERSION = 1;
 const DEFAULT_TIMEOUTS = { toolMs: 30000, permissionMs: 60000, mcpMs: 10000, closeMs: 1000 };
@@ -21,10 +23,11 @@ const ERROR_CODES = {
 };
 
 class RpcError extends Error {
-  constructor(code, message) {
+  constructor(code, message, data) {
     super(message);
     this.name = "RpcError";
     this.code = code;
+    if (data !== undefined) this.data = data;
   }
 }
 
@@ -152,13 +155,121 @@ function toolTextContent(text) {
   return { type: "content", content: { type: "text", text } };
 }
 
+const LODY_NOTIFICATIONS = new Map([
+  ["_lody/session/prompt_suggestion", "promptSuggestions"],
+  ["_lody/subagents/event", "subagentEvents"],
+  ["_lody/session/usage_update", "usage"],
+  ["_lody/session/activity_update", "sessionActivity"],
+  ["_lody/rate_limits/update", "rateLimits"],
+]);
+
+function legacyCapabilities() {
+  return {
+    loadSession: false,
+    promptCapabilities: { image: false, audio: false, embeddedContext: false },
+    mcpCapabilities: { http: false, sse: false },
+    sessionCapabilities: { close: {} },
+  };
+}
+
+function versionOne(value) {
+  return isPlainObject(value) && value.version === 1;
+}
+
+function backendLodyCapabilities(backend, client) {
+  const meta = isPlainObject(backend.agentCapabilities._meta) ? backend.agentCapabilities._meta : {};
+  const declared = isPlainObject(meta.lody) ? meta.lody : {};
+  const out = {};
+  if (versionOne(declared.promptSuggestions) && client.promptSuggestions) out.promptSuggestions = { version: 1 };
+  if (versionOne(declared.subagentEvents) && client.subagentEvents) out.subagentEvents = { version: 1 };
+  if (versionOne(declared.usage)) out.usage = { version: 1 };
+  if (versionOne(declared.sessionTitle)) out.sessionTitle = { version: 1 };
+  if (versionOne(declared.forkAtTurn)) out.forkAtTurn = { version: 1 };
+  if (versionOne(declared.sessionActivity)) out.sessionActivity = { version: 1 };
+  if (versionOne(declared.sessionArchive) && typeof backend.setArchived === "function") {
+    const mode = declared.sessionArchive.mode === "title-marker" ? "title-marker" : "native";
+    out.sessionArchive = { version: 1, mode };
+  }
+  if (versionOne(declared.rateLimits) && declared.rateLimits.query === true) out.rateLimits = { version: 1, query: true };
+  return out;
+}
+
+function backendCapabilities(backend, client) {
+  const declared = backend.agentCapabilities;
+  const prompt = isPlainObject(declared.promptCapabilities) ? declared.promptCapabilities : {};
+  const session = isPlainObject(declared.sessionCapabilities) ? declared.sessionCapabilities : {};
+  const sessionCapabilities = { close: {} };
+  if (session.list && typeof backend.listSessions === "function") sessionCapabilities.list = {};
+  if (session.resume) sessionCapabilities.resume = {};
+  if (session.fork) sessionCapabilities.fork = {};
+  if (session.archive && typeof backend.setArchived === "function") sessionCapabilities.archive = {};
+  if (session.title) sessionCapabilities.title = {};
+  const capabilities = {
+    loadSession: declared.loadSession === true,
+    promptCapabilities: { image: prompt.image === true, audio: false, embeddedContext: prompt.embeddedContext === true },
+    mcpCapabilities: { http: false, sse: false },
+    sessionCapabilities,
+  };
+  const lody = backendLodyCapabilities(backend, client);
+  if (Object.keys(lody).length > 0) capabilities._meta = { lody };
+  return capabilities;
+}
+
+function backendErrorOf(err) {
+  if (err instanceof RpcError) return err;
+  if (err && err.name === "AbortError") return new RpcError(ERROR_CODES.cancelled, "Request cancelled");
+  if (err && err.code === "ALMA_NOT_FOUND") return new RpcError(ERROR_CODES.notFound, safeErrorMessage(err, "Session not found"));
+  if (err && err.code === "ALMA_INVALID_PARAMS") return new RpcError(ERROR_CODES.invalidParams, safeErrorMessage(err, "Invalid params"));
+  if (err && err.code === "ALMA_INVALID_ARGUMENT") return new RpcError(ERROR_CODES.invalidParams, safeErrorMessage(err, "Invalid params"));
+  if (err && err.code === "invalid_params") return new RpcError(ERROR_CODES.invalidParams, safeErrorMessage(err, "Invalid params"));
+  if (err && err.code === "cancelled") return new RpcError(ERROR_CODES.cancelled, "Request cancelled");
+  return err;
+}
+
+function normalizeLodySessionConfig(raw) {
+  if (raw === undefined || raw === null) return {};
+  if (!isPlainObject(raw) || raw.version !== 1) throw new RpcError(ERROR_CODES.invalidParams, "Invalid params: _meta.lody.sessionConfig");
+  const values = raw.configOptionValues === undefined ? {} : raw.configOptionValues;
+  if (!isPlainObject(values)) throw new RpcError(ERROR_CODES.invalidParams, "Invalid params: _meta.lody.sessionConfig.configOptionValues");
+  if (raw.modelId !== undefined && (typeof raw.modelId !== "string" || raw.modelId.length === 0)) {
+    throw new RpcError(ERROR_CODES.invalidParams, "Invalid params: _meta.lody.sessionConfig.modelId");
+  }
+  for (const value of Object.values(values)) {
+    if (typeof value !== "string" && typeof value !== "boolean") {
+      throw new RpcError(ERROR_CODES.invalidParams, "Invalid params: _meta.lody.sessionConfig.configOptionValues");
+    }
+  }
+  const initial = {};
+  const model = typeof raw.modelId === "string" && raw.modelId ? raw.modelId : undefined;
+  const configModel = typeof values.model === "string" && values.model ? values.model : undefined;
+  if (model !== undefined) initial.model = model;
+  else if (configModel !== undefined) initial.model = configModel;
+  if (typeof values.reasoning_effort === "string" && values.reasoning_effort) initial.reasoning_effort = values.reasoning_effort;
+  return initial;
+}
+
+function normalizeLodyForkAtTurn(raw) {
+  if (raw === undefined || raw === null) return null;
+  if (!isPlainObject(raw) || raw.version !== 1) throw new RpcError(ERROR_CODES.invalidParams, "Invalid params: _meta.lody.forkAtTurn");
+  if (raw.turnId !== undefined && (typeof raw.turnId !== "string" || raw.turnId.length === 0)) {
+    throw new RpcError(ERROR_CODES.invalidParams, "Invalid params: _meta.lody.forkAtTurn.turnId");
+  }
+  return typeof raw.turnId === "string" ? raw.turnId : null;
+}
+
 export function serveAcp(options) {
   const stdin = options?.stdin ?? options?.input;
   const stdout = options?.stdout ?? options?.output;
   const createSession = options?.createSession;
+  const backend = options?.backend;
+  const useBackend = isPlainObject(backend) && typeof backend.openSession === "function";
   if (!stdin || typeof stdin.on !== "function") throw new TypeError("serveAcp requires stdin");
   if (!stdout || typeof stdout.write !== "function") throw new TypeError("serveAcp requires stdout");
-  if (typeof createSession !== "function") throw new TypeError("serveAcp requires createSession");
+  if (useBackend) {
+    if (!isPlainObject(backend.agentCapabilities)) throw new TypeError("serveAcp backend requires agentCapabilities");
+  } else if (typeof createSession !== "function") {
+    throw new TypeError("serveAcp requires createSession");
+  }
   const timeouts = { ...DEFAULT_TIMEOUTS, ...(isPlainObject(options.timeouts) ? options.timeouts : {}) };
 
   let initialized = false;
@@ -169,6 +280,11 @@ export function serveAcp(options) {
   const pendingCreations = new Set();
   const pendingClientRequests = new Map();
   const pendingServerRequests = new Map();
+  const pendingOps = new Map();
+  const pendingOpens = new Set();
+  const inFlightRequests = new Set();
+  let clientCapabilities = readClientCapabilities(undefined);
+  let negotiated = null;
   let nextServerRequestId = 1;
 
   let resolveDone;
@@ -297,8 +413,10 @@ export function serveAcp(options) {
     return sendFrame({ jsonrpc: "2.0", id, result }).catch(() => {});
   }
 
-  function sendError(id, code, message) {
-    return sendFrame({ jsonrpc: "2.0", id, error: { code, message } }).catch(() => {});
+  function sendError(id, code, message, data) {
+    const error = { code, message };
+    if (data !== undefined) error.data = data;
+    return sendFrame({ jsonrpc: "2.0", id, error }).catch(() => {});
   }
 
   function sendSessionUpdate(session, update) {
@@ -329,7 +447,7 @@ export function serveAcp(options) {
       code = ERROR_CODES.internal;
       message = safeErrorMessage(err);
     }
-    return sendError(id, code, message);
+    return sendError(id, code, message, err instanceof RpcError ? err.data : undefined);
   }
 
   function requireInitialized() {
@@ -342,21 +460,19 @@ export function serveAcp(options) {
     if (typeof version !== "number" || !Number.isInteger(version) || version < 0 || version > 65535) {
       throw new RpcError(ERROR_CODES.invalidParams, "Invalid params: protocolVersion");
     }
+    clientCapabilities = readClientCapabilities(params.clientCapabilities);
     initialized = true;
+    const capabilities = useBackend ? backendCapabilities(backend, clientCapabilities) : legacyCapabilities();
+    negotiated = { capabilities, promptCapabilities: capabilities.promptCapabilities, lody: capabilities._meta ? capabilities._meta.lody : undefined };
     return {
       protocolVersion: PROTOCOL_VERSION,
-      agentCapabilities: {
-        loadSession: false,
-        promptCapabilities: { image: false, audio: false, embeddedContext: false },
-        mcpCapabilities: { http: false, sse: false },
-        sessionCapabilities: { close: {} },
-      },
+      agentCapabilities: capabilities,
       authMethods: [],
       agentInfo: { name: "alma-acp", version: "0.1.0" },
     };
   }
 
-  async function handleNewSession(params, requestId) {
+  async function handleNewSession(params, requestId, op) {
     requireInitialized();
     if (!isPlainObject(params)) throw new RpcError(ERROR_CODES.invalidParams, "Invalid params");
     if (typeof params.cwd !== "string" || !params.cwd || !isAbsolute(params.cwd)) {
@@ -386,6 +502,13 @@ export function serveAcp(options) {
     };
     pendingCreations.add(creation);
     if (requestId !== undefined && requestId !== null) pendingClientRequests.set(requestId, creation);
+    if (op) {
+      op.cancel = () => {
+        creation.cancelled = true;
+        creation.abort.abort();
+        closeCreationResources(creation);
+      };
+    }
     try {
       let mcp;
       try {
@@ -592,17 +715,28 @@ export function serveAcp(options) {
     }
     if (method === "$/cancel_request") {
       if (!isPlainObject(params)) return;
-      const entry = pendingServerRequests.get(params.requestId);
-      if (entry) {
-        entry.reject(abortError());
+      const op = pendingOps.get(params.requestId);
+      if (op) {
+        if (op.cancelled) return;
+        op.cancelled = true;
+        if (typeof op.cancel === "function") {
+          try {
+            op.cancel();
+          } catch {}
+        }
+        op.abort.abort();
+        sendError(params.requestId, ERROR_CODES.cancelled, "Request cancelled");
         return;
       }
       const creation = pendingClientRequests.get(params.requestId);
-      if (creation) {
+      if (creation && !creation.cancelled) {
         creation.cancelled = true;
         creation.abort.abort();
         closeCreationResources(creation);
+        return;
       }
+      const entry = pendingServerRequests.get(params.requestId);
+      if (entry) entry.reject(abortError());
       return;
     }
   }
@@ -719,10 +853,20 @@ export function serveAcp(options) {
 
   async function handlePrompt(params) {
     requireInitialized();
-    const parsed = parsePrompt(params);
-    const session = sessions.get(parsed.sessionId);
-    if (!session || session.closed) throw new RpcError(ERROR_CODES.notFound, "Session not found");
+    if (!isPlainObject(params) || typeof params.sessionId !== "string" || !params.sessionId) {
+      throw new RpcError(ERROR_CODES.invalidParams, "Invalid params: sessionId");
+    }
+    const session = sessions.get(params.sessionId);
+    if (!session || session.closed) throw new RpcError(ERROR_CODES.notFound, "Session not found", { sessionId: params.sessionId });
     if (session.activePrompt) throw new RpcError(ERROR_CODES.invalidRequest, "Session already has an active prompt");
+    let parsed;
+    try {
+      parsed = session.backend
+        ? Object.assign({ sessionId: params.sessionId }, parsePromptBlocks(params.prompt, negotiated.promptCapabilities))
+        : parsePrompt(params);
+    } catch (err) {
+      throw backendErrorOf(err);
+    }
     const controller = new AbortController();
     const active = {
       controller,
@@ -755,12 +899,26 @@ export function serveAcp(options) {
         active.sessionActive = true;
         let result;
         try {
-          result = await session.session.prompt({ text: parsed.text, signal: controller.signal, onUpdate });
+          if (session.backend) {
+            const filter = session.updateFilter;
+            result = await session.session.prompt({
+              text: parsed.text,
+              blocks: parsed.blocks,
+              signal: controller.signal,
+              onUpdate: (update) => {
+                const clean = filter(update);
+                return clean ? emit(clean) : Promise.resolve();
+              },
+              onNotification: (method, notifyParams) => sendLodyNotification(session, method, notifyParams),
+            });
+          } else {
+            result = await session.session.prompt({ text: parsed.text, signal: controller.signal, onUpdate });
+          }
         } catch (err) {
           if (active.cancelled || controller.signal.aborted) {
             result = { stopReason: "cancelled" };
           } else {
-            throw err;
+            throw backendErrorOf(err);
           }
         }
         if (active.cancelled) {
@@ -788,12 +946,359 @@ export function serveAcp(options) {
     return { stopReason };
   }
 
-  function dispatchRequest(method, params, id) {
+  function sendLodyNotification(session, method, params) {
+    if (!session.backend || !isPlainObject(params) || params.sessionId !== session.id) return Promise.resolve();
+    const capability = LODY_NOTIFICATIONS.get(method);
+    if (!capability) return Promise.resolve();
+    if (!negotiated || !negotiated.lody || !negotiated.lody[capability]) return Promise.resolve();
+    let sanitized;
+    if (method === "_lody/session/prompt_suggestion") {
+      const result = params.result;
+      if (!isPlainObject(result)) return Promise.resolve();
+      if (result.type !== "completed" && result.type !== "failed") return Promise.resolve();
+      sanitized = { sessionId: session.id, result: { type: result.type } };
+      if (result.type === "completed") {
+        if (result.text !== null && typeof result.text !== "string") return Promise.resolve();
+        sanitized.result.text = result.text;
+      }
+      if (typeof params.suggestionId === "string") sanitized.suggestionId = params.suggestionId;
+      if (typeof params.sourceTurnId === "string") sanitized.sourceTurnId = params.sourceTurnId;
+    } else if (method === "_lody/subagents/event") {
+      if (params.version !== 1 || typeof params.runId !== "string" || !params.runId) return Promise.resolve();
+      if (params.type !== "snapshot" && params.type !== "progress" && params.type !== "output") return Promise.resolve();
+      const key = params.type === "output" ? "update" : params.type;
+      if (!isPlainObject(params[key])) return Promise.resolve();
+      sanitized = { version: 1, sessionId: session.id, runId: params.runId, type: params.type };
+      sanitized[key] = params[key];
+    } else if (method === "_lody/session/usage_update") {
+      const usage = params.usage;
+      if (!isPlainObject(usage)) return Promise.resolve();
+      const fields = ["inputTokens", "outputTokens", "cacheReadInputTokens", "cacheCreationInputTokens", "reasoningOutputTokens", "webSearchRequests", "costUSD", "contextWindow"];
+      const next = {};
+      for (const field of fields) {
+        if (usage[field] === undefined) continue;
+        if (typeof usage[field] !== "number" || !Number.isFinite(usage[field])) return Promise.resolve();
+        next[field] = usage[field];
+      }
+      if (next.inputTokens === undefined || next.outputTokens === undefined || next.cacheReadInputTokens === undefined) return Promise.resolve();
+      sanitized = { sessionId: session.id, usage: next };
+    } else if (method === "_lody/session/activity_update") {
+      if (params.version !== 1) return Promise.resolve();
+      if (params.state !== "idle" && params.state !== "running" && params.state !== "requires_action") return Promise.resolve();
+      if (typeof params.backgroundTaskCount !== "number" || !Number.isSafeInteger(params.backgroundTaskCount) || params.backgroundTaskCount < 0) return Promise.resolve();
+      sanitized = { version: 1, sessionId: session.id, state: params.state, backgroundTaskCount: params.backgroundTaskCount };
+    } else {
+      if (!Array.isArray(params.rateLimits)) return Promise.resolve();
+      sanitized = { sessionId: session.id, rateLimits: params.rateLimits };
+    }
+    return sendFrame({ jsonrpc: "2.0", method, params: sanitized }).catch(() => {});
+  }
+
+  async function handleOpenSession(action, params, requestId, op) {
+    requireInitialized();
+    if (!isPlainObject(params)) throw new RpcError(ERROR_CODES.invalidParams, "Invalid params");
+    if (typeof params.cwd !== "string" || !params.cwd || !isAbsolute(params.cwd)) {
+      throw new RpcError(ERROR_CODES.invalidParams, "Invalid params: cwd must be an absolute path");
+    }
+    if (action !== "new" && (typeof params.sessionId !== "string" || !params.sessionId)) {
+      throw new RpcError(ERROR_CODES.invalidParams, "Invalid params: sessionId");
+    }
+    if ((action === "new" || action === "load") && !Array.isArray(params.mcpServers)) {
+      throw new RpcError(ERROR_CODES.invalidParams, "Invalid params: mcpServers");
+    }
+    const rawServers = params.mcpServers === undefined || params.mcpServers === null ? [] : params.mcpServers;
+    if (!Array.isArray(rawServers)) throw new RpcError(ERROR_CODES.invalidParams, "Invalid params: mcpServers");
+    if (params.additionalDirectories !== undefined && params.additionalDirectories !== null && (!Array.isArray(params.additionalDirectories) || params.additionalDirectories.length > 0)) {
+      throw new RpcError(ERROR_CODES.invalidParams, "Unsupported session parameter: additionalDirectories");
+    }
+    if (params.systemPrompt !== undefined && params.systemPrompt !== null) {
+      throw new RpcError(ERROR_CODES.invalidParams, "Unsupported session parameter: systemPrompt");
+    }
+    if (params.configOptions !== undefined && params.configOptions !== null && (!Array.isArray(params.configOptions) || params.configOptions.length > 0)) {
+      throw new RpcError(ERROR_CODES.invalidParams, "Unsupported session parameter: configOptions");
+    }
+    if (params._meta !== undefined && params._meta !== null && !isPlainObject(params._meta)) {
+      throw new RpcError(ERROR_CODES.invalidParams, "Invalid params: _meta");
+    }
+    const lodyMeta = isPlainObject(params._meta) && isPlainObject(params._meta.lody) ? params._meta.lody : {};
+    const initialConfig = normalizeLodySessionConfig(lodyMeta.sessionConfig);
+    const requestedTurnId = action === "fork" ? normalizeLodyForkAtTurn(lodyMeta.forkAtTurn) : null;
+    const turnId = requestedTurnId && negotiated.lody && negotiated.lody.forkAtTurn ? requestedTurnId : null;
+    if (closing || inputEnded) throw new RpcError(ERROR_CODES.cancelled, "Server is closing");
+    if (action === "load" || action === "resume") {
+      if (sessions.has(params.sessionId)) throw new RpcError(ERROR_CODES.invalidRequest, "Session is already active");
+      if (pendingOpens.has(params.sessionId)) throw new RpcError(ERROR_CODES.invalidRequest, "Session is already being opened");
+    }
+    const sessionId = action === "new" || action === "fork" ? randomUUID() : params.sessionId;
+    if (action === "load" || action === "resume") pendingOpens.add(params.sessionId);
+    const abort = new AbortController();
+    const creation = { abort, closed: false, cancelled: false, mcp: null, connectPromise: null, resourceClose: null };
+    pendingCreations.add(creation);
+    if (op) {
+      op.cancel = () => {
+        creation.cancelled = true;
+        abort.abort();
+        closeCreationResources(creation);
+      };
+    }
+    try {
+      let mcp;
+      try {
+        creation.connectPromise = connectMcpServers(rawServers, {
+          cwd: params.cwd,
+          handshakeTimeoutMs: timeouts.mcpMs,
+          signal: abort.signal,
+        });
+        mcp = await creation.connectPromise;
+      } catch (err) {
+        if (creation.cancelled || closing || inputEnded) {
+          throw new RpcError(ERROR_CODES.cancelled, creation.cancelled ? "Request cancelled" : "Server is closing");
+        }
+        if (err instanceof McpError && (err.code === "unsupported_transport" || err.code === "invalid_params")) {
+          throw new RpcError(ERROR_CODES.invalidParams, safeErrorMessage(err, "Invalid MCP server"));
+        }
+        throw new RpcError(ERROR_CODES.internal, safeErrorMessage(err, "Failed to start MCP servers"));
+      }
+      creation.mcp = mcp;
+      if (creation.cancelled || closing || inputEnded) {
+        await closeCreationResources(creation);
+        throw new RpcError(ERROR_CODES.cancelled, creation.cancelled ? "Request cancelled" : "Server is closing");
+      }
+      const openArgs = { action, sessionId, cwd: params.cwd, signal: abort.signal };
+      if (Object.keys(initialConfig).length > 0) openArgs.initialConfig = initialConfig;
+      if (action === "fork") {
+        openArgs.sourceSessionId = params.sessionId;
+      }
+      if (turnId) openArgs.turnId = turnId;
+      let session;
+      try {
+        session = await backend.openSession(openArgs);
+      } catch (err) {
+        await closeResources(null, mcp);
+        if (creation.cancelled || closing || inputEnded) throw new RpcError(ERROR_CODES.cancelled, "Request cancelled");
+        const mapped = backendErrorOf(err);
+        if (mapped instanceof RpcError && mapped.code === ERROR_CODES.notFound && action !== "new") {
+          throw new RpcError(mapped.code, mapped.message, { sessionId: params.sessionId });
+        }
+        throw mapped;
+      }
+      if (creation.cancelled || closing || inputEnded) {
+        await closeResources(session, mcp);
+        throw new RpcError(ERROR_CODES.cancelled, creation.cancelled ? "Request cancelled" : "Server is closing");
+      }
+      if (!session || typeof session.prompt !== "function" || typeof session.cancel !== "function" || typeof session.close !== "function") {
+        await closeResources(session && typeof session.close === "function" ? session : null, mcp);
+        throw new RpcError(ERROR_CODES.internal, "Invalid session object");
+      }
+      const configOptions = normalizeConfigOptions(session.configOptions, clientCapabilities.booleanConfigOptions);
+      const record = {
+        id: sessionId,
+        cwd: params.cwd,
+        session,
+        mcp,
+        abort,
+        activePrompt: null,
+        closed: false,
+        closePromise: null,
+        backend: true,
+        configOptionsSupported: configOptions.length > 0,
+        updateFilter: createUpdateFilter({ clientCapabilities }),
+      };
+      sessions.set(sessionId, record);
+      if (action === "load" && Array.isArray(session.replay)) {
+        for (const update of session.replay) {
+          if (record.closed) break;
+          const clean = record.updateFilter(update);
+          if (clean) await sendSessionUpdate(record, clean);
+        }
+      }
+      const result = action === "new" || action === "fork" ? { sessionId } : {};
+      if (configOptions.length > 0) result.configOptions = configOptions;
+      return result;
+    } finally {
+      pendingCreations.delete(creation);
+      if (action === "load" || action === "resume") pendingOpens.delete(params.sessionId);
+    }
+  }
+
+  async function handleListSessions(params, requestId, op) {
+    requireInitialized();
+    if (params !== undefined && params !== null && !isPlainObject(params)) throw new RpcError(ERROR_CODES.invalidParams, "Invalid params");
+    const input = isPlainObject(params) ? params : {};
+    const args = {};
+    if (input.cwd !== undefined && input.cwd !== null) {
+      if (typeof input.cwd !== "string" || !isAbsolute(input.cwd)) {
+        throw new RpcError(ERROR_CODES.invalidParams, "Invalid params: cwd must be an absolute path");
+      }
+      args.cwd = input.cwd;
+    }
+    if (input.cursor !== undefined && input.cursor !== null) {
+      if (typeof input.cursor !== "string" || !input.cursor) throw new RpcError(ERROR_CODES.invalidParams, "Invalid params: cursor");
+      args.cursor = input.cursor;
+    }
+    if (op) args.signal = op.abort.signal;
+    let listed;
+    try {
+      listed = await backend.listSessions(args);
+    } catch (err) {
+      throw backendErrorOf(err);
+    }
+
+    if (!isPlainObject(listed) || !Array.isArray(listed.sessions)) {
+      throw new RpcError(ERROR_CODES.internal, "Invalid session list from backend");
+    }
+    const list = [];
+    for (const item of listed.sessions) {
+      if (!isPlainObject(item)) continue;
+      if (typeof item.sessionId !== "string" || !item.sessionId) continue;
+      if (typeof item.cwd !== "string" || !isAbsolute(item.cwd)) continue;
+      const next = { sessionId: item.sessionId, cwd: item.cwd };
+      if (typeof item.title === "string") next.title = item.title;
+      if (typeof item.updatedAt === "string") next.updatedAt = item.updatedAt;
+      list.push(next);
+    }
+    const result = { sessions: list };
+    if (typeof listed.nextCursor === "string" && listed.nextCursor) result.nextCursor = listed.nextCursor;
+    return result;
+  }
+
+  async function handleSetConfigOption(params, requestId, op) {
+    requireInitialized();
+    if (!isPlainObject(params) || typeof params.sessionId !== "string" || !params.sessionId) {
+      throw new RpcError(ERROR_CODES.invalidParams, "Invalid params: sessionId");
+    }
+    if (typeof params.configId !== "string" || !params.configId) {
+      throw new RpcError(ERROR_CODES.invalidParams, "Invalid params: configId");
+    }
+    const record = sessions.get(params.sessionId);
+    if (!record || record.closed) throw new RpcError(ERROR_CODES.notFound, "Session not found", { sessionId: params.sessionId });
+    if (!record.configOptionsSupported) {
+      throw new RpcError(ERROR_CODES.methodNotFound, "Method not found: session/set_config_option");
+    }
+    if (typeof record.session.setConfigOption !== "function") {
+      throw new RpcError(ERROR_CODES.methodNotFound, "Method not found: session/set_config_option");
+    }
+    let value;
+    if (params.type === "boolean") {
+      if (!clientCapabilities.booleanConfigOptions || typeof params.value !== "boolean") {
+        throw new RpcError(ERROR_CODES.invalidParams, "Invalid params: boolean config option value");
+      }
+      value = params.value;
+    } else {
+      if (params.type !== undefined && params.type !== null && typeof params.type !== "string") {
+        throw new RpcError(ERROR_CODES.invalidParams, "Invalid params: config option type");
+      }
+      if (typeof params.value !== "string") throw new RpcError(ERROR_CODES.invalidParams, "Invalid params: config option value");
+      value = params.value;
+    }
+    let result;
+    try {
+      result = await record.session.setConfigOption({ configId: params.configId, value, signal: op ? op.abort.signal : undefined });
+    } catch (err) {
+      const mapped = backendErrorOf(err);
+      if (mapped instanceof RpcError && mapped.code === ERROR_CODES.notFound) {
+        throw new RpcError(mapped.code, mapped.message, { sessionId: params.sessionId });
+      }
+      throw mapped;
+    }
+    return { configOptions: normalizeConfigOptions(result && result.configOptions, clientCapabilities.booleanConfigOptions) };
+  }
+
+  async function handleSetTitle(params, requestId, op) {
+    requireInitialized();
+    if (!isPlainObject(params) || typeof params.sessionId !== "string" || !params.sessionId) {
+      throw new RpcError(ERROR_CODES.invalidParams, "Invalid params: sessionId");
+    }
+    if (typeof params.title !== "string" || params.title.trim().length === 0) {
+      throw new RpcError(ERROR_CODES.invalidParams, "Invalid params: title");
+    }
+    const record = sessions.get(params.sessionId);
+    if (!record || record.closed) throw new RpcError(ERROR_CODES.notFound, "Session not found", { sessionId: params.sessionId });
+    if (typeof record.session.setTitle !== "function") {
+      throw new RpcError(ERROR_CODES.methodNotFound, "Method not found: session/set_title");
+    }
+    let result;
+    try {
+      result = await record.session.setTitle({ title: params.title, signal: op ? op.abort.signal : undefined });
+    } catch (err) {
+      const mapped = backendErrorOf(err);
+      if (mapped instanceof RpcError && mapped.code === ERROR_CODES.notFound) {
+        throw new RpcError(mapped.code, mapped.message, { sessionId: params.sessionId });
+      }
+      throw mapped;
+    }
+    if (!isPlainObject(result) || typeof result.title !== "string") {
+      throw new RpcError(ERROR_CODES.internal, "Invalid title result from session");
+    }
+    return { title: result.title };
+  }
+
+  async function handleArchive(params, archived, requestId, op) {
+    requireInitialized();
+    if (!isPlainObject(params) || typeof params.sessionId !== "string" || !params.sessionId) {
+      throw new RpcError(ERROR_CODES.invalidParams, "Invalid params: sessionId");
+    }
+    if (typeof backend.setArchived !== "function") {
+      throw new RpcError(ERROR_CODES.methodNotFound, "Method not found: session/archive");
+    }
+    try {
+      await backend.setArchived({ sessionId: params.sessionId, archived, signal: op ? op.abort.signal : undefined });
+    } catch (err) {
+      const mapped = backendErrorOf(err);
+      if (mapped instanceof RpcError && mapped.code === ERROR_CODES.notFound) {
+        throw new RpcError(mapped.code, mapped.message, { sessionId: params.sessionId });
+      }
+      throw mapped;
+    }
+    return {};
+  }
+
+  function requireCapability(enabled, method) {
+    if (!enabled) throw new RpcError(ERROR_CODES.methodNotFound, "Method not found: " + method);
+  }
+
+  function capabilityState() {
+    return negotiated ? negotiated : { capabilities: legacyCapabilities() };
+  }
+
+  function dispatchRequest(method, params, id, op) {
+    const state = capabilityState();
+    const capabilities = state.capabilities ? state.capabilities : legacyCapabilities();
     switch (method) {
       case "initialize":
         return handleInitialize(params);
       case "session/new":
-        return handleNewSession(params, id);
+        return useBackend ? handleOpenSession("new", params, id, op) : handleNewSession(params, id, op);
+      case "session/load":
+        requireCapability(useBackend && capabilities.loadSession === true, method);
+        return handleOpenSession("load", params, id, op);
+      case "session/resume":
+        requireCapability(useBackend && Boolean(capabilities.sessionCapabilities && capabilities.sessionCapabilities.resume), method);
+        return handleOpenSession("resume", params, id, op);
+      case "session/fork":
+        requireCapability(useBackend && Boolean(capabilities.sessionCapabilities && capabilities.sessionCapabilities.fork), method);
+        return handleOpenSession("fork", params, id, op);
+      case "session/list":
+        requireCapability(useBackend && Boolean(capabilities.sessionCapabilities && capabilities.sessionCapabilities.list), method);
+        return handleListSessions(params, id, op);
+      case "session/set_config_option":
+        requireCapability(useBackend, method);
+        return handleSetConfigOption(params, id, op);
+      case "session/set_title":
+        requireCapability(useBackend && Boolean(capabilities.sessionCapabilities && capabilities.sessionCapabilities.title), method);
+        return handleSetTitle(params, id, op);
+      case "session/archive":
+        requireCapability(useBackend && Boolean(capabilities.sessionCapabilities && capabilities.sessionCapabilities.archive), method);
+        return handleArchive(params, true, id, op);
+      case "session/unarchive":
+        requireCapability(useBackend && Boolean(capabilities.sessionCapabilities && capabilities.sessionCapabilities.archive), method);
+        return handleArchive(params, false, id, op);
+      case "_lody/session/archive":
+        requireCapability(useBackend && Boolean(state.lody && state.lody.sessionArchive), method);
+        return handleArchive(params, true, id, op);
+      case "_lody/session/unarchive":
+        requireCapability(useBackend && Boolean(state.lody && state.lody.sessionArchive), method);
+        return handleArchive(params, false, id, op);
       case "session/prompt":
         return handlePrompt(params);
       case "session/close":
@@ -804,17 +1309,37 @@ export function serveAcp(options) {
   }
 
   function handleRequest(method, params, id) {
+    if (inFlightRequests.has(id)) {
+      sendError(id, ERROR_CODES.invalidRequest, "Invalid Request: duplicate request id");
+      return;
+    }
+    inFlightRequests.add(id);
+    const op = { cancelled: false, abort: new AbortController(), cancel: null };
+    pendingOps.set(id, op);
+    const finish = () => {
+      inFlightRequests.delete(id);
+      if (pendingOps.get(id) === op) pendingOps.delete(id);
+    };
     let promise;
     try {
-      promise = dispatchRequest(method, params, id);
+      promise = dispatchRequest(method, params, id, op);
     } catch (err) {
+      finish();
       respondError(id, err);
       return;
     }
     Promise.resolve(promise).then(async (result) => {
+      if (op.cancelled) {
+        finish();
+        return;
+      }
       await sendResult(id, result);
-      if (method === "session/new" && result && typeof result.sessionId === "string") {
-        const session = sessions.get(result.sessionId);
+      finish();
+      const opensSession = method === "session/new" || method === "session/load" || method === "session/resume" || method === "session/fork";
+      let sessionId = result && typeof result.sessionId === "string" ? result.sessionId : null;
+      if (!sessionId && opensSession && isPlainObject(params) && typeof params.sessionId === "string") sessionId = params.sessionId;
+      if (opensSession && sessionId) {
+        const session = sessions.get(sessionId);
         if (session && !session.closed) {
           await sendSessionUpdate(session, {
             sessionUpdate: "available_commands_update",
@@ -823,6 +1348,8 @@ export function serveAcp(options) {
         }
       }
     }, (err) => {
+      finish();
+      if (op.cancelled) return;
       respondError(id, err);
     });
   }

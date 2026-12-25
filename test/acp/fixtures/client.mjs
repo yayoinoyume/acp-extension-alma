@@ -31,6 +31,18 @@ export function spawnAdapter(options = {}) {
   return new AdapterClient(child);
 }
 
+export const backendAdapterPath = path.join(here, "backend-adapter.mjs");
+
+export function spawnBackendAdapter(options = {}) {
+  const child = spawn(process.execPath, [backendAdapterPath], {
+    cwd: options.cwd || repoRoot,
+    env: { ...(options.env || {}) },
+    stdio: ["pipe", "pipe", "pipe"],
+    shell: false,
+  });
+  return new AdapterClient(child);
+}
+
 export function isProcessAlive(pid) {
   try {
     process.kill(pid, 0);
