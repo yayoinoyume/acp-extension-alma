@@ -18,19 +18,39 @@ import {
   repoRoot,
 } from "./fixtures/client.mjs";
 
+const ownedTempDirs = new Set();
+let createdWorkBase = false;
+
 function makeTempDir() {
   const base = path.join(repoRoot, ".work");
-  fs.mkdirSync(base, { recursive: true });
-  return fs.mkdtempSync(path.join(base, "acp-fix-"));
+  if (!fs.existsSync(base)) {
+    fs.mkdirSync(base);
+    createdWorkBase = true;
+  }
+  const dir = fs.mkdtempSync(path.join(base, "acp-fix-"));
+  ownedTempDirs.add(dir);
+  return dir;
+}
+
+function removeKnownFile(file) {
+  try {
+    fs.unlinkSync(file);
+  } catch (err) {
+    if (!err || err.code !== "ENOENT") throw err;
+  }
 }
 
 function cleanupTempDir(dir) {
-  try {
-    fs.rmSync(dir, { recursive: true, force: true });
-  } catch {}
-  try {
+  if (!ownedTempDirs.has(dir)) throw new Error("temp directory is not owned: " + dir);
+  removeKnownFile(path.join(dir, "mcp.pid"));
+  removeKnownFile(path.join(dir, "factory.marker"));
+  removeKnownFile(path.join(dir, "close.marker"));
+  fs.rmdirSync(dir);
+  ownedTempDirs.delete(dir);
+  if (createdWorkBase && ownedTempDirs.size === 0) {
     fs.rmdirSync(path.join(repoRoot, ".work"));
-  } catch {}
+    createdWorkBase = false;
+  }
 }
 
 async function waitFor(check, timeoutMs, label) {
