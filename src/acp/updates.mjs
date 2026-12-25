@@ -128,12 +128,17 @@ function normalizeLocations(list) {
   return out;
 }
 
+const TITLE_SOURCES = new Set(["explicit", "generated", "fallback", "unset"]);
+
 function normalizeMeta(meta) {
   if (meta === undefined || meta === null) return undefined;
   if (!isPlainObject(meta)) return undefined;
   const keys = Object.keys(meta);
   if (keys.length !== 1 || keys[0] !== "lody") return undefined;
-  return isPlainObject(meta.lody) ? { lody: meta.lody } : undefined;
+  const lody = meta.lody;
+  if (!isPlainObject(lody)) return undefined;
+  if (typeof lody.titleSource === "string" && TITLE_SOURCES.has(lody.titleSource)) return { lody: { titleSource: lody.titleSource } };
+  return undefined;
 }
 
 function chunkUpdate(update, kind) {
@@ -152,6 +157,7 @@ export function createUpdateFilter(options) {
     if (typeof update.toolCallId !== "string" || !update.toolCallId) return null;
     if (typeof update.title !== "string") return null;
     const out = { sessionUpdate: "tool_call", toolCallId: update.toolCallId, title: update.title };
+    if (typeof update.name === "string") out.name = update.name;
     if (typeof update.kind === "string" && TOOL_KINDS.has(update.kind)) out.kind = update.kind;
     if (typeof update.status === "string" && TOOL_STATUSES.has(update.status)) out.status = update.status;
     const content = normalizeToolContent(update.content);
@@ -167,6 +173,7 @@ export function createUpdateFilter(options) {
     if (typeof update.toolCallId !== "string" || !update.toolCallId) return null;
     const out = { sessionUpdate: "tool_call_update", toolCallId: update.toolCallId };
     if (typeof update.title === "string") out.title = update.title;
+    if (typeof update.name === "string") out.name = update.name;
     if (typeof update.kind === "string" && TOOL_KINDS.has(update.kind)) out.kind = update.kind;
     if (typeof update.status === "string" && TOOL_STATUSES.has(update.status)) out.status = update.status;
     const content = normalizeToolContent(update.content);

@@ -79,6 +79,10 @@ function capabilitiesFor(profile) {
   if (profile === "no-fork-turn") {
     delete lody.forkAtTurn;
   }
+  if (profile === "loose-caps") {
+    lody.rateLimits = { version: 1 };
+    lody.sessionArchive = { version: 1 };
+  }
   return {
     loadSession: true,
     promptCapabilities: { image: true, audio: true, embeddedContext: true },
@@ -88,7 +92,15 @@ function capabilitiesFor(profile) {
   };
 }
 
-function loadReplay() {
+function loadReplay(env) {
+  const items = Number(env && env.ACP_BACKEND_REPLAY_ITEMS);
+  if (Number.isFinite(items) && items > 0) {
+    const out = [];
+    for (let i = 0; i < items; i++) {
+      out.push({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "r" + i + ":" + "x".repeat(8000) } });
+    }
+    return out;
+  }
   return [
     { sessionUpdate: "user_message_chunk", content: { type: "text", text: "replayed user" } },
     { sessionUpdate: "user_message_chunk", content: { type: "text", text: "/tool fixture-A/side_effect {}" } },
@@ -105,6 +117,8 @@ function loadReplay() {
 export function createFakeBackend(options = {}) {
   const profile = options.profile || "full";
   const env = options.env || {};
+  let usageTurn = 0;
+  const hangOnce = new Set();
 
   function record(event) {
     if (!env.ACP_BACKEND_RECORD_FILE) return;
@@ -142,6 +156,7 @@ export function createFakeBackend(options = {}) {
     }
 
     function applyConfigOption(configId, value) {
+      if (configId === "broken_result") return {};
       if (configId === "model") {
         if (typeof value !== "string" || !MODEL_OPTIONS.some((item) => item.value === value)) {
           throw almaError("Invalid model value", "ALMA_INVALID_PARAMS");
@@ -237,15 +252,15 @@ export function createFakeBackend(options = {}) {
         const updates = [
           { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "thinking" } },
           { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "answer" } },
-          { sessionUpdate: "tool_call", toolCallId: "tc-1", title: "Tool call", kind: "other", status: "pending", rawInput: { a: 1 } },
-          { sessionUpdate: "tool_call_update", toolCallId: "tc-1", status: "completed", content: [{ type: "content", content: { type: "text", text: "tool out" } }] },
+          { sessionUpdate: "tool_call", toolCallId: "tc-1", title: "Tool call", name: "echo", kind: "other", status: "pending", rawInput: { a: 1 } },
+          { sessionUpdate: "tool_call_update", toolCallId: "tc-1", name: "echo", status: "completed", content: [{ type: "content", content: { type: "text", text: "tool out" } }] },
           { sessionUpdate: "plan", entries: [{ content: "step", priority: "medium", status: "pending" }] },
           { sessionUpdate: "plan_update", plan: { type: "items", planId: "plan-1", entries: [{ content: "p", priority: "high", status: "in_progress" }] } },
           { sessionUpdate: "plan_removed", planId: "plan-1" },
           { sessionUpdate: "available_commands_update", availableCommands: [{ name: "tools", description: "List tools" }] },
           { sessionUpdate: "current_mode_update", currentModeId: "code" },
           { sessionUpdate: "config_option_update", configOptions: buildConfigOptions() },
-          { sessionUpdate: "session_info_update", title: "Updated title", _meta: { lody: { titleSource: "generated" } } },
+          { sessionUpdate: "session_info_update", title: "Updated title", _meta: { lody: { titleSource: "generated", extra: "leak" } } },
           { sessionUpdate: "usage_update", used: 10, size: 100, cost: { amount: 0.01, currency: "USD" } },
           { sessionUpdate: "subagent_update", sessionId: "child-1", title: "Child" },
           { sessionUpdate: "notice", severity: "info", title: "Notice", description: "detail" },
@@ -265,6 +280,32 @@ export function createFakeBackend(options = {}) {
           "string-update",
         ];
         for (const update of updates) await onUpdate(update);
+        return { stopReason: "end_turn" };
+      }
+      if (text === "ERR_BUSY") throw almaError("busy", "ALMA_BUSY");
+      if (text === "ERR_ABORTED") throw almaError("aborted", "ALMA_ABORTED");
+      if (text === "ERR_CLOSED") throw almaError("closed", "ALMA_SESSION_CLOSED");
+      if (text === "ERR_UNSUPPORTED") throw almaError("unsupported", "ALMA_UNSUPPORTED");
+      if (text === "USAGE") {
+        usageTurn += 1;
+        const modelRows = {
+          "model-1": { inputTokens: 10 * usageTurn, outputTokens: 5, cacheReadInputTokens: 2, cacheCreationInputTokens: 1, reasoningOutputTokens: 3, webSearchRequests: 0, costUSD: 0.01, contextWindow: 200000 },
+          "model-2": { inputTokens: 20 * usageTurn, outputTokens: 7, cacheReadInputTokens: 4 },
+        };
+        const deltaRows = { "model-2": { inputTokens: 20, outputTokens: 7, cacheReadInputTokens: 4 } };
+        const scopeId = "scope-" + usageTurn;
+        const calls = [
+          ["_lody/session/usage_update", { sessionId: sid, usage: { inputTokens: 1, outputTokens: 2, cacheReadInputTokens: 3, cacheCreationInputTokens: 4, reasoningOutputTokens: 5, webSearchRequests: 6, costUSD: 0.5, contextWindow: 200000 }, modelUsage: modelRows, delta: { usage: { inputTokens: 1, outputTokens: 2, cacheReadInputTokens: 3 }, modelUsage: deltaRows }, _meta: { lody: { usageScopeId: scopeId } } }],
+          ["_lody/session/usage_update", { sessionId: sid, usage: { inputTokens: 1, outputTokens: 2, cacheReadInputTokens: 0 }, modelUsage: modelRows, _meta: { lody: { usageScopeId: scopeId, extra: "drop" } } }],
+          ["_lody/session/usage_update", { sessionId: sid, usage: { inputTokens: 1, outputTokens: 2, cacheReadInputTokens: 0 }, modelUsage: { "model-1": { inputTokens: 1, outputTokens: 2 } } }],
+          ["_lody/session/usage_update", { sessionId: sid, usage: { inputTokens: 1, outputTokens: 2, cacheReadInputTokens: 0 }, _meta: { lody: { usageScopeId: "x".repeat(257) } } }],
+          ["_lody/session/usage_update", { sessionId: sid, usage: { inputTokens: 1, outputTokens: 2, cacheReadInputTokens: 0 }, delta: { usage: { inputTokens: "bad" }, modelUsage: {} } }],
+          ["_lody/session/usage_update", { sessionId: sid, usage: { inputTokens: 1, outputTokens: 2, cacheReadInputTokens: 0 }, modelUsage: { "model-1": { inputTokens: -1, outputTokens: 2, cacheReadInputTokens: 0 } } }],
+          ["_lody/session/usage_update", { sessionId: sid, usage: { inputTokens: 1, outputTokens: 2, cacheReadInputTokens: 0 }, modelUsage: {}, extra: "leak" }],
+          ["_lody/session/usage_update", { sessionId: sid, usage: { inputTokens: 1, outputTokens: 2, cacheReadInputTokens: 0, evil: 9 }, _meta: { lody: { usageScopeId: "scope-ok" }, other: { x: 1 } } }],
+          ["_lody/session/usage_update", { sessionId: sid, usage: { inputTokens: 1, outputTokens: 2, cacheReadInputTokens: 0 }, _meta: "bad" }],
+        ];
+        for (const [method, params] of calls) await onNotification(method, params);
         return { stopReason: "end_turn" };
       }
       if (text === "LODY") {
@@ -289,7 +330,7 @@ export function createFakeBackend(options = {}) {
 
     const session = {
       configOptions: minimal ? [] : buildConfigOptions(),
-      replay: args.action === "load" ? loadReplay() : undefined,
+      replay: args.action === "load" ? loadReplay(env) : undefined,
       async prompt(promptArgs) {
         return await prompt(promptArgs);
       },
@@ -330,6 +371,13 @@ export function createFakeBackend(options = {}) {
       initialConfig: args && args.initialConfig !== undefined ? args.initialConfig : null,
     });
     if (env.ACP_BACKEND_HANG_OPEN === "1") return await new Promise(() => {});
+    if (env.ACP_BACKEND_HANG_FIRST_OPEN === "1") {
+      const hangKey = (args && (args.sourceSessionId || args.sessionId)) || "none";
+      if (!hangOnce.has(hangKey)) {
+        hangOnce.add(hangKey);
+        return await new Promise(() => {});
+      }
+    }
     const delayMs = Number(env.ACP_BACKEND_DELAY_OPEN_MS || "0");
     if (Number.isFinite(delayMs) && delayMs > 0) await delay(delayMs);
     if (!args || typeof args !== "object") throw almaError("Invalid open arguments", "ALMA_INVALID_PARAMS");
@@ -344,7 +392,8 @@ export function createFakeBackend(options = {}) {
   async function listSessions(args = {}) {
     record({ event: "listSessions", cwd: args.cwd ?? null, cursor: args.cursor ?? null });
     if (args.cursor === "slow-cursor") {
-      await delay(300);
+      const slowMs = Number(env.ACP_BACKEND_SLOW_LIST_MS || "300");
+      await delay(Number.isFinite(slowMs) && slowMs > 0 ? slowMs : 300);
       return { sessions: [] };
     }
     let start = 0;
@@ -378,6 +427,15 @@ export function createFakeBackend(options = {}) {
   }
   if (profile !== "minimal") {
     backend.listSessions = listSessions;
+  }
+  if (profile !== "minimal" && profile !== "no-title-hook") {
+    backend.setTitle = async ({ sessionId, title, signal }) => {
+      record({ event: "setTitleBackend", sessionId, title });
+      if (signal && signal.aborted) throw almaError("Request cancelled", "ALMA_ABORTED");
+      if (isMissing(sessionId)) throw almaError("Session not found", "ALMA_NOT_FOUND");
+      if (typeof title !== "string" || title.trim().length === 0) throw almaError("Title is empty", "ALMA_INVALID_PARAMS");
+      return { title: title.trim().replace(/\s+/g, " ").slice(0, 80) };
+    };
   }
   return backend;
 }

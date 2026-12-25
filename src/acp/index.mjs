@@ -155,6 +155,83 @@ function toolTextContent(text) {
   return { type: "content", content: { type: "text", text } };
 }
 
+const KNOWN_REQUEST_METHODS = new Set([
+  "session/new",
+  "session/load",
+  "session/resume",
+  "session/fork",
+  "session/list",
+  "session/set_config_option",
+  "session/set_title",
+  "session/archive",
+  "session/unarchive",
+  "_lody/session/archive",
+  "_lody/session/unarchive",
+  "session/prompt",
+  "session/close",
+]);
+const ABORTED = Symbol("aborted");
+const USAGE_REQUIRED_COUNTERS = ["inputTokens", "outputTokens", "cacheReadInputTokens"];
+const USAGE_OPTIONAL_COUNTERS = ["cacheCreationInputTokens", "reasoningOutputTokens", "webSearchRequests", "costUSD", "contextWindow"];
+
+function raceWithAbort(promise, signal) {
+  if (!signal) return Promise.resolve(promise);
+  if (signal.aborted) return Promise.reject(ABORTED);
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(ABORTED);
+    signal.addEventListener("abort", onAbort, { once: true });
+    Promise.resolve(promise).then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      }
+    );
+  });
+}
+
+function normalizeModelUsage(raw) {
+  if (!isPlainObject(raw)) return null;
+  const out = {};
+  for (const field of USAGE_REQUIRED_COUNTERS) {
+    const value = raw[field];
+    if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return null;
+    out[field] = value;
+  }
+  for (const field of USAGE_OPTIONAL_COUNTERS) {
+    const value = raw[field];
+    if (value === undefined) continue;
+    if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return null;
+    if (field === "contextWindow" && value <= 0) return null;
+    out[field] = value;
+  }
+  return out;
+}
+
+function normalizeModelUsageMap(raw) {
+  if (!isPlainObject(raw)) return null;
+  const out = {};
+  for (const [model, row] of Object.entries(raw)) {
+    const next = normalizeModelUsage(row);
+    if (!next) return null;
+    out[model] = next;
+  }
+  return out;
+}
+
+function normalizeUsageScopeId(params) {
+  const meta = isPlainObject(params._meta) ? params._meta : null;
+  if (!meta) return undefined;
+  const lody = isPlainObject(meta.lody) ? meta.lody : null;
+  if (!lody) return undefined;
+  const scopeId = lody.usageScopeId;
+  if (typeof scopeId !== "string" || scopeId.length === 0 || scopeId.length > 256) return undefined;
+  return scopeId;
+}
+
 const LODY_NOTIFICATIONS = new Map([
   ["_lody/session/prompt_suggestion", "promptSuggestions"],
   ["_lody/subagents/event", "subagentEvents"],
@@ -186,11 +263,10 @@ function backendLodyCapabilities(backend, client) {
   if (versionOne(declared.sessionTitle)) out.sessionTitle = { version: 1 };
   if (versionOne(declared.forkAtTurn)) out.forkAtTurn = { version: 1 };
   if (versionOne(declared.sessionActivity)) out.sessionActivity = { version: 1 };
-  if (versionOne(declared.sessionArchive) && typeof backend.setArchived === "function") {
-    const mode = declared.sessionArchive.mode === "title-marker" ? "title-marker" : "native";
-    out.sessionArchive = { version: 1, mode };
+  if (versionOne(declared.sessionArchive) && (declared.sessionArchive.mode === "native" || declared.sessionArchive.mode === "title-marker") && typeof backend.setArchived === "function") {
+    out.sessionArchive = { version: 1, mode: declared.sessionArchive.mode };
   }
-  if (versionOne(declared.rateLimits) && declared.rateLimits.query === true) out.rateLimits = { version: 1, query: true };
+  if (versionOne(declared.rateLimits)) out.rateLimits = { version: 1 };
   return out;
 }
 
@@ -203,7 +279,7 @@ function backendCapabilities(backend, client) {
   if (session.resume) sessionCapabilities.resume = {};
   if (session.fork) sessionCapabilities.fork = {};
   if (session.archive && typeof backend.setArchived === "function") sessionCapabilities.archive = {};
-  if (session.title) sessionCapabilities.title = {};
+  if (session.title && typeof backend.setTitle === "function") sessionCapabilities.title = {};
   const capabilities = {
     loadSession: declared.loadSession === true,
     promptCapabilities: { image: prompt.image === true, audio: false, embeddedContext: prompt.embeddedContext === true },
@@ -219,6 +295,10 @@ function backendErrorOf(err) {
   if (err instanceof RpcError) return err;
   if (err && err.name === "AbortError") return new RpcError(ERROR_CODES.cancelled, "Request cancelled");
   if (err && err.code === "ALMA_NOT_FOUND") return new RpcError(ERROR_CODES.notFound, safeErrorMessage(err, "Session not found"));
+  if (err && err.code === "ALMA_ABORTED") return new RpcError(ERROR_CODES.cancelled, "Request cancelled");
+  if (err && err.code === "ALMA_BUSY") return new RpcError(ERROR_CODES.invalidRequest, safeErrorMessage(err, "Session is busy"));
+  if (err && err.code === "ALMA_SESSION_CLOSED") return new RpcError(ERROR_CODES.notFound, safeErrorMessage(err, "Session not found"));
+  if (err && err.code === "ALMA_UNSUPPORTED") return new RpcError(ERROR_CODES.methodNotFound, safeErrorMessage(err, "Method not found"));
   if (err && err.code === "ALMA_INVALID_PARAMS") return new RpcError(ERROR_CODES.invalidParams, safeErrorMessage(err, "Invalid params"));
   if (err && err.code === "ALMA_INVALID_ARGUMENT") return new RpcError(ERROR_CODES.invalidParams, safeErrorMessage(err, "Invalid params"));
   if (err && err.code === "invalid_params") return new RpcError(ERROR_CODES.invalidParams, safeErrorMessage(err, "Invalid params"));
@@ -281,8 +361,8 @@ export function serveAcp(options) {
   const pendingClientRequests = new Map();
   const pendingServerRequests = new Map();
   const pendingOps = new Map();
-  const pendingOpens = new Set();
-  const inFlightRequests = new Set();
+  const pendingOpens = new Map();
+  const inFlightRequests = new Map();
   let clientCapabilities = readClientCapabilities(undefined);
   let negotiated = null;
   let nextServerRequestId = 1;
@@ -719,6 +799,8 @@ export function serveAcp(options) {
       if (op) {
         if (op.cancelled) return;
         op.cancelled = true;
+        if (pendingOps.get(params.requestId) === op) pendingOps.delete(params.requestId);
+        if (inFlightRequests.get(params.requestId) === op) inFlightRequests.delete(params.requestId);
         if (typeof op.cancel === "function") {
           try {
             op.cancel();
@@ -851,7 +933,7 @@ export function serveAcp(options) {
     return await executeToolCommand(session, active, emit, resolved.tool, command.args);
   }
 
-  async function handlePrompt(params) {
+  async function handlePrompt(params, op) {
     requireInitialized();
     if (!isPlainObject(params) || typeof params.sessionId !== "string" || !params.sessionId) {
       throw new RpcError(ERROR_CODES.invalidParams, "Invalid params: sessionId");
@@ -859,6 +941,7 @@ export function serveAcp(options) {
     const session = sessions.get(params.sessionId);
     if (!session || session.closed) throw new RpcError(ERROR_CODES.notFound, "Session not found", { sessionId: params.sessionId });
     if (session.activePrompt) throw new RpcError(ERROR_CODES.invalidRequest, "Session already has an active prompt");
+    if (op) op.cancel = () => cancelActivePrompt(session);
     let parsed;
     try {
       parsed = session.backend
@@ -971,17 +1054,23 @@ export function serveAcp(options) {
       sanitized = { version: 1, sessionId: session.id, runId: params.runId, type: params.type };
       sanitized[key] = params[key];
     } else if (method === "_lody/session/usage_update") {
-      const usage = params.usage;
-      if (!isPlainObject(usage)) return Promise.resolve();
-      const fields = ["inputTokens", "outputTokens", "cacheReadInputTokens", "cacheCreationInputTokens", "reasoningOutputTokens", "webSearchRequests", "costUSD", "contextWindow"];
-      const next = {};
-      for (const field of fields) {
-        if (usage[field] === undefined) continue;
-        if (typeof usage[field] !== "number" || !Number.isFinite(usage[field])) return Promise.resolve();
-        next[field] = usage[field];
+      const usage = normalizeModelUsage(params.usage);
+      if (!usage) return Promise.resolve();
+      sanitized = { sessionId: session.id, usage };
+      if (params.modelUsage !== undefined) {
+        const modelUsage = normalizeModelUsageMap(params.modelUsage);
+        if (!modelUsage) return Promise.resolve();
+        sanitized.modelUsage = modelUsage;
       }
-      if (next.inputTokens === undefined || next.outputTokens === undefined || next.cacheReadInputTokens === undefined) return Promise.resolve();
-      sanitized = { sessionId: session.id, usage: next };
+      if (params.delta !== undefined) {
+        if (!isPlainObject(params.delta)) return Promise.resolve();
+        const deltaUsage = normalizeModelUsage(params.delta.usage);
+        const deltaModelUsage = normalizeModelUsageMap(params.delta.modelUsage);
+        if (!deltaUsage || !deltaModelUsage) return Promise.resolve();
+        sanitized.delta = { usage: deltaUsage, modelUsage: deltaModelUsage };
+      }
+      const scopeId = normalizeUsageScopeId(params);
+      if (scopeId !== undefined) sanitized._meta = { lody: { usageScopeId: scopeId } };
     } else if (method === "_lody/session/activity_update") {
       if (params.version !== 1) return Promise.resolve();
       if (params.state !== "idle" && params.state !== "running" && params.state !== "requires_action") return Promise.resolve();
@@ -1030,15 +1119,27 @@ export function serveAcp(options) {
       if (pendingOpens.has(params.sessionId)) throw new RpcError(ERROR_CODES.invalidRequest, "Session is already being opened");
     }
     const sessionId = action === "new" || action === "fork" ? randomUUID() : params.sessionId;
-    if (action === "load" || action === "resume") pendingOpens.add(params.sessionId);
+    const openToken = {};
+    const tracksPendingOpen = action === "load" || action === "resume";
+    if (tracksPendingOpen) pendingOpens.set(params.sessionId, openToken);
     const abort = new AbortController();
-    const creation = { abort, closed: false, cancelled: false, mcp: null, connectPromise: null, resourceClose: null };
+    const creation = { abort, closed: false, cancelled: false, mcp: null, connectPromise: null, resourceClose: null, record: null };
     pendingCreations.add(creation);
+    const releasePendingOpen = () => {
+      if (tracksPendingOpen && pendingOpens.get(params.sessionId) === openToken) pendingOpens.delete(params.sessionId);
+    };
+    const discardRecord = (record) => {
+      if (!record) return Promise.resolve();
+      if (sessions.get(record.id) === record) sessions.delete(record.id);
+      return closeSession(record).catch(() => {});
+    };
     if (op) {
       op.cancel = () => {
         creation.cancelled = true;
+        releasePendingOpen();
         abort.abort();
         closeCreationResources(creation);
+        discardRecord(creation.record);
       };
     }
     try {
@@ -1071,9 +1172,17 @@ export function serveAcp(options) {
       }
       if (turnId) openArgs.turnId = turnId;
       let session;
+      const openPromise = Promise.resolve().then(() => backend.openSession(openArgs));
       try {
-        session = await backend.openSession(openArgs);
+        session = await raceWithAbort(openPromise, abort.signal);
       } catch (err) {
+        if (err === ABORTED) {
+          openPromise.then((late) => {
+            if (late && typeof late === "object") closeResources(late, null).catch(() => {});
+          }, () => {});
+          await closeCreationResources(creation);
+          throw new RpcError(ERROR_CODES.cancelled, creation.cancelled ? "Request cancelled" : "Server is closing");
+        }
         await closeResources(null, mcp);
         if (creation.cancelled || closing || inputEnded) throw new RpcError(ERROR_CODES.cancelled, "Request cancelled");
         const mapped = backendErrorOf(err);
@@ -1082,7 +1191,7 @@ export function serveAcp(options) {
         }
         throw mapped;
       }
-      if (creation.cancelled || closing || inputEnded) {
+      if (creation.cancelled || closing || inputEnded || abort.signal.aborted) {
         await closeResources(session, mcp);
         throw new RpcError(ERROR_CODES.cancelled, creation.cancelled ? "Request cancelled" : "Server is closing");
       }
@@ -1105,19 +1214,32 @@ export function serveAcp(options) {
         updateFilter: createUpdateFilter({ clientCapabilities }),
       };
       sessions.set(sessionId, record);
+      creation.record = record;
       if (action === "load" && Array.isArray(session.replay)) {
         for (const update of session.replay) {
-          if (record.closed) break;
+          if (creation.cancelled || abort.signal.aborted || closing || inputEnded || record.closed) break;
+          if (isPlainObject(update) && update.sessionUpdate === "notice") continue;
           const clean = record.updateFilter(update);
-          if (clean) await sendSessionUpdate(record, clean);
+          if (!clean) continue;
+          try {
+            await raceWithAbort(sendSessionUpdate(record, clean), abort.signal);
+          } catch (err) {
+            if (err === ABORTED) break;
+            throw err;
+          }
+          await new Promise((resolve) => setImmediate(resolve));
         }
+      }
+      if (creation.cancelled || abort.signal.aborted || closing || inputEnded) {
+        await discardRecord(record);
+        throw new RpcError(ERROR_CODES.cancelled, creation.cancelled ? "Request cancelled" : "Server is closing");
       }
       const result = action === "new" || action === "fork" ? { sessionId } : {};
       if (configOptions.length > 0) result.configOptions = configOptions;
       return result;
     } finally {
       pendingCreations.delete(creation);
-      if (action === "load" || action === "resume") pendingOpens.delete(params.sessionId);
+      releasePendingOpen();
     }
   }
 
@@ -1201,7 +1323,10 @@ export function serveAcp(options) {
       }
       throw mapped;
     }
-    return { configOptions: normalizeConfigOptions(result && result.configOptions, clientCapabilities.booleanConfigOptions) };
+    if (!isPlainObject(result) || !Array.isArray(result.configOptions)) {
+      throw new RpcError(ERROR_CODES.internal, "Invalid config options result from session");
+    }
+    return { configOptions: normalizeConfigOptions(result.configOptions, clientCapabilities.booleanConfigOptions) };
   }
 
   async function handleSetTitle(params, requestId, op) {
@@ -1213,19 +1338,33 @@ export function serveAcp(options) {
       throw new RpcError(ERROR_CODES.invalidParams, "Invalid params: title");
     }
     const record = sessions.get(params.sessionId);
-    if (!record || record.closed) throw new RpcError(ERROR_CODES.notFound, "Session not found", { sessionId: params.sessionId });
-    if (typeof record.session.setTitle !== "function") {
-      throw new RpcError(ERROR_CODES.methodNotFound, "Method not found: session/set_title");
-    }
     let result;
-    try {
-      result = await record.session.setTitle({ title: params.title, signal: op ? op.abort.signal : undefined });
-    } catch (err) {
-      const mapped = backendErrorOf(err);
-      if (mapped instanceof RpcError && mapped.code === ERROR_CODES.notFound) {
-        throw new RpcError(mapped.code, mapped.message, { sessionId: params.sessionId });
+    if (record && !record.closed) {
+      if (typeof record.session.setTitle !== "function") {
+        throw new RpcError(ERROR_CODES.methodNotFound, "Method not found: session/set_title");
       }
-      throw mapped;
+      try {
+        result = await record.session.setTitle({ title: params.title, signal: op ? op.abort.signal : undefined });
+      } catch (err) {
+        const mapped = backendErrorOf(err);
+        if (mapped instanceof RpcError && mapped.code === ERROR_CODES.notFound) {
+          throw new RpcError(mapped.code, mapped.message, { sessionId: params.sessionId });
+        }
+        throw mapped;
+      }
+    } else {
+      if (typeof backend.setTitle !== "function") {
+        throw new RpcError(ERROR_CODES.methodNotFound, "Method not found: session/set_title");
+      }
+      try {
+        result = await backend.setTitle({ sessionId: params.sessionId, title: params.title, signal: op ? op.abort.signal : undefined });
+      } catch (err) {
+        const mapped = backendErrorOf(err);
+        if (mapped instanceof RpcError && mapped.code === ERROR_CODES.notFound) {
+          throw new RpcError(mapped.code, mapped.message, { sessionId: params.sessionId });
+        }
+        throw mapped;
+      }
     }
     if (!isPlainObject(result) || typeof result.title !== "string") {
       throw new RpcError(ERROR_CODES.internal, "Invalid title result from session");
@@ -1233,13 +1372,20 @@ export function serveAcp(options) {
     return { title: result.title };
   }
 
-  async function handleArchive(params, archived, requestId, op) {
+  async function handleArchive(params, archived, requestId, op, closeActive) {
     requireInitialized();
     if (!isPlainObject(params) || typeof params.sessionId !== "string" || !params.sessionId) {
       throw new RpcError(ERROR_CODES.invalidParams, "Invalid params: sessionId");
     }
     if (typeof backend.setArchived !== "function") {
       throw new RpcError(ERROR_CODES.methodNotFound, "Method not found: session/archive");
+    }
+    if (closeActive && archived) {
+      const record = sessions.get(params.sessionId);
+      if (record) {
+        if (sessions.get(params.sessionId) === record) sessions.delete(params.sessionId);
+        await closeSession(record).catch(() => {});
+      }
     }
     try {
       await backend.setArchived({ sessionId: params.sessionId, archived, signal: op ? op.abort.signal : undefined });
@@ -1262,11 +1408,12 @@ export function serveAcp(options) {
   }
 
   function dispatchRequest(method, params, id, op) {
+    if (method === "initialize") return handleInitialize(params);
+    if (!KNOWN_REQUEST_METHODS.has(method)) throw new RpcError(ERROR_CODES.methodNotFound, "Method not found: " + method);
+    requireInitialized();
     const state = capabilityState();
     const capabilities = state.capabilities ? state.capabilities : legacyCapabilities();
     switch (method) {
-      case "initialize":
-        return handleInitialize(params);
       case "session/new":
         return useBackend ? handleOpenSession("new", params, id, op) : handleNewSession(params, id, op);
       case "session/load":
@@ -1289,10 +1436,10 @@ export function serveAcp(options) {
         return handleSetTitle(params, id, op);
       case "session/archive":
         requireCapability(useBackend && Boolean(capabilities.sessionCapabilities && capabilities.sessionCapabilities.archive), method);
-        return handleArchive(params, true, id, op);
+        return handleArchive(params, true, id, op, true);
       case "session/unarchive":
         requireCapability(useBackend && Boolean(capabilities.sessionCapabilities && capabilities.sessionCapabilities.archive), method);
-        return handleArchive(params, false, id, op);
+        return handleArchive(params, false, id, op, false);
       case "_lody/session/archive":
         requireCapability(useBackend && Boolean(state.lody && state.lody.sessionArchive), method);
         return handleArchive(params, true, id, op);
@@ -1300,7 +1447,7 @@ export function serveAcp(options) {
         requireCapability(useBackend && Boolean(state.lody && state.lody.sessionArchive), method);
         return handleArchive(params, false, id, op);
       case "session/prompt":
-        return handlePrompt(params);
+        return handlePrompt(params, op);
       case "session/close":
         return handleCloseSession(params);
       default:
@@ -1313,11 +1460,11 @@ export function serveAcp(options) {
       sendError(id, ERROR_CODES.invalidRequest, "Invalid Request: duplicate request id");
       return;
     }
-    inFlightRequests.add(id);
     const op = { cancelled: false, abort: new AbortController(), cancel: null };
+    inFlightRequests.set(id, op);
     pendingOps.set(id, op);
     const finish = () => {
-      inFlightRequests.delete(id);
+      if (inFlightRequests.get(id) === op) inFlightRequests.delete(id);
       if (pendingOps.get(id) === op) pendingOps.delete(id);
     };
     let promise;

@@ -71,6 +71,7 @@ function normalizeResource(block) {
   const out = { type: "resource", resource: { uri: resource.uri } };
   if (mimeType !== undefined) out.resource.mimeType = mimeType;
   if (hasText) {
+    if (resource.text.length > MAX_TEXT_CHARS) throw invalidParams("Invalid params: resource text too large");
     out.resource.text = resource.text;
   } else {
     const bytes = decodedBytes(resource.blob);

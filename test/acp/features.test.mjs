@@ -5,6 +5,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import {
   spawnBackendAdapter,
+  attachAutoAllow,
   makeStdioServer,
   promptText,
   updatesSince,
@@ -159,7 +160,7 @@ test("v2 probe negotiates v1 with intersected capabilities and no session side e
           forkAtTurn: { version: 1 },
           sessionActivity: { version: 1 },
           sessionArchive: { version: 1, mode: "native" },
-          rateLimits: { version: 1, query: true },
+          rateLimits: { version: 1 },
         },
       },
     });
@@ -280,6 +281,7 @@ test("Lody startup config seeds model and reasoning effort and switching returns
     assert.equal(fast.configOptions.find((option) => option.id === "fast_mode").currentValue, true);
 
     await assert.rejects(() => client.request("session/set_config_option", { sessionId: first.sessionId, configId: "nope", value: "x" }), (err) => err.rpcError && err.rpcError.code === -32602);
+    await assert.rejects(() => client.request("session/set_config_option", { sessionId: first.sessionId, configId: "broken_result", value: "x" }), (err) => err.rpcError && err.rpcError.code === -32603);
     await assert.rejects(() => client.request("session/set_config_option", { sessionId: first.sessionId, configId: "model", value: "model-9" }), (err) => err.rpcError && err.rpcError.code === -32602);
     await assert.rejects(() => client.request("session/set_config_option", { sessionId: first.sessionId, configId: "fast_mode", value: true }), (err) => err.rpcError && err.rpcError.code === -32602);
     await assert.rejects(() => client.request("session/set_config_option", { sessionId: first.sessionId, configId: "model", type: "boolean", value: "model-1" }), (err) => err.rpcError && err.rpcError.code === -32602);
@@ -359,16 +361,18 @@ test("load replays ordered updates before responding while resume never replays"
       "usage_update",
       "session_info_update",
       "plan_update",
-      "notice",
     ]);
+    assert.equal(replay.some((update) => update.sessionUpdate === "notice"), false);
     assert.equal(replay[0].content.text, "replayed user");
     assert.equal(replay[1].content.text, "/tool fixture-A/side_effect {}");
     assert.equal(replay[2].content.text, "replayed agent");
     assert.equal(replay[5].title, "Loaded title");
     await client.waitFor((msg) => msg.method === "session/update" && msg.params && msg.params.sessionId === "load-1" && msg.params.update && msg.params.update.sessionUpdate === "available_commands_update");
     const responseIndex = loadResponseIndex;
-    const noticeIndex = client.messages.findIndex((msg) => msg.method === "session/update" && msg.params && msg.params.sessionId === "load-1" && msg.params.update && msg.params.update.sessionUpdate === "notice");
-    assert.ok(responseIndex > noticeIndex);
+    const planUpdateIndex = client.messages.findIndex((msg) => msg.method === "session/update" && msg.params && msg.params.sessionId === "load-1" && msg.params.update && msg.params.update.sessionUpdate === "plan_update");
+    assert.ok(responseIndex > planUpdateIndex);
+    assert.equal(client.messages.some((msg) => msg.method === "session/update" && msg.params && msg.params.sessionId === "load-1" && msg.params.update && msg.params.update.sessionUpdate === "notice"), false);
+    assert.equal(client.messages.some((msg) => msg.method === "_lody/session/usage_update"), false);
     assert.equal(client.serverRequests.filter((msg) => msg.method === "session/request_permission").length, 0);
     const commandsIndex = client.messages.findIndex((msg) => msg.method === "session/update" && msg.params && msg.params.sessionId === "load-1" && msg.params.update && msg.params.update.sessionUpdate === "available_commands_update");
     assert.ok(commandsIndex > responseIndex);
@@ -588,6 +592,7 @@ test("rich prompt blocks follow capabilities and keep mixed content order withou
       [{ type: "resource", resource: { uri: "file:///x.txt" } }],
       [{ type: "resource", resource: { uri: "file:///x.txt", text: "a", blob: "AA==" } }],
       [{ type: "resource", resource: { uri: "file:///x.txt", blob: "!!!" } }],
+      [{ type: "resource", resource: { uri: "file:///x.txt", text: "a".repeat(1000001) } }],
       [{ type: "resource_link", uri: "file:///x", name: 5 }],
       [{ type: "resource_link", uri: "file:///x", name: "x", size: 1.5 }],
       [{ type: "text", text: "a".repeat(1000001) }],
@@ -658,6 +663,8 @@ test("standard and Lody updates require capability agreement, valid shapes and s
     assert.equal(usageA.used, 10);
     assert.equal(usageA.size, 100);
     assert.deepEqual(usageA.cost, { amount: 0.01, currency: "USD" });
+    assert.equal(updatesA.find((update) => update.sessionUpdate === "tool_call").name, "echo");
+    assert.equal(updatesA.find((update) => update.sessionUpdate === "tool_call_update").name, "echo");
     const beforeNotifA = clientA.messages.length;
     const lodyA = await promptText(clientA, sessionA.sessionId, "LODY");
     assert.equal(lodyA.stopReason, "end_turn");
@@ -1005,5 +1012,284 @@ test("duplicate request ids and peer ids colliding with local permission ids sta
   } finally {
     await client.dispose();
     cleanupTempDir(dir);
+  }
+});
+
+
+test("usage notifications preserve modelUsage, delta and usageScopeId with field validation", async () => {
+  const client = spawnBackendAdapter({ env: { ACP_BACKEND_PROFILE: "full" } });
+  try {
+    await init(client, lodyCaps(), 1);
+    const session = await client.request("session/new", { cwd: repoRoot, mcpServers: [] });
+    await client.waitFor((msg) => msg.method === "session/update" && msg.params && msg.params.sessionId === session.sessionId && msg.params.update && msg.params.update.sessionUpdate === "available_commands_update");
+    const collect = async () => {
+      const before = client.messages.length;
+      const result = await promptText(client, session.sessionId, "USAGE");
+      assert.equal(result.stopReason, "end_turn");
+      return client.messages.slice(before).filter((msg) => msg.method === "_lody/session/usage_update").map((msg) => msg.params);
+    };
+    const modelRows = {
+      "model-1": { inputTokens: 10, outputTokens: 5, cacheReadInputTokens: 2, cacheCreationInputTokens: 1, reasoningOutputTokens: 3, webSearchRequests: 0, costUSD: 0.01, contextWindow: 200000 },
+      "model-2": { inputTokens: 20, outputTokens: 7, cacheReadInputTokens: 4 },
+    };
+    const first = await collect();
+    assert.equal(first.length, 6);
+    assert.deepEqual(first[0], {
+      sessionId: session.sessionId,
+      usage: { inputTokens: 1, outputTokens: 2, cacheReadInputTokens: 3, cacheCreationInputTokens: 4, reasoningOutputTokens: 5, webSearchRequests: 6, costUSD: 0.5, contextWindow: 200000 },
+      modelUsage: modelRows,
+      delta: {
+        usage: { inputTokens: 1, outputTokens: 2, cacheReadInputTokens: 3 },
+        modelUsage: { "model-2": { inputTokens: 20, outputTokens: 7, cacheReadInputTokens: 4 } },
+      },
+      _meta: { lody: { usageScopeId: "scope-1" } },
+    });
+    assert.deepEqual(first[1], {
+      sessionId: session.sessionId,
+      usage: { inputTokens: 1, outputTokens: 2, cacheReadInputTokens: 0 },
+      modelUsage: modelRows,
+      _meta: { lody: { usageScopeId: "scope-1" } },
+    });
+    assert.deepEqual(first[2], { sessionId: session.sessionId, usage: { inputTokens: 1, outputTokens: 2, cacheReadInputTokens: 0 } });
+    assert.deepEqual(first[3], { sessionId: session.sessionId, usage: { inputTokens: 1, outputTokens: 2, cacheReadInputTokens: 0 }, modelUsage: {} });
+    assert.deepEqual(first[4], { sessionId: session.sessionId, usage: { inputTokens: 1, outputTokens: 2, cacheReadInputTokens: 0 }, _meta: { lody: { usageScopeId: "scope-ok" } } });
+    assert.deepEqual(first[5], { sessionId: session.sessionId, usage: { inputTokens: 1, outputTokens: 2, cacheReadInputTokens: 0 } });
+    const second = await collect();
+    assert.equal(second.length, 6);
+    assert.equal(second[0].modelUsage["model-1"].inputTokens, 20);
+    assert.equal(second[0].modelUsage["model-2"].inputTokens, 40);
+    assert.deepEqual(second[0]._meta, { lody: { usageScopeId: "scope-2" } });
+    assert.equal(second[0].usage.inputTokens, 1);
+    const raw = JSON.stringify(first) + JSON.stringify(second);
+    assert.equal(raw.includes("leak"), false);
+    assert.equal(raw.includes("evil"), false);
+    assert.equal(raw.includes("extra"), false);
+    assert.equal(client.invalidLines.length, 0);
+  } finally {
+    await client.dispose();
+  }
+});
+
+test("set_title works for listed and closed sessions through the backend hook", async () => {
+  const dir = makeTempDir();
+  const recordFile = path.join(dir, "record.jsonl");
+  const client = spawnBackendAdapter({ env: { ACP_BACKEND_PROFILE: "full", ACP_BACKEND_RECORD_FILE: recordFile } });
+  try {
+    const initResult = await init(client, lodyCaps(), 1);
+    assert.deepEqual(initResult.agentCapabilities.sessionCapabilities.title, {});
+    const listed = await client.request("session/list", {});
+    const listedId = listed.sessions[0].sessionId;
+    const renamed = await client.request("session/set_title", { sessionId: listedId, title: "  Listed   Name  " });
+    assert.deepEqual(renamed, { title: "Listed Name" });
+    assert.ok(readRecord(recordFile).some((event) => event.event === "setTitleBackend" && event.sessionId === listedId && event.title === "  Listed   Name  "));
+    assert.equal(readRecord(recordFile).some((event) => event.event === "openSession"), false);
+    const opened = await client.request("session/new", { cwd: repoRoot, mcpServers: [] });
+    const active = await client.request("session/set_title", { sessionId: opened.sessionId, title: "Active Name" });
+    assert.deepEqual(active, { title: "Active Name" });
+    assert.ok(readRecord(recordFile).some((event) => event.event === "setTitle" && event.sessionId === opened.sessionId));
+    assert.equal(readRecord(recordFile).some((event) => event.event === "setTitleBackend" && event.sessionId === opened.sessionId), false);
+    await client.request("session/load", { sessionId: "load-title", cwd: repoRoot, mcpServers: [] });
+    assert.deepEqual(await client.request("session/close", { sessionId: "load-title" }), {});
+    const closedRename = await client.request("session/set_title", { sessionId: "load-title", title: "Closed Name" });
+    assert.deepEqual(closedRename, { title: "Closed Name" });
+    assert.ok(readRecord(recordFile).some((event) => event.event === "setTitleBackend" && event.sessionId === "load-title"));
+    await assert.rejects(() => client.request("session/set_title", { sessionId: "missing-any", title: "x" }), (err) => err.rpcError && err.rpcError.code === -32002 && err.rpcError.data && err.rpcError.data.sessionId === "missing-any");
+  } finally {
+    await client.dispose();
+    cleanupTempDir(dir);
+  }
+});
+
+test("title capability stays closed when the backend has no non-active title hook", async () => {
+  const client = spawnBackendAdapter({ env: { ACP_BACKEND_PROFILE: "no-title-hook" } });
+  try {
+    const result = await init(client, lodyCaps(), 1);
+    assert.equal("title" in result.agentCapabilities.sessionCapabilities, false);
+    const session = await client.request("session/new", { cwd: repoRoot, mcpServers: [] });
+    await assert.rejects(() => client.request("session/set_title", { sessionId: session.sessionId, title: "x" }), (err) => err.rpcError && err.rpcError.code === -32601);
+  } finally {
+    await client.dispose();
+  }
+});
+
+test("cancelling a hanging open releases request id and session id for retry", async () => {
+  const dir = makeTempDir();
+  const recordFile = path.join(dir, "record.jsonl");
+  const client = spawnBackendAdapter({ env: { ACP_BACKEND_PROFILE: "full", ACP_BACKEND_HANG_FIRST_OPEN: "1", ACP_BACKEND_RECORD_FILE: recordFile } });
+  try {
+    await init(client, lodyCaps(), 1);
+    const before = client.messages.length;
+    client.sendRaw(JSON.stringify({ jsonrpc: "2.0", id: 40, method: "session/load", params: { sessionId: "hang-1", cwd: repoRoot, mcpServers: [] } }) + "\n");
+    await waitFor(() => readRecord(recordFile).some((event) => event.event === "openSession" && event.sessionId === "hang-1"), 2000, "open record");
+    client.notify("$/cancel_request", { requestId: 40 });
+    const cancelled = await client.waitFor((msg) => msg.id === 40 && !msg.method, 3000, before);
+    assert.equal(cancelled.error.code, -32800);
+    const retried = await client.request("session/load", { sessionId: "hang-1", cwd: repoRoot, mcpServers: [] }, { id: 40 });
+    assert.ok(Array.isArray(retried.configOptions));
+    assert.equal(client.responseCount(40), 2);
+    const prompt = await promptText(client, "hang-1", "after-retry");
+    assert.equal(prompt.stopReason, "end_turn");
+    assert.equal(client.invalidLines.length, 0);
+  } finally {
+    await client.dispose();
+    cleanupTempDir(dir);
+  }
+});
+
+test("cancelling a load during replay stops replay and releases the session", async () => {
+  const dir = makeTempDir();
+  const recordFile = path.join(dir, "record.jsonl");
+  const closeMarker = path.join(dir, "close.marker");
+  const client = spawnBackendAdapter({ env: { ACP_BACKEND_PROFILE: "full", ACP_BACKEND_RECORD_FILE: recordFile, ACP_BACKEND_CLOSE_MARKER: closeMarker, ACP_BACKEND_REPLAY_ITEMS: "400" } });
+  try {
+    await init(client, lodyCaps(), 1);
+    const before = client.messages.length;
+    client.sendRaw(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "session/load", params: { sessionId: "big-1", cwd: repoRoot, mcpServers: [] } }) + "\n");
+    await client.waitFor((msg) => msg.method === "session/update" && msg.params && msg.params.sessionId === "big-1", 5000, before);
+    client.notify("$/cancel_request", { requestId: 2 });
+    const cancelled = await client.waitFor((msg) => msg.id === 2 && !msg.method && (msg.result || msg.error), 5000, before);
+    assert.equal(cancelled.error && cancelled.error.code, -32800);
+    await waitFor(() => readLines(closeMarker).includes("big-1"), 2000, "close marker");
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    const replayFrames = client.messages.slice(before).filter((msg) => msg.method === "session/update" && msg.params && msg.params.sessionId === "big-1");
+    assert.ok(replayFrames.length > 0);
+    assert.ok(replayFrames.length < 400, "replay should stop early, got " + replayFrames.length);
+    const responseIndex = client.messages.indexOf(cancelled);
+    const after = client.messages.slice(responseIndex + 1).filter((msg) => msg.method === "session/update" && msg.params && msg.params.sessionId === "big-1");
+    assert.equal(after.length, 0);
+    assert.equal(client.responseCount(2), 1);
+    await assert.rejects(() => promptText(client, "big-1", "after-cancel"), (err) => err.rpcError && err.rpcError.code === -32002);
+    const reloaded = await client.request("session/load", { sessionId: "big-1", cwd: repoRoot, mcpServers: [] }, { timeoutMs: 20000 });
+    assert.ok(Array.isArray(reloaded.configOptions));
+    assert.equal(client.invalidLines.length, 0);
+  } finally {
+    await client.dispose();
+    cleanupTempDir(dir);
+  }
+});
+
+test("stale completion does not release a newer request with the same id", async () => {
+  const dir = makeTempDir();
+  const recordFile = path.join(dir, "record.jsonl");
+  const closeMarker = path.join(dir, "close.marker");
+  const client = spawnBackendAdapter({
+    env: {
+      ACP_BACKEND_PROFILE: "full",
+      ACP_BACKEND_RECORD_FILE: recordFile,
+      ACP_BACKEND_DELAY_OPEN_MS: "250",
+      ACP_BACKEND_SLOW_LIST_MS: "1200",
+      ACP_BACKEND_CLOSE_MARKER: closeMarker,
+    },
+  });
+  try {
+    await init(client, lodyCaps(), 1);
+    const before = client.messages.length;
+    client.sendRaw(JSON.stringify({ jsonrpc: "2.0", id: 42, method: "session/new", params: { cwd: repoRoot, mcpServers: [] } }) + "\n");
+    await waitFor(() => readRecord(recordFile).some((event) => event.event === "openSession"), 2000, "open record");
+    client.notify("$/cancel_request", { requestId: 42 });
+    const cancelled = await client.waitFor((msg) => msg.id === 42 && !msg.method, 3000, before);
+    assert.equal(cancelled.error.code, -32800);
+    client.sendRaw(JSON.stringify({ jsonrpc: "2.0", id: 42, method: "session/list", params: { cursor: "slow-cursor" } }) + "\n");
+    await new Promise((resolve) => setTimeout(resolve, 450));
+    client.sendRaw(JSON.stringify({ jsonrpc: "2.0", id: 42, method: "session/list", params: {} }) + "\n");
+    const duplicate = await client.waitFor((msg) => msg.id === 42 && !msg.method && msg.error && msg.error.code === -32600, 3000, before);
+    assert.ok(duplicate);
+    const slowResult = await client.waitFor((msg) => msg.id === 42 && !msg.method && msg.result && Array.isArray(msg.result.sessions), 4000, before);
+    assert.deepEqual(slowResult.result, { sessions: [] });
+    assert.equal(client.responseCount(42), 3);
+    const opened = readRecord(recordFile).find((event) => event.event === "openSession");
+    assert.ok(readLines(closeMarker).includes(opened.sessionId));
+    assert.equal(client.invalidLines.length, 0);
+  } finally {
+    await client.dispose();
+    cleanupTempDir(dir);
+  }
+});
+
+test("cancelling a prompt request stops the active turn and clears session occupancy", async () => {
+  const client = spawnBackendAdapter({ env: { ACP_BACKEND_PROFILE: "full" } });
+  try {
+    await init(client, lodyCaps(), 1);
+    const session = await client.request("session/new", { cwd: repoRoot, mcpServers: [] });
+    await client.waitFor((msg) => msg.method === "session/update" && msg.params && msg.params.sessionId === session.sessionId && msg.params.update && msg.params.update.sessionUpdate === "available_commands_update");
+    const before = client.messages.length;
+    client.sendRaw(JSON.stringify({ jsonrpc: "2.0", id: 50, method: "session/prompt", params: { sessionId: session.sessionId, prompt: [{ type: "text", text: "SLOW" }] } }) + "\n");
+    await client.waitFor((msg) => msg.method === "session/update" && msg.params && msg.params.sessionId === session.sessionId && msg.params.update && msg.params.update.sessionUpdate === "agent_message_chunk", 3000, before);
+    client.notify("$/cancel_request", { requestId: 50 });
+    const cancelled = await client.waitFor((msg) => msg.id === 50 && !msg.method, 3000, before);
+    assert.equal(cancelled.error.code, -32800);
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    assert.equal(client.responseCount(50), 1);
+    const next = await promptText(client, session.sessionId, "after-cancel");
+    assert.equal(next.stopReason, "end_turn");
+    assert.equal(client.invalidLines.length, 0);
+  } finally {
+    await client.dispose();
+  }
+});
+
+test("standard archive closes the active session and reaps its tool processes", async () => {
+  const dir = makeTempDir();
+  const recordFile = path.join(dir, "record.jsonl");
+  const client = spawnBackendAdapter({ env: { ACP_BACKEND_PROFILE: "full", ACP_BACKEND_RECORD_FILE: recordFile } });
+  let pid = null;
+  try {
+    attachAutoAllow(client);
+    await init(client, lodyCaps(), 1);
+    const session = await client.request("session/new", { cwd: repoRoot, mcpServers: [makeStdioServer("A")] });
+    pid = Number(await toolResult(client, session.sessionId, "/tool fixture-A/pid {}"));
+    assert.equal(isProcessAlive(pid), true);
+    assert.deepEqual(await client.request("session/archive", { sessionId: session.sessionId }), {});
+    await waitForDead(pid, 2000);
+    assert.equal(isProcessAlive(pid), false);
+    await assert.rejects(() => promptText(client, session.sessionId, "after-archive"), (err) => err.rpcError && err.rpcError.code === -32002);
+    assert.ok(readRecord(recordFile).some((event) => event.event === "setArchived" && event.sessionId === session.sessionId && event.archived === true));
+    assert.deepEqual(await client.request("session/unarchive", { sessionId: session.sessionId }), {});
+    assert.deepEqual(await client.request("session/close", { sessionId: session.sessionId }), {});
+  } finally {
+    killIfAlive(pid);
+    await client.dispose();
+    cleanupTempDir(dir);
+  }
+});
+
+test("loose capability metadata is not advertised beyond implemented support", async () => {
+  const client = spawnBackendAdapter({ env: { ACP_BACKEND_PROFILE: "loose-caps" } });
+  try {
+    const result = await init(client, lodyCaps(), 1);
+    assert.deepEqual(result.agentCapabilities._meta.lody.rateLimits, { version: 1 });
+    assert.equal("sessionArchive" in result.agentCapabilities._meta.lody, false);
+    await assert.rejects(() => client.request("_lody/session/archive", { sessionId: "x" }), (err) => err.rpcError && err.rpcError.code === -32601);
+  } finally {
+    await client.dispose();
+  }
+});
+
+test("backend error codes map to protocol errors without leaking internals", async () => {
+  const client = spawnBackendAdapter({ env: { ACP_BACKEND_PROFILE: "full" } });
+  try {
+    await init(client, lodyCaps(), 1);
+    const session = await client.request("session/new", { cwd: repoRoot, mcpServers: [] });
+    const cases = [
+      ["ERR_BUSY", -32600],
+      ["ERR_ABORTED", -32800],
+      ["ERR_CLOSED", -32002],
+      ["ERR_UNSUPPORTED", -32601],
+    ];
+    for (const [text, code] of cases) {
+      await assert.rejects(() => promptText(client, session.sessionId, text), (err) => err.rpcError && err.rpcError.code === code, text);
+    }
+  } finally {
+    await client.dispose();
+  }
+});
+
+test("uninitialized capability-gated requests return -32600", async () => {
+  const client = spawnBackendAdapter({ env: { ACP_BACKEND_PROFILE: "full" } });
+  try {
+    await assert.rejects(() => client.request("session/list", {}), (err) => err.rpcError && err.rpcError.code === -32600);
+    await assert.rejects(() => client.request("session/load", { sessionId: "x", cwd: repoRoot, mcpServers: [] }), (err) => err.rpcError && err.rpcError.code === -32600);
+  } finally {
+    await client.dispose();
   }
 });
