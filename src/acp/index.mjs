@@ -4,7 +4,7 @@ import { StringDecoder } from "node:string_decoder";
 import { connectMcpServers, McpError } from "./mcp.mjs";
 
 const PROTOCOL_VERSION = 1;
-const DEFAULT_TIMEOUTS = { toolMs: 30000, permissionMs: 60000, mcpMs: 10000 };
+const DEFAULT_TIMEOUTS = { toolMs: 30000, permissionMs: 60000, mcpMs: 10000, closeMs: 1000 };
 const AVAILABLE_COMMANDS = [
   { name: "tools", description: "List tools available in this session" },
   { name: "tool", description: "Call a session tool with JSON arguments", input: { hint: "<tool-name> [json-object-arguments]" } },
@@ -44,6 +44,28 @@ function safeErrorMessage(err, fallback) {
   const oneLine = raw.replace(/\s+/g, " ").trim();
   if (!oneLine) return fallback || "Internal error";
   return oneLine.length > 300 ? oneLine.slice(0, 300) + "..." : oneLine;
+}
+
+function waitBounded(promise, ms) {
+  return new Promise((resolve) => {
+    let done = false;
+    const timer = setTimeout(() => {
+      if (done) return;
+      done = true;
+      resolve(false);
+    }, ms);
+    Promise.resolve(promise).then(() => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolve(true);
+    }, () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolve(true);
+    });
+  });
 }
 
 function isValidId(id) {
@@ -141,8 +163,11 @@ export function serveAcp(options) {
 
   let initialized = false;
   let inputEnded = false;
+  let closing = false;
   let cleanupPromise = null;
   const sessions = new Map();
+  const pendingCreations = new Set();
+  const pendingClientRequests = new Map();
   const pendingServerRequests = new Map();
   let nextServerRequestId = 1;
 
@@ -152,6 +177,7 @@ export function serveAcp(options) {
   });
 
   const outputQueue = [];
+  const drainWaiters = new Set();
   let outputPumping = false;
   let outputClosed = false;
   let inputPaused = false;
@@ -167,15 +193,37 @@ export function serveAcp(options) {
       const finish = () => {
         if (finished) return;
         finished = true;
+        drainWaiters.delete(finish);
         stdout.off("drain", finish);
         stdout.off("error", finish);
         stdout.off("close", finish);
         resolve();
       };
+      drainWaiters.add(finish);
       stdout.once("drain", finish);
       stdout.once("error", finish);
       stdout.once("close", finish);
     });
+  }
+
+  function rejectQueueItem(item, err) {
+    if (!item || item.settled) return;
+    item.settled = true;
+    item.reject(err);
+  }
+
+  function resolveQueueItem(item) {
+    if (!item || item.settled) return;
+    item.settled = true;
+    item.resolve();
+  }
+
+  function forceOutputClose() {
+    outputClosed = true;
+    for (const finish of Array.from(drainWaiters)) finish();
+    while (outputQueue.length > 0) {
+      rejectQueueItem(outputQueue.shift(), new Error("Output closed"));
+    }
   }
 
   function pauseInput() {
@@ -202,7 +250,7 @@ export function serveAcp(options) {
         const item = outputQueue[0];
         if (outputClosed) {
           outputQueue.shift();
-          item.reject(new Error("Output closed"));
+          rejectQueueItem(item, new Error("Output closed"));
           continue;
         }
         let ok;
@@ -210,16 +258,21 @@ export function serveAcp(options) {
           ok = stdout.write(item.line);
         } catch (err) {
           outputQueue.shift();
-          item.reject(err);
+          rejectQueueItem(item, err);
           continue;
         }
         if (ok === false) {
           pauseInput();
           await waitForDrain();
           resumeInput();
+          if (outputClosed) {
+            if (outputQueue[0] === item) outputQueue.shift();
+            rejectQueueItem(item, new Error("Output closed"));
+            continue;
+          }
         }
-        outputQueue.shift();
-        item.resolve();
+        if (outputQueue[0] === item) outputQueue.shift();
+        resolveQueueItem(item);
       }
     } finally {
       outputPumping = false;
@@ -227,9 +280,15 @@ export function serveAcp(options) {
   }
 
   function sendFrame(obj) {
-    const line = JSON.stringify(obj) + "\n";
+    if (outputClosed) return Promise.reject(new Error("Output closed"));
+    let line;
+    try {
+      line = JSON.stringify(obj) + "\n";
+    } catch (err) {
+      return Promise.reject(err);
+    }
     return new Promise((resolve, reject) => {
-      outputQueue.push({ line, resolve, reject });
+      outputQueue.push({ line, resolve, reject, settled: false });
       pumpOutput().catch(() => {});
     });
   }
@@ -297,7 +356,7 @@ export function serveAcp(options) {
     };
   }
 
-  async function handleNewSession(params) {
+  async function handleNewSession(params, requestId) {
     requireInitialized();
     if (!isPlainObject(params)) throw new RpcError(ERROR_CODES.invalidParams, "Invalid params");
     if (typeof params.cwd !== "string" || !params.cwd || !isAbsolute(params.cwd)) {
@@ -314,43 +373,107 @@ export function serveAcp(options) {
     }
     const rawServers = params.mcpServers === null ? [] : params.mcpServers;
     if (!Array.isArray(rawServers)) throw new RpcError(ERROR_CODES.invalidParams, "Invalid params: mcpServers");
-    let mcp;
-    try {
-      mcp = await connectMcpServers(rawServers, { handshakeTimeoutMs: timeouts.mcpMs });
-    } catch (err) {
-      if (err instanceof McpError && (err.code === "unsupported_transport" || err.code === "invalid_params")) {
-        throw new RpcError(ERROR_CODES.invalidParams, err.message);
-      }
-      throw new RpcError(ERROR_CODES.internal, err instanceof McpError ? err.message : "Failed to start MCP servers");
-    }
+    if (closing || inputEnded) throw new RpcError(ERROR_CODES.cancelled, "Server is closing");
     const sessionId = randomUUID();
     const abort = new AbortController();
-    let session;
-    try {
-      session = await createSession({ sessionId, cwd: params.cwd, signal: abort.signal });
-    } catch (err) {
-      await mcp.close().catch(() => {});
-      throw new RpcError(ERROR_CODES.internal, safeErrorMessage(err, "Failed to create session"));
-    }
-    if (!session || typeof session.prompt !== "function" || typeof session.cancel !== "function" || typeof session.close !== "function") {
-      try {
-        if (session && typeof session.close === "function") await session.close();
-      } catch {}
-      await mcp.close().catch(() => {});
-      throw new RpcError(ERROR_CODES.internal, "Invalid session object");
-    }
-    const record = {
-      id: sessionId,
-      cwd: params.cwd,
-      session,
-      mcp,
+    const creation = {
       abort,
-      activePrompt: null,
       closed: false,
-      closePromise: null,
+      cancelled: false,
+      mcp: null,
+      connectPromise: null,
+      resourceClose: null,
     };
-    sessions.set(sessionId, record);
-    return { sessionId };
+    pendingCreations.add(creation);
+    if (requestId !== undefined && requestId !== null) pendingClientRequests.set(requestId, creation);
+    try {
+      let mcp;
+      try {
+        creation.connectPromise = connectMcpServers(rawServers, {
+          cwd: params.cwd,
+          handshakeTimeoutMs: timeouts.mcpMs,
+          signal: abort.signal,
+        });
+        mcp = await creation.connectPromise;
+      } catch (err) {
+        if (creation.cancelled || creation.closed || closing || inputEnded) {
+          throw new RpcError(ERROR_CODES.cancelled, creation.cancelled ? "Request cancelled" : "Server is closing");
+        }
+        if (err instanceof McpError && (err.code === "unsupported_transport" || err.code === "invalid_params")) {
+          throw new RpcError(ERROR_CODES.invalidParams, safeErrorMessage(err, "Invalid MCP server"));
+        }
+        throw new RpcError(ERROR_CODES.internal, safeErrorMessage(err, "Failed to start MCP servers"));
+      }
+      creation.mcp = mcp;
+      if (creation.cancelled || creation.closed || closing || inputEnded) {
+        await closeCreationResources(creation);
+        throw new RpcError(ERROR_CODES.cancelled, creation.cancelled ? "Request cancelled" : "Server is closing");
+      }
+      let session;
+      try {
+        session = await createSession({ sessionId, cwd: params.cwd, signal: abort.signal });
+      } catch (err) {
+        if (creation.cancelled || creation.closed || closing || inputEnded) {
+          await closeResources(null, mcp);
+          throw new RpcError(ERROR_CODES.cancelled, creation.cancelled ? "Request cancelled" : "Server is closing");
+        }
+        await closeResources(null, mcp);
+        throw new RpcError(ERROR_CODES.internal, safeErrorMessage(err, "Failed to create session"));
+      }
+      if (creation.cancelled || creation.closed || closing || inputEnded) {
+        await closeResources(session, mcp);
+        throw new RpcError(ERROR_CODES.cancelled, creation.cancelled ? "Request cancelled" : "Server is closing");
+      }
+      if (!session || typeof session.prompt !== "function" || typeof session.cancel !== "function" || typeof session.close !== "function") {
+        await closeResources(session && typeof session.close === "function" ? session : null, mcp);
+        throw new RpcError(ERROR_CODES.internal, "Invalid session object");
+      }
+      const record = {
+        id: sessionId,
+        cwd: params.cwd,
+        session,
+        mcp,
+        abort,
+        activePrompt: null,
+        closed: false,
+        closePromise: null,
+      };
+      sessions.set(sessionId, record);
+      return { sessionId };
+    } finally {
+      pendingCreations.delete(creation);
+      if (requestId !== undefined && requestId !== null && pendingClientRequests.get(requestId) === creation) {
+        pendingClientRequests.delete(requestId);
+      }
+    }
+  }
+
+  function closeResources(sessionObj, mcp) {
+    const sessionClose = Promise.resolve().then(() => {
+      if (sessionObj && typeof sessionObj.close === "function") return sessionObj.close();
+      return undefined;
+    }).catch(() => {});
+    const mcpClose = Promise.resolve().then(() => (mcp ? mcp.close() : undefined)).catch(() => {});
+    return Promise.allSettled([mcpClose, waitBounded(sessionClose, timeouts.closeMs)]).then(() => undefined);
+  }
+
+  function closeCreationResources(creation) {
+    creation.closed = true;
+    creation.abort.abort();
+    if (creation.resourceClose) return creation.resourceClose;
+    if (creation.mcp) {
+      creation.resourceClose = closeResources(null, creation.mcp);
+      return creation.resourceClose;
+    }
+    if (creation.connectPromise) {
+      creation.resourceClose = Promise.resolve(creation.connectPromise).then((mcp) => {
+        creation.mcp = mcp;
+        return closeResources(null, mcp);
+      }, () => undefined).then(() => undefined);
+      return creation.resourceClose;
+    }
+    creation.resourceClose = Promise.resolve();
+    return creation.resourceClose;
   }
 
   function closeSession(session) {
@@ -368,14 +491,7 @@ export function serveAcp(options) {
       } catch {}
     }
     session.abort.abort();
-    session.closePromise = (async () => {
-      try {
-        await session.session.close();
-      } catch {}
-      try {
-        await session.mcp.close();
-      } catch {}
-    })();
+    session.closePromise = closeResources(session.session, session.mcp);
     return session.closePromise;
   }
 
@@ -453,8 +569,15 @@ export function serveAcp(options) {
     const entry = pendingServerRequests.get(msg.id);
     if (!entry) return;
     if (Object.prototype.hasOwnProperty.call(msg, "error")) {
-      const message = isPlainObject(msg.error) && typeof msg.error.message === "string" ? msg.error.message.slice(0, 300) : "Client error";
-      entry.reject(new Error(message));
+      const rpcCode = isPlainObject(msg.error) && typeof msg.error.code === "number" ? msg.error.code : null;
+      if (rpcCode === ERROR_CODES.cancelled) {
+        entry.reject(abortError());
+        return;
+      }
+      const message = isPlainObject(msg.error) ? safeErrorMessage(msg.error, "Client error") : "Client error";
+      const err = new Error(message);
+      err.rpcCode = rpcCode;
+      entry.reject(err);
     } else {
       entry.resolve(msg.result);
     }
@@ -470,7 +593,16 @@ export function serveAcp(options) {
     if (method === "$/cancel_request") {
       if (!isPlainObject(params)) return;
       const entry = pendingServerRequests.get(params.requestId);
-      if (entry) entry.reject(abortError());
+      if (entry) {
+        entry.reject(abortError());
+        return;
+      }
+      const creation = pendingClientRequests.get(params.requestId);
+      if (creation) {
+        creation.cancelled = true;
+        creation.abort.abort();
+        closeCreationResources(creation);
+      }
       return;
     }
   }
@@ -480,7 +612,10 @@ export function serveAcp(options) {
     const title = "Call tool " + tool.qualifiedName;
     const toolCall = { toolCallId, title, kind: "other", status: "pending", rawInput: args };
     await emit({ sessionUpdate: "tool_call", ...toolCall });
-    if (active.cancelled) return "cancelled";
+    if (active.cancelled) {
+      await emit({ sessionUpdate: "tool_call_update", toolCallId, status: "failed", content: [toolTextContent("Tool call cancelled")] });
+      return "cancelled";
+    }
     let permission;
     try {
       permission = await requestClient("session/request_permission", {
@@ -492,7 +627,7 @@ export function serveAcp(options) {
         ],
       }, { signal: active.controller.signal, timeoutMs: timeouts.permissionMs });
     } catch (err) {
-      if (active.cancelled || active.controller.signal.aborted || (err && (err.name === "AbortError" || err.code === "cancelled"))) {
+      if (active.cancelled || active.controller.signal.aborted || (err && (err.name === "AbortError" || err.code === "cancelled" || err.rpcCode === ERROR_CODES.cancelled))) {
         await emit({ sessionUpdate: "tool_call_update", toolCallId, status: "failed", content: [toolTextContent("Tool call cancelled")] });
         return "cancelled";
       }
@@ -528,7 +663,7 @@ export function serveAcp(options) {
     try {
       result = await session.mcp.callTool(tool, args, { timeoutMs: timeouts.toolMs, signal: active.controller.signal });
     } catch (err) {
-      if (active.cancelled || active.controller.signal.aborted || (err && (err.name === "AbortError" || err.code === "cancelled"))) {
+      if (active.cancelled || active.controller.signal.aborted || (err && (err.name === "AbortError" || err.code === "cancelled" || err.rpcCode === ERROR_CODES.cancelled))) {
         await emit({ sessionUpdate: "tool_call_update", toolCallId, status: "failed", content: [toolTextContent("Tool call cancelled")] });
         return "cancelled";
       }
@@ -536,6 +671,10 @@ export function serveAcp(options) {
       await emit({ sessionUpdate: "tool_call_update", toolCallId, status: "failed", content: [toolTextContent(message)] });
       await emit({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Tool " + tool.qualifiedName + " failed: " + message } });
       return active.cancelled ? "cancelled" : "end_turn";
+    }
+    if (active.cancelled) {
+      await emit({ sessionUpdate: "tool_call_update", toolCallId, status: "failed", content: [toolTextContent("Tool call cancelled")] });
+      return "cancelled";
     }
     const output = mapMcpContent(result);
     if (isPlainObject(result) && result.isError) {
@@ -602,6 +741,7 @@ export function serveAcp(options) {
         }
         await sendSessionUpdate(session, update);
       });
+      active.updateChain.catch(() => {});
       return active.updateChain;
     };
     const onUpdate = (update) => emit(update);
@@ -648,12 +788,12 @@ export function serveAcp(options) {
     return { stopReason };
   }
 
-  function dispatchRequest(method, params) {
+  function dispatchRequest(method, params, id) {
     switch (method) {
       case "initialize":
         return handleInitialize(params);
       case "session/new":
-        return handleNewSession(params);
+        return handleNewSession(params, id);
       case "session/prompt":
         return handlePrompt(params);
       case "session/close":
@@ -666,7 +806,7 @@ export function serveAcp(options) {
   function handleRequest(method, params, id) {
     let promise;
     try {
-      promise = dispatchRequest(method, params);
+      promise = dispatchRequest(method, params, id);
     } catch (err) {
       respondError(id, err);
       return;
@@ -724,18 +864,26 @@ export function serveAcp(options) {
     handleRequest(msg.method, msg.params, msg.id);
   }
 
-  function cleanup() {
+  function cleanup(reason) {
     if (cleanupPromise) return cleanupPromise;
+    closing = true;
     cleanupPromise = (async () => {
-      outputClosed = true;
-      while (outputQueue.length > 0) {
-        const item = outputQueue.shift();
-        item.reject(new Error("Output closed"));
-      }
+      const creations = Array.from(pendingCreations);
+      const sessionList = Array.from(sessions.values());
+      if (reason === "output") forceOutputClose();
       for (const entry of Array.from(pendingServerRequests.values())) entry.reject(abortError());
-      const list = Array.from(sessions.values());
-      await Promise.allSettled(list.map((session) => closeSession(session)));
+      const closePromises = [];
+      for (const creation of creations) closePromises.push(closeCreationResources(creation));
+      for (const session of sessionList) closePromises.push(closeSession(session));
+      await Promise.allSettled(closePromises);
       sessions.clear();
+      if (reason === "input") {
+        const deadline = Date.now() + Math.max(0, timeouts.closeMs);
+        while ((outputQueue.length > 0 || outputPumping) && Date.now() < deadline) {
+          await new Promise((resolve) => setTimeout(resolve, 5));
+        }
+      }
+      forceOutputClose();
       resolveDone();
     })();
     return cleanupPromise;
@@ -762,28 +910,28 @@ export function serveAcp(options) {
     const remainder = lineBuffer.trim();
     lineBuffer = "";
     if (remainder.length > 0) processLine(remainder);
-    cleanup();
+    cleanup("input");
   });
   stdin.on("error", () => {
     if (inputEnded) return;
     inputEnded = true;
-    cleanup();
+    cleanup("input");
   });
   stdin.on("close", () => {
     if (inputEnded) return;
     inputEnded = true;
-    cleanup();
+    cleanup("input");
   });
   if (stdoutEvents) {
     stdout.on("error", () => {
-      if (inputEnded) return;
+      forceOutputClose();
       inputEnded = true;
-      cleanup();
+      cleanup("output");
     });
     stdout.on("close", () => {
-      if (inputEnded) return;
+      forceOutputClose();
       inputEnded = true;
-      cleanup();
+      cleanup("output");
     });
   }
 
