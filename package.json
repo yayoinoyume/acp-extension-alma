@@ -1,0 +1,23 @@
+{
+  "name": "acp-extension-alma",
+  "version": "0.1.0",
+  "description": "ACP v1 adapter for Alma. See docs/usage.txt for usage and limitations.",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "bin": {
+    "alma-acp": "bin/alma-acp.mjs"
+  },
+  "files": [
+    "bin/alma-acp.mjs",
+    "src/acp/*.mjs",
+    "src/alma/*.mjs",
+    "docs/usage.txt"
+  ],
+  "scripts": {
+    "test": "node --test --test-concurrency=1 --test-reporter=spec test/acp/*.test.mjs test/alma/*.test.mjs test/integration/*.test.mjs",
+    "verify": "node --test --test-concurrency=1 --test-reporter=spec test/acp/*.test.mjs test/alma/*.test.mjs test/integration/*.test.mjs && node scripts/verify-package.mjs"
+  }
+}

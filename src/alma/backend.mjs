@@ -20,6 +20,7 @@ const OPEN_SESSION_KEYS = new Set(['action', 'sessionId', 'cwd', 'signal', 'sour
 const PROMPT_KEYS = new Set(['text', 'blocks', 'signal', 'onUpdate', 'onNotification']);
 const CONFIG_KEYS = new Set(['configId', 'value', 'signal']);
 const TITLE_KEYS = new Set(['title', 'signal']);
+const TITLE_BACKEND_KEYS = new Set(['sessionId', 'title', 'signal']);
 const LIST_KEYS = new Set(['cwd', 'cursor', 'signal']);
 const ARCHIVE_KEYS = new Set(['sessionId', 'archived', 'signal']);
 const USAGE_COUNTERS = [
@@ -254,7 +255,8 @@ function createUsageLedger() {
       for (const [modelKey, rows] of Object.entries(grouped)) {
         const total = sumUsageRows(rows);
         nextTotals[modelKey] = total;
-        deltaRows[modelKey] = buildUsageDiff(total, totals[modelKey]);
+        const diff = buildUsageDiff(total, totals[modelKey]);
+        if (USAGE_COUNTERS.some((key) => (diff[key] ?? 0) !== 0)) deltaRows[modelKey] = diff;
       }
       totals = nextTotals;
       return {
@@ -479,8 +481,10 @@ function mapPromptBlocks(blocks) {
 
 function getActiveMessages(thread, messages) {
   const list = Array.isArray(messages) ? messages : [];
-  const pathIds = thread.metadata && Array.isArray(thread.metadata.activePath) ? thread.metadata.activePath.filter((id) => typeof id === 'string' && id) : null;
-  if (pathIds && pathIds.length > 0) {
+  const hasActivePath = Boolean(thread.metadata) && Array.isArray(thread.metadata.activePath);
+  if (hasActivePath) {
+    const pathIds = thread.metadata.activePath.filter((id) => typeof id === 'string' && id);
+    if (pathIds.length === 0) return [];
     const byId = new Map();
     for (const message of list) {
       if (!isPlainObject(message) || message.threadId !== thread.id) continue;
@@ -935,6 +939,62 @@ export function createAlmaBackend(options = {}) {
     return result;
   }
 
+  async function setTitle(rawArgs) {
+    const args = rawArgs === undefined ? {} : rawArgs;
+    assertAllowedKeys(args, TITLE_BACKEND_KEYS, 'setTitle');
+    if (typeof args.sessionId !== 'string' || !args.sessionId) throw almaError('setTitle requires sessionId', 'ALMA_INVALID_PARAMS');
+    if (typeof args.title !== 'string') throw almaError('title must be a string', 'ALMA_INVALID_PARAMS');
+    const normalized = args.title.trim();
+    if (!normalized) throw almaError('title must not be empty', 'ALMA_INVALID_PARAMS');
+    const signal = args.signal;
+    if (signal !== undefined && (typeof signal !== 'object' || signal === null || typeof signal.aborted !== 'boolean')) {
+      throw almaError('setTitle signal must be an AbortSignal', 'ALMA_INVALID_PARAMS');
+    }
+    checkAbort(signal);
+    if (!stateDir) throw almaError('Alma session was not found', 'ALMA_NOT_FOUND');
+    const record = await readRecord(stateDir, args.sessionId);
+    if (!record) throw almaError('Alma session was not found', 'ALMA_NOT_FOUND');
+    if (record.endpoint !== endpointKey) throw almaError('Alma session was not found', 'ALMA_NOT_FOUND');
+    if (!workspacePathMatches(record.workspacePath, record.cwd)) throw almaError('Alma session was not found', 'ALMA_NOT_FOUND');
+    checkAbort(signal);
+    const threads = await requestJson(
+      baseUrl,
+      'GET',
+      '/api/threads?ids=' + encodeURIComponent(record.threadId),
+      undefined,
+      { timeoutMs: timeouts.requestMs, signal }
+    );
+    checkAbort(signal);
+    if (!Array.isArray(threads)) throw almaError('Alma returned an invalid thread response', 'ALMA_BAD_RESPONSE');
+    if (threads.length !== 1) throw almaError('Alma session was not found', 'ALMA_NOT_FOUND');
+    const thread = threads[0];
+    if (!isPlainObject(thread) || thread.id !== record.threadId || thread.workspaceId !== record.workspaceId) {
+      throw almaError('Alma session was not found', 'ALMA_NOT_FOUND');
+    }
+    const workspace = await requestJson(baseUrl, 'POST', '/api/workspaces/resolve-path', { path: record.cwd }, { timeoutMs: timeouts.requestMs, signal });
+    checkAbort(signal);
+    if (!isPlainObject(workspace) || workspace.id !== record.workspaceId || typeof workspace.path !== 'string' || !path.isAbsolute(workspace.path)) {
+      throw almaError('Alma session was not found', 'ALMA_NOT_FOUND');
+    }
+    if (path.resolve(workspace.path) !== path.resolve(record.workspacePath) || !workspacePathMatches(workspace.path, record.cwd)) {
+      throw almaError('Alma session was not found', 'ALMA_NOT_FOUND');
+    }
+    const updated = await requestJson(
+      baseUrl,
+      'PUT',
+      '/api/threads/' + encodeURIComponent(record.threadId),
+      { title: normalized },
+      { timeoutMs: timeouts.requestMs, signal }
+    );
+    checkAbort(signal);
+    if (!isPlainObject(updated) || typeof updated.title !== 'string' || !updated.title) {
+      throw almaError('Alma returned an invalid title response', 'ALMA_BAD_RESPONSE');
+    }
+    if (updated.id !== undefined && updated.id !== record.threadId) throw almaError('Alma returned an unexpected thread', 'ALMA_BAD_RESPONSE');
+    if (updated.workspaceId !== undefined && updated.workspaceId !== record.workspaceId) throw almaError('Alma returned an unexpected thread', 'ALMA_BAD_RESPONSE');
+    return { title: updated.title };
+  }
+
   async function setArchived(rawArgs) {
     const args = rawArgs === undefined ? {} : rawArgs;
     assertAllowedKeys(args, ARCHIVE_KEYS, 'setArchived');
@@ -985,6 +1045,7 @@ export function createAlmaBackend(options = {}) {
     agentCapabilities: buildCapabilities(Boolean(stateDir)),
     openSession,
     listSessions,
+    setTitle,
     setArchived,
   };
 }

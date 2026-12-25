@@ -1,0 +1,206 @@
+acp-extension-alma / alma-acp 使用说明
+=====================================
+
+本适配器是一个独立的 ACP v1 命令，把 Lody 等 ACP 宿主连接到本机已有的 Alma。
+它不修改 Alma 全局配置，不上传凭据，不连接远程 Alma，也不会停止 Alma 进程。
+
+版本：0.1.0（package.json 与 initialize 返回的 agentInfo 一致）
+许可证：MIT
+发布状态：尚未发布到 npm，仅支持源码直接运行或本地离线 npm 包。
+
+一、环境要求
+------------
+- Node.js >= 22.19（本次验证环境：Node.js 26.13.1、npm 11.20.0、Git 2.56.0）。
+- 本机 Alma 服务，参考版本 v0.4.3056，监听回环 HTTP 地址，默认 http://127.0.0.1:23001。
+- 仅支持 http + 回环地址（127.0.0.0/8、localhost、::1）；拒绝非回环、带凭据、带路径或重定向的地址。
+- 运行时不依赖任何第三方 npm 包，也不需要安装 Alma 或修改其设置。
+
+二、源码启动
+------------
+在仓库根目录直接运行：
+
+  node bin/alma-acp.mjs
+
+默认以 ACP v1 stdio 模式运行，连接 http://127.0.0.1:23001。
+标准输出 stdout 只写 ACP JSON-RPC 帧；诊断信息写到 stderr。
+
+常用参数：
+
+  --port <端口>           Alma 端口，默认 23001，范围 1-65535
+  --host <回环地址>       默认 127.0.0.1，只允许回环地址
+  --state-dir <绝对路径>  显式指定私有状态目录（必须为绝对路径）
+  --check                 仅执行一次回环健康探测 GET /api/health 后退出
+  --help                  显示命令行帮助并索引本文件
+  --version               显示版本号（acp-extension-alma 0.1.0）
+
+示例：
+
+  node bin/alma-acp.mjs --port 23001
+  node bin/alma-acp.mjs --state-dir /home/user/.local/state/acp-extension-alma
+  node bin/alma-acp.mjs --check
+  node bin/alma-acp.mjs --check --port 23001
+
+三、本地离线 npm 包用法
+----------------------
+本包没有发布到 npm，不执行网络安装。可以在仓库根目录生成离线包：
+
+  npm pack --offline --ignore-scripts
+
+然后在另一个独立目录安装刚生成的 tgz：
+
+  npm install --offline --ignore-scripts /绝对路径/acp-extension-alma-0.1.0.tgz
+
+安装后可直接调用：
+
+  /该目录/node_modules/.bin/alma-acp --version
+  /该目录/node_modules/.bin/alma-acp --check
+  /该目录/node_modules/.bin/alma-acp --port 23001
+
+包内只包含运行所需文件：package.json、LICENSE、bin/alma-acp.mjs、src/acp/*.mjs、
+src/alma/*.mjs、docs/usage.txt。包内不含测试、脚本、临时文件或内部资料。
+
+四、在 Lody 自定义 ACP 命令中启动
+--------------------------------
+Lody 的自定义 ACP 命令按 POSIX 风格分词后直接启动 argv，不经过 shell，不展开
+~、$HOME 等变量，也不支持管道、重定向或通配符。路径含空格或引号时必须用双引号包住。
+
+从源码启动的示例（请换成机器上的真实绝对路径）：
+
+  "/usr/bin/node" "/home/user/projects/acp extension alma/bin/alma-acp.mjs" --port 23001
+
+使用本地安装包入口的示例：
+
+  "/home/user/lody-alma/node_modules/.bin/alma-acp" --port 23001
+
+如需指定状态目录：
+
+  "/home/user/lody-alma/node_modules/.bin/alma-acp" --port 23001 --state-dir "/home/user/.local/state/acp-extension-alma"
+
+如果可执行文件路径本身含空格，同样加双引号：
+
+  "/home/user/my tools/node_modules/.bin/alma-acp"
+
+不要把参数写成 sh -c 或 bash -c；Lody 不需要 shell，也不会展开变量。
+
+五、回环探测
+------------
+--check 只向配置的 Alma 回环地址发送一次无凭据、无副作用的 GET /api/health：
+
+  node bin/alma-acp.mjs --check
+  node bin/alma-acp.mjs --check --port 23001 --host 127.0.0.1
+
+成功时 stdout 输出类似：
+
+  alma-acp: Alma reachable at http://127.0.0.1:23001 version=0.4.3056
+
+失败时退出码非 0，stderr 给出简短脱敏错误。--check 不会创建状态目录、不会发送消息、
+不会读取线程或模型列表，也不会调用付费模型。
+
+六、配置与状态位置
+------------------
+- 端口：默认 23001，可用 --port 或 --port=端口 覆盖。
+- 主机：默认 127.0.0.1，可用 --host 覆盖，但只接受回环地址。
+- 状态目录：
+  * Linux 默认：$XDG_STATE_HOME/acp-extension-alma（XDG_STATE_HOME 为绝对路径时），
+    否则 $HOME/.local/state/acp-extension-alma。
+  * Windows 默认：%LOCALAPPDATA%\acp-extension-alma。
+  * 可用 --state-dir /绝对路径 显式覆盖；相对路径会被拒绝。
+- 状态目录用于跨宿主工作目录、跨适配器重启恢复会话。目录权限 0700，记录文件权限 0600。
+- 每个会话对应一个 JSON 记录，文件名为 sessionId 的 SHA-256 加 .json。
+  记录只保存：version、sessionId、endpoint、cwd、workspaceId、workspacePath、threadId。
+  不保存对话正文、模型选择或标题。
+- 探测、initialize、空会话（尚未发送首条消息）不会创建状态目录、线程或记录；
+  首次真实对话建立 Alma 线程后才写入记录。
+- 恢复要求：endpoint、cwd、workspaceId、workspacePath、threadId 全部匹配。
+  修改 cwd、端口或换机器后旧记录会被拒绝，不会误读其他线程。
+- 想丢弃某个会话记录时，可在适配器未运行时删除对应 .json 文件；不要手工编辑记录内容。
+- 测试和验证必须显式使用隔离的 --state-dir，不要指向真实用户状态目录。
+
+七、已验证的功能
+----------------
+协议与生命周期：
+- ACP v1 stdio；Lody 先试 protocolVersion 2 时会返回 protocolVersion 1 完成降级。
+- initialize 返回 agentInfo：name=alma-acp，version=0.1.0。
+- session/new、session/prompt 多轮对话、session/cancel、session/close。
+- 流式 agent_message_chunk、agent_thought_chunk，以及 Alma 工具 part 到
+  tool_call / tool_call_update 的映射。
+- 取消后不再向客户端输出迟到的更新；取消后可继续发送下一轮。
+- 连接中断、Alma 错误帧、超时和异常退出会给出脱敏错误并清理资源，不停止 Alma。
+- stdin EOF 或 SIGINT/SIGTERM 时关闭本适配器打开的会话、WebSocket 和 MCP 子进程。
+
+会话与高级功能：
+- session/list：只读取本连接器私有索引，按记录中的 threadId 用
+  GET /api/threads?ids=... 查询，不调用全量 GET /api/threads。
+- session/load：按 activePath 回放用户/助手文本、图片、推理和工具调用；
+  不重放用量、不重计 usage；空 activePath 不回放废弃分支。
+- session/resume：恢复会话但不回放历史。
+- session/fork：支持普通分支（默认最后一条活动消息）和可证实的 turnId 定位
+  （turnId 为 Alma 助手消息 ID）；未知 turnId 明确拒绝，不会悄然改为最后一条。
+- session/set_title：活动会话走 session.setTitle；未打开或已关闭的列表项走
+  backend.setTitle，经私有索引校验端点、记录、线程、工作区和路径归属后，
+  用 PUT /api/threads/<threadId> 修改标题；无效记录不会创建隐藏工作区。
+- session/archive / session/unarchive：只修改本连接器拥有线程的 metadata.gtdStatus，
+  可恢复原状态；不会级联修改其他线程。
+- 模型与推理档位：从 GET /api/models 读取，经 configOptions 和
+  session/set_config_option 切换，下一轮 generate_response 携带 model / reasoningEffort。
+- Lody 扩展：_lody/session/usage_update（多模型累计 modelUsage、delta、
+  usageScopeId，历史回放不重计）、_lody/subagents/event（需要客户端能力协商）、
+  session_info_update 标题来源标记。
+- 每会话 stdio MCP 服务器：仅在 session/new / load / resume / fork 中按该会话配置启动，
+  不写全局配置，不跨会话共享。工具只通过显式斜杠命令 /tools 与
+  /tool <工具名> [JSON 参数] 调用；每次调用都向客户端发送 session/request_permission，
+  只有 allow_once 才执行，拒绝、取消、超时都不会执行。Alma 原生工具始终 noTools:true。
+- 提示内容：text、resource_link、内嵌 resource（文本或图片）、image（PNG/JPEG/GIF/WebP
+  base64）按顺序映射；音频明确拒绝。大于 64 KiB 的合法单帧和图片已通过集成测试。
+
+八、暂不支持或未宣告的功能
+--------------------------
+- 不支持非回环 Alma、HTTPS、带用户名密码或重定向的端点；不支持远程连接 Alma。
+- 不支持音频输入、MCP http/sse 传输、session/delete、additionalDirectories、
+  systemPrompt，以及 session/new 中的 configOptions 参数。
+- 不宣告 Lody 的 promptSuggestions、steering、compaction、tasks、goal、
+  sessionActivity、rateLimits、worktreeProject、sessionHistory、mcpApps 等扩展能力。
+- 不修改 Alma 全局配置（不调用 settings、providers、mcp-servers 等接口），
+  不把全局工具注册当作会话隔离。
+- 不让模型回复自动执行命令；工具只能由显式 /tool 命令触发并逐次确认。
+- 不读取或修改非本连接器创建的线程；不直接访问 Alma 数据库或迁移。
+- 不发布 npm 包、不部署、不合并生产分支。
+- 未在真实 Lody 界面或真实 Alma 上做端到端联调（本机未安装 Alma 可执行文件）；
+  已做的是真实命令入口 + 协议层 + Alma 后端 + 受控回环 HTTP/WebSocket 服务，
+  以及一次对默认回环地址的 --check 探测。
+
+九、常见错误
+------------
+- Alma endpoint must point at a loopback address：--host 不是回环地址。
+- Alma endpoint must use http on a loopback address：协议不是 http 或地址含路径/凭据。
+- Alma request failed ... ECONNREFUSED：Alma 未启动或端口不对，先用 --check 探测。
+- Alma request timed out：Alma 响应超时，检查 Alma 状态或网络回环。
+- Alma session was not found：会话记录不存在、端点/cwd/工作区/线程不匹配，或不属于本连接器。
+- Session is already active / Session is already being opened：同一会话已打开或正在打开。
+- title must not be empty：session/set_title 的 title 为空。
+- Unsupported content block type: audio：发送了音频块。
+- Unsupported session parameter: ...：发送了未支持的 additionalDirectories/systemPrompt 等参数。
+- Invalid MCP server ...：MCP 配置不合法、重名或传输不是 stdio。
+- Permission denied / Permission request timed out：工具调用未获允许，未执行。
+- Output closed / Request cancelled：宿主断开或主动取消，适配器会清理本次资源。
+所有错误信息均做单行截断和脱敏，不输出凭据、路径参数之外的用户内容。
+
+十、测试与验证
+--------------
+在仓库根目录执行：
+
+  npm test
+  npm run verify
+  node --test --test-concurrency=1 --test-reporter=spec test/integration/*.test.mjs
+
+npm run verify 会串行运行 ACP、Alma、集成测试，并执行 scripts/verify-package.mjs：
+后者在 .work/ 下独占临时目录中真实执行离线 npm pack、检查包清单、解包，并从独立
+工作目录用解包入口做 --version、协议握手和回环往返；结束后清理自己创建的临时文件。
+
+十一、限制与注意
+----------------
+- 本连接器只面向本机 Alma 回环 HTTP/WebSocket API，接口参考 Alma v0.4.3056。
+- 真实 Alma 的线程归属依赖私有记录；不要在多个状态目录间复制记录，也不要伪造记录。
+- 标题、fork、归档、用量等行为只在对应 Alma API 与私有记录校验通过时生效。
+- 默认状态目录只用于正常运行；自动化测试、验证和排查请始终显式传入隔离的 --state-dir。
+- 不要用本适配器修改 Alma 全局设置、登录凭据或计费配置。
