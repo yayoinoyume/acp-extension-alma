@@ -345,7 +345,11 @@ test('cancel and close abort pending approvals, post deny and clear polling', as
     });
     await server.waitFor(() => release !== null);
     if (mode === 'cancel') await session.cancel();
-    else await session.close();
+    else {
+      await session.close();
+      assert.equal(approvalPosts(server).length, 1);
+      assert.deepEqual(approvalPosts(server)[0].body, { requestId: 'req-' + mode, response: { action: 'deny' } });
+    }
     const result = await pending;
     assert.equal(result.stopReason, 'cancelled');
     assert.equal(aborted, true);
@@ -358,7 +362,7 @@ test('cancel and close abort pending approvals, post deny and clear polling', as
   }
 });
 
-test('POST 409 and 404 responses are ignored without failing the turn or reprompting', async (t) => {
+test('POST 409 and 404 responses are ignored, not retried, and do not fail the turn or reprompt', async (t) => {
   const server = await startFakeAlma();
   t.after(() => server.close());
   let current = null;
@@ -382,6 +386,8 @@ test('POST 409 and 404 responses are ignored without failing the turn or repromp
       },
     });
     await server.waitFor(() => approvalPosts(server).length === before + 1);
+    await wait(650);
+    assert.equal(approvalPosts(server).length, before + 1);
     const { conn, threadId, mid } = current;
     server.setThreadStatus(threadId, { busy: false, state: 'done' });
     conn.send(generationCompletedFrame(threadId, { assistantMessageId: mid, turnEndReason: 'stop' }));
@@ -393,6 +399,237 @@ test('POST 409 and 404 responses are ignored without failing the turn or repromp
     { requestId: 'req-1', response: { action: 'allow_once' } },
     { requestId: 'req-2', response: { action: 'allow_once' } },
   ]);
+  await session.close();
+});
+
+test('handoff websocket opens before generate_response with requestPermission and closes with the turn', async (t) => {
+  const server = await startFakeAlma();
+  t.after(() => server.close());
+  let openAtGenerate = -1;
+  server.onGenerate = (frame, conn) => {
+    openAtGenerate = server.handoffSockets.size;
+    const { threadId, mid } = simpleTurn(frame, conn);
+    conn.send(generationCompletedFrame(threadId, { assistantMessageId: mid, turnEndReason: 'stop' }));
+  };
+  const session = createAlmaSession({ sessionId: 's-handoff-ws', cwd: '/work/project', baseUrl: server.url });
+  const result = await session.prompt({ text: 'run', requestPermission: async () => true });
+  assert.equal(result.stopReason, 'end_turn');
+  assert.equal(openAtGenerate, 1);
+  assert.equal(server.handoffUpgradeRequests, 1);
+  const openIndex = server.events.findIndex((e) => e.type === 'handoff_ws_open');
+  const generateIndex = server.events.findIndex((e) => e.type === 'generate_response');
+  assert.ok(openIndex >= 0 && generateIndex > openIndex);
+  await server.waitFor(() => server.handoffSockets.size === 0 && server.sockets.size === 0);
+  await session.close();
+  assert.equal(server.handoffSockets.size, 0);
+  assert.equal(server.sockets.size, 0);
+});
+
+test('turns without requestPermission do not open the handoff websocket', async (t) => {
+  const server = await startFakeAlma();
+  t.after(() => server.close());
+  server.onGenerate = (frame, conn) => {
+    const { threadId, mid } = simpleTurn(frame, conn);
+    conn.send(generationCompletedFrame(threadId, { assistantMessageId: mid, turnEndReason: 'stop' }));
+  };
+  const session = createAlmaSession({ sessionId: 's-handoff-none', cwd: '/work/project', baseUrl: server.url });
+  assert.equal((await session.prompt({ text: 'run' })).stopReason, 'end_turn');
+  assert.equal(server.handoffUpgradeRequests, 0);
+  assert.equal(server.events.filter((e) => e.type === 'handoff_ws_open').length, 0);
+  await server.waitFor(() => server.sockets.size === 0);
+  await session.close();
+});
+
+test('a rejected handoff websocket does not fail the turn or approval polling', async (t) => {
+  const server = await startFakeAlma({ handoffReject: true });
+  t.after(() => server.close());
+  let current = null;
+  server.onGenerate = (frame, conn) => {
+    const { threadId, mid } = simpleTurn(frame, conn);
+    current = { conn, threadId, mid };
+    server.state.approvals.push({ requestId: 'req-reject', threadId, title: 'Allow?', metadata: { command: 'echo hi' } });
+  };
+  const session = createAlmaSession({ sessionId: 's-handoff-reject', cwd: '/work/project', baseUrl: server.url, timeouts: { idleMs: 5000, requestMs: 1000, cancelMs: 50 } });
+  const pending = session.prompt({ text: 'run', requestPermission: async () => true });
+  await server.waitFor(() => approvalPosts(server).length === 1);
+  const { conn, threadId, mid } = current;
+  server.setThreadStatus(threadId, { busy: false, state: 'done' });
+  conn.send(generationCompletedFrame(threadId, { assistantMessageId: mid, turnEndReason: 'stop' }));
+  assert.equal((await pending).stopReason, 'end_turn');
+  assert.equal(server.handoffUpgradeRequests, 1);
+  assert.equal(server.handoffSockets.size, 0);
+  assert.equal(approvalPosts(server).length, 1);
+  assert.deepEqual(approvalPosts(server)[0].body, { requestId: 'req-reject', response: { action: 'allow_once' } });
+  await session.close();
+});
+
+test('the handoff websocket reconnects after an unexpected close during an active turn', async (t) => {
+  const server = await startFakeAlma();
+  t.after(() => server.close());
+  let current = null;
+  server.onGenerate = (frame, conn) => {
+    const { threadId, mid } = simpleTurn(frame, conn);
+    current = { conn, threadId, mid };
+  };
+  const session = createAlmaSession({ sessionId: 's-handoff-reconnect', cwd: '/work/project', baseUrl: server.url, timeouts: { idleMs: 5000, requestMs: 1000, cancelMs: 50 } });
+  const pending = session.prompt({ text: 'run', requestPermission: async () => true });
+  await server.waitFor(() => server.handoffSockets.size === 1 && current !== null);
+  for (const conn of server.handoffSockets) conn.drop();
+  await server.waitFor(() => server.events.filter((e) => e.type === 'handoff_ws_open').length === 2 && server.handoffSockets.size === 1);
+  const { conn, threadId, mid } = current;
+  server.setThreadStatus(threadId, { busy: false, state: 'done' });
+  conn.send(generationCompletedFrame(threadId, { assistantMessageId: mid, turnEndReason: 'stop' }));
+  assert.equal((await pending).stopReason, 'end_turn');
+  await server.waitFor(() => server.handoffSockets.size === 0 && server.sockets.size === 0);
+  await session.close();
+});
+
+test('non-array or failing approval polls are ignored without failing the turn', async (t) => {
+  const server = await startFakeAlma();
+  t.after(() => server.close());
+  let turn = 0;
+  server.onGenerate = (frame, conn) => {
+    turn += 1;
+    const { threadId, mid } = simpleTurn(frame, conn);
+    setTimeout(() => {
+      server.setThreadStatus(threadId, { busy: false, state: 'done' });
+      conn.send(generationCompletedFrame(threadId, { assistantMessageId: mid, turnEndReason: 'stop' }));
+    }, 600);
+  };
+  const session = createAlmaSession({ sessionId: 's-approval-bad-get', cwd: '/work/project', baseUrl: server.url, timeouts: { idleMs: 5000, requestMs: 1000, cancelMs: 50 } });
+  server.state.approvals = { not: 'an array' };
+  const first = await session.prompt({ text: 'non-array', requestPermission: async () => true });
+  assert.equal(first.stopReason, 'end_turn');
+  server.state.approvals = [];
+  server.state.failures['GET /api/handoff/tool-approvals'] = { status: 500, error: 'poll failed' };
+  const second = await session.prompt({ text: 'error', requestPermission: async () => true });
+  assert.equal(second.stopReason, 'end_turn');
+  delete server.state.failures['GET /api/handoff/tool-approvals'];
+  assert.equal(turn, 2);
+  assert.ok(getCount(server) >= 2);
+  await session.close();
+});
+
+test('tool_output_set arriving before any part still emits rawInput on the first tool_call', async (t) => {
+  const server = await startFakeAlma();
+  t.after(() => server.close());
+  server.onGenerate = (frame, conn) => {
+    const { threadId, mid } = simpleTurn(frame, conn);
+    conn.send(
+      messageDeltaFrame(threadId, mid, [
+        { type: 'tool_output_set', messageId: mid, threadId, seq: 1, toolCallId: 'call-first', input: { file_path: '/tmp/a' }, output: { read: true }, state: 'output-available' },
+      ])
+    );
+    conn.send(generationCompletedFrame(threadId, { assistantMessageId: mid, turnEndReason: 'stop' }));
+  };
+  const updates = [];
+  const session = createAlmaSession({ sessionId: 's-tool-output-first', cwd: '/work/project', baseUrl: server.url });
+  const result = await session.prompt({ text: 'run', onUpdate: (u) => updates.push(u) });
+  assert.equal(result.stopReason, 'end_turn');
+  const toolCalls = updates.filter((u) => u.sessionUpdate === 'tool_call');
+  assert.deepEqual(toolCalls, [
+    { sessionUpdate: 'tool_call', toolCallId: 'call-first', title: 'tool', name: 'tool', status: 'completed', rawInput: { file_path: '/tmp/a' } },
+  ]);
+  const completed = updates.find((u) => u.sessionUpdate === 'tool_call_update' && u.toolCallId === 'call-first');
+  assert.ok(completed);
+  assert.deepEqual(completed.content, [{ type: 'content', content: { type: 'text', text: JSON.stringify({ read: true }) } }]);
+  await session.close();
+});
+
+test('POST 5xx is retried on later polls without reprompting the same requestId', async (t) => {
+  const server = await startFakeAlma();
+  t.after(() => server.close());
+  let current = null;
+  server.onGenerate = (frame, conn) => {
+    const { threadId, mid } = simpleTurn(frame, conn);
+    current = { conn, threadId, mid };
+    server.state.approvals.push({ requestId: 'req-500', threadId, title: 'Allow?', metadata: { command: 'echo hi' } });
+  };
+  server.state.failures['POST /api/handoff/tool-approvals'] = { status: 500, error: 'temporary' };
+  let prompts = 0;
+  const session = createAlmaSession({ sessionId: 's-approval-500', cwd: '/work/project', baseUrl: server.url, timeouts: { idleMs: 5000, requestMs: 1000, cancelMs: 50 } });
+  const pending = session.prompt({
+    text: 'retry',
+    requestPermission: async () => {
+      prompts += 1;
+      return true;
+    },
+  });
+  await server.waitFor(() => approvalPosts(server).length === 1);
+  delete server.state.failures['POST /api/handoff/tool-approvals'];
+  await server.waitFor(() => approvalPosts(server).length === 2);
+  assert.equal(prompts, 1);
+  assert.deepEqual(approvalPosts(server).map((r) => r.body), [
+    { requestId: 'req-500', response: { action: 'allow_once' } },
+    { requestId: 'req-500', response: { action: 'allow_once' } },
+  ]);
+  const { conn, threadId, mid } = current;
+  server.setThreadStatus(threadId, { busy: false, state: 'done' });
+  conn.send(generationCompletedFrame(threadId, { assistantMessageId: mid, turnEndReason: 'stop' }));
+  assert.equal((await pending).stopReason, 'end_turn');
+  await wait(650);
+  assert.equal(approvalPosts(server).length, 2);
+  assert.equal(prompts, 1);
+  await session.close();
+});
+
+test('approval entries with active=false are skipped while active ones are handled', async (t) => {
+  const server = await startFakeAlma();
+  t.after(() => server.close());
+  let current = null;
+  server.onGenerate = (frame, conn) => {
+    const { threadId, mid } = simpleTurn(frame, conn);
+    current = { conn, threadId, mid };
+    server.state.approvals.push({ requestId: 'req-inactive', threadId, active: false, title: 'Stale', metadata: { command: 'echo stale' } });
+    server.state.approvals.push({ requestId: 'req-active', threadId, title: 'Allow?', metadata: { command: 'echo hi' } });
+  };
+  const seen = [];
+  const session = createAlmaSession({ sessionId: 's-approval-active', cwd: '/work/project', baseUrl: server.url, timeouts: { idleMs: 5000, requestMs: 1000, cancelMs: 50 } });
+  const pending = session.prompt({
+    text: 'active',
+    requestPermission: async (request) => {
+      seen.push(request.requestId);
+      return true;
+    },
+  });
+  await server.waitFor(() => approvalPosts(server).length === 1);
+  assert.deepEqual(seen, ['req-active']);
+  assert.deepEqual(approvalPosts(server).map((r) => r.body), [{ requestId: 'req-active', response: { action: 'allow_once' } }]);
+  const { conn, threadId, mid } = current;
+  server.setThreadStatus(threadId, { busy: false, state: 'done' });
+  conn.send(generationCompletedFrame(threadId, { assistantMessageId: mid, turnEndReason: 'stop' }));
+  assert.equal((await pending).stopReason, 'end_turn');
+  await wait(650);
+  assert.deepEqual(seen, ['req-active']);
+  assert.equal(approvalPosts(server).length, 1);
+  assert.equal(server.state.approvals.some((a) => a.requestId === 'req-inactive'), true);
+  await session.close();
+});
+
+test('approval bookkeeping is cleared between turns', async (t) => {
+  const server = await startFakeAlma();
+  t.after(() => server.close());
+  let current = null;
+  server.onGenerate = (frame, conn) => {
+    const { threadId, mid } = simpleTurn(frame, conn);
+    current = { conn, threadId, mid };
+    server.state.approvals.push({ requestId: 'req-reuse', threadId, title: 'Allow?', metadata: { command: 'echo once' } });
+  };
+  server.state.onApprovalResponse = () => {
+    const { conn, threadId, mid } = current;
+    server.setThreadStatus(threadId, { busy: false, state: 'done' });
+    conn.send(generationCompletedFrame(threadId, { assistantMessageId: mid, turnEndReason: 'stop' }));
+  };
+  const seen = [];
+  const session = createAlmaSession({ sessionId: 's-approval-reuse', cwd: '/work/project', baseUrl: server.url, timeouts: { idleMs: 5000, requestMs: 1000, cancelMs: 50 } });
+  const requestPermission = async (request) => {
+    seen.push(request.requestId);
+    return true;
+  };
+  assert.equal((await session.prompt({ text: 'one', requestPermission })).stopReason, 'end_turn');
+  assert.equal((await session.prompt({ text: 'two', requestPermission })).stopReason, 'end_turn');
+  assert.deepEqual(seen, ['req-reuse', 'req-reuse']);
+  assert.equal(approvalPosts(server).length, 2);
   await session.close();
 });
 

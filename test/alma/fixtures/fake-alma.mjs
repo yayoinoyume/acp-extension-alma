@@ -65,6 +65,8 @@ export async function startFakeAlma(options = {}) {
   const threads = [];
   const workspaces = new Map();
   const sockets = new Set();
+  const handoffSockets = new Set();
+  const events = [];
   const state = {
     health: options.health ?? { status: 'ok', version: '0.4.3056-fake' },
     redirects: options.redirects ?? {},
@@ -79,6 +81,7 @@ export async function startFakeAlma(options = {}) {
     branchOverrides: options.branchOverrides ?? null,
     approvals: options.approvals ?? [],
     onApprovalResponse: options.onApprovalResponse ?? null,
+    handoffReject: options.handoffReject === true,
     runStatus: new Map(),
     holds: new Map(),
   };
@@ -86,6 +89,7 @@ export async function startFakeAlma(options = {}) {
   let workspaceSeq = 0;
   let threadSeq = 0;
   let messageSeq = 0;
+  let handoffUpgradeRequests = 0;
 
   function nextThreadId() {
     let id;
@@ -167,6 +171,7 @@ export async function startFakeAlma(options = {}) {
       }
       if (!frame || typeof frame !== 'object') return;
       frames.push(frame);
+      if (frame.type === 'generate_response') events.push({ type: 'generate_response' });
       const handler = frame.type === 'generate_response' ? state.onGenerate : frame.type === 'stop_generation' ? state.onStop : null;
       if (!handler) return;
       const result = handler(frame, conn);
@@ -214,6 +219,7 @@ export async function startFakeAlma(options = {}) {
     socket.on('close', () => {
       closed = true;
       sockets.delete(conn);
+      if (handoffSockets.delete(conn)) events.push({ type: 'handoff_ws_close' });
     });
     return conn;
   }
@@ -242,7 +248,15 @@ export async function startFakeAlma(options = {}) {
     }
     const failure = state.failures[key];
     if (failure) {
-      res.writeHead(failure.status ?? 500, { 'content-type': 'application/json' });
+      const failureStatus = failure.status ?? 500;
+      if (req.method === 'POST' && url.pathname === '/api/handoff/tool-approvals' && (failureStatus === 404 || failureStatus === 409)) {
+        const failedId = body && typeof body.requestId === 'string' ? body.requestId : '';
+        if (failedId && Array.isArray(state.approvals)) {
+          const failedIndex = state.approvals.findIndex((item) => item && item.requestId === failedId);
+          if (failedIndex !== -1) state.approvals.splice(failedIndex, 1);
+        }
+      }
+      res.writeHead(failureStatus, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ error: failure.error ?? 'scripted failure' }));
       return;
     }
@@ -484,9 +498,18 @@ export async function startFakeAlma(options = {}) {
 
   server.on('upgrade', (req, socket) => {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1');
-    if (url.pathname !== '/ws/threads') {
+    const isThreads = url.pathname === '/ws/threads';
+    const isHandoff = url.pathname === '/ws/handoff/tool-approvals';
+    if (!isThreads && !isHandoff) {
       socket.end('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
       return;
+    }
+    if (isHandoff) {
+      handoffUpgradeRequests += 1;
+      if (state.handoffReject) {
+        socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+        return;
+      }
     }
     const key = req.headers['sec-websocket-key'];
     if (!key) {
@@ -494,6 +517,7 @@ export async function startFakeAlma(options = {}) {
       return;
     }
     const accept = crypto.createHash('sha1').update(key + WS_GUID).digest('base64');
+    if (isHandoff) events.push({ type: 'handoff_ws_open' });
     socket.write(
       'HTTP/1.1 101 Switching Protocols\r\n' +
         'Upgrade: websocket\r\n' +
@@ -501,8 +525,12 @@ export async function startFakeAlma(options = {}) {
         'Sec-WebSocket-Accept: ' + accept + '\r\n\r\n'
     );
     const conn = createConnection(socket);
-    sockets.add(conn);
-    if (state.sendSnapshot) conn.send({ type: 'generating_snapshot', data: { ids: [], compacting: [] } });
+    if (isThreads) {
+      sockets.add(conn);
+      if (state.sendSnapshot) conn.send({ type: 'generating_snapshot', data: { ids: [], compacting: [] } });
+    } else {
+      handoffSockets.add(conn);
+    }
   });
 
   await new Promise((resolve, reject) => {
@@ -608,6 +636,8 @@ export async function startFakeAlma(options = {}) {
   async function close() {
     for (const conn of sockets) conn.drop();
     sockets.clear();
+    for (const conn of handoffSockets) conn.drop();
+    handoffSockets.clear();
     await new Promise((resolve) => {
       server.close(() => resolve());
       if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
@@ -622,6 +652,11 @@ export async function startFakeAlma(options = {}) {
     threads,
     messages,
     sockets,
+    handoffSockets,
+    events,
+    get handoffUpgradeRequests() {
+      return handoffUpgradeRequests;
+    },
     state,
     waitFor,
     close,

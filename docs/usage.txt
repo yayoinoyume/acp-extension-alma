@@ -174,18 +174,37 @@ Lody 的自定义 ACP 命令按 POSIX 风格分词后直接启动 argv，不经�
   Glob、Grep、Read、Edit、Write、NotebookEdit、WebFetch、WebSearch、ToolSearch
   共 18 个 toolKeys），不再发送 noTools；不发送 enabledMCPServerIds，不启用任何
   全局 MCP server，也不修改 Alma 全局设置、providers、mcp-servers 或线程 tools 字段。
-- Alma 原生工具审批：只在活动回合内轮询只读 GET /api/handoff/tool-approvals
+- Alma 原生工具审批：在活动回合且调用方提供 requestPermission 回调时，发送
+  generate_response 之前先连接回环 WebSocket
+  ws://<alma-host>:<alma-port>/ws/handoff/tool-approvals 并等待打开（有界超时，
+  最多 2 秒且不超过 connectMs）；连接失败或被拒绝不会中断回合，仍继续用下面的
+  GET/POST 轮询。该连接不解析消息，收到 show/resolved 之类帧会直接忽略；回合活跃
+  期间若意外断开，最多重连 2 次；回合结束、取消或关闭时立即关闭该连接并清理计时器，
+  不影响 /ws/threads 连接。没有 requestPermission 回调的回合不会建立该连接。
+  该 WebSocket 是让 Alma 侧认为存在 handoff 审批监听者的前置条件（Alma 在没有任何
+  Electron 窗口且没有该 WebSocket 监听者时会以 no-window 直接拒绝，不会挂起等待
+  审批）。
+  连接之外，只在活动回合内轮询只读 GET /api/handoff/tool-approvals
   （间隔 500ms，回合结束、取消或关闭后立即停止）。仅处理 threadId 与本会话线程
-  完全相等、requestId 为非空字符串且尚未处理过的请求；其他线程、缺少 threadId
-  或 requestId 的请求一律忽略，不提示也不回答。对匹配请求向 ACP 客户端发送
-  session/request_permission，只提供 allow_once 与 reject_once 两个选项，不提供
-  allow_always，也不写入任何持久授权；toolCall 使用 metadata.toolCallId（缺失时用
-  基于 requestId 的稳定 id），title 用 request.title 或 metadata.command，status
-  为 pending、kind 为 other，rawInput 包含 metadata 字段（含 command）。
+  完全相等、requestId 为非空字符串、active 不为 false 且尚未处理过的请求；其他
+  线程、缺少 threadId 或 requestId、active 为 false 的请求一律忽略，不提示也不回答。
+  对匹配请求向 ACP 客户端发送 session/request_permission，只提供 allow_once 与
+  reject_once 两个选项，不提供 allow_always，也不写入任何持久授权；toolCall 使用
+  metadata.toolCallId（缺失时用基于 requestId 的稳定 id），title 用 request.title
+  或 metadata.command，status 为 pending、kind 为 other，rawInput 包含 metadata
+  字段（含 command）。
   只有客户端返回 selected/allow_once 时才 POST allow_once，其余情况（拒绝、取消、
   超时、非法响应、异常）都 POST deny；拒绝、取消、超时不会执行该工具调用。
-  取消、关闭或回合结束会中止等待并尽力对未解决请求 POST deny；POST 返回 409/404
-  视为已解决并忽略，不重复提示，也不使回合失败。同一 requestId 只提示一次。
+  取消、关闭或回合结束会中止等待并尽力对未解决请求 POST deny；关闭会话时会有上限地
+  等待未完成的 deny 请求发出，不无限阻塞。POST 返回 409/404 视为已解决并忽略；
+  其他 POST 失败会在后续轮询中重试（最多 5 次尝试），重试不会再次向 ACP 客户端
+  弹出同一 requestId 的权限请求，也不使回合失败。同一回合内同一 requestId 只提示
+  一次，回合结束或关闭时清理审批记录。
+  前置条件与限制：Alma 0.4.3076 的 Go 前端处理回合实测不发审批请求；只有当 Alma
+  自身运行在会发审批请求的路径上（例如 Node-only 模式并设置 ALMA_HEADLESS=1、
+  ALMA_TOOL_APPROVAL=ask，具体以实际 Alma 版本和运维启动参数为准）才可能触发审批。
+  本适配器不修改 Alma 启动参数、环境变量或全局配置，因此不能保证所有模式下都会出现
+  审批提示；真机触发条件仍需运维实测。
 - 每会话 stdio MCP 服务器：仅在 session/new / load / resume / fork 中按该会话配置启动，
   不写全局配置，不跨会话共享。Alma 没有单会话 MCP 注册入口（注册 MCP server 只能
   写 Alma 全局配置），所以本适配器不把 Lody MCP 工具注册进 Alma，模型无法自动调用
@@ -215,7 +234,8 @@ Lody 的自定义 ACP 命令按 POSIX 风格分词后直接启动 argv，不经�
 - 不发布 npm 包、不部署、不合并生产分支。
 - 未在真实 Lody 界面或真实 Alma 上做端到端联调；已做的是真实命令入口 + 协议层 +
   Alma 后端 + 受控回环 HTTP/WebSocket 服务，以及一次对默认回环地址的 --check 探测。
-  原生工具与审批流程只在受控 fixture 中验证，未在真实 Alma 上实际触发工具调用。
+  原生工具、审批流程与 handoff WebSocket 监听只在受控 fixture 中验证，未在真实
+  Alma 上实际触发工具调用或审批请求。
 
 九、常见错误
 ------------
@@ -248,8 +268,12 @@ npm run verify 会串行运行 ACP、Alma、集成测试，并执行 scripts/ver
 十一、限制与注意
 ----------------
 - 本连接器只面向本机 Alma 回环 HTTP/WebSocket API，接口参考 Alma v0.4.3076。
-- Alma 原生工具审批依赖 Alma 提供 GET/POST /api/handoff/tool-approvals；若 Alma
-  未开放该接口（返回 404），适配器观察不到审批请求，也不会自动放行任何工具调用。
+- Alma 原生工具审批依赖 Alma 提供 GET/POST /api/handoff/tool-approvals 与
+  ws://<host>:<port>/ws/handoff/tool-approvals WebSocket；若 Alma 未开放这些接口，
+  适配器观察不到审批请求，也不会自动放行任何工具调用。即使接口存在，Alma 也需要
+  运行在会发审批请求的模式（例如 Node-only headless ask 路径；Go 前端回合在
+  0.4.3076 实测不发审批请求），否则不会出现审批提示；本适配器不会修改 Alma
+  启动参数或配置来强行开启审批。
 - 审批只提供单次允许或拒绝，不提供 allow_always，不写授权，也不修改 Alma 设置。
 - Lody MCP 工具不会被模型自动调用，仍需手动 /tools、/tool。
 - 真实 Alma 的线程归属依赖私有记录；不要在多个状态目录间复制记录，也不要伪造记录。

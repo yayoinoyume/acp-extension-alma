@@ -156,10 +156,10 @@ export function workspacePathMatches(workspacePath, cwd) {
   return gitTopLevel(cwdResolved) === workspaceResolved;
 }
 
-export function toWebSocketUrl(baseUrl) {
+export function toWebSocketUrl(baseUrl, pathname = '/ws/threads') {
   const url = new URL(baseUrl.toString());
   url.protocol = 'ws:';
-  url.pathname = '/ws/threads';
+  url.pathname = pathname;
   url.search = '';
   url.hash = '';
   return url.toString();

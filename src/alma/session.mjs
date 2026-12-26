@@ -37,6 +37,10 @@ export const ALMA_NATIVE_TOOLS = [
   'ToolSearch',
 ];
 const APPROVAL_POLL_MS = 500;
+const APPROVAL_POST_MAX_ATTEMPTS = 5;
+const HANDOFF_WS_CONNECT_MS = 2000;
+const HANDOFF_WS_RECONNECT_MAX = 2;
+const HANDOFF_WS_RECONNECT_DELAY_MS = 100;
 
 export async function probeAlma(options = {}) {
   const baseUrl = resolveEndpoint(options);
@@ -83,6 +87,7 @@ export function createAlmaSession(options = {}) {
   const baseUrl = resolveEndpoint(options);
   const timeouts = resolveTimeouts(options.timeouts);
   const wsUrl = toWebSocketUrl(baseUrl);
+  const handoffWsUrl = toWebSocketUrl(baseUrl, '/ws/handoff/tool-approvals');
 
   let workspaceId = hasInitialThread ? options.workspaceId : null;
   let workspacePath = hasInitialThread && typeof options.workspacePath === 'string' ? path.resolve(options.workspacePath) : null;
@@ -96,7 +101,7 @@ export function createAlmaSession(options = {}) {
   let closing = null;
   let turnSequence = 0;
   const subagentState = new Map();
-  const handledApprovals = new Set();
+  let lastTurn = null;
 
   function messageState(turn, messageId) {
     let state = turn.messages.get(messageId);
@@ -349,7 +354,7 @@ export function createAlmaSession(options = {}) {
       const status = mapToolStatus(delta.state);
       const record = state.toolCalls.get(toolCallId);
       if (!record) {
-        const created = createToolRecord(turn, toolCallId, 'tool', status, delta.input, delta.output, delta.errorText, false);
+        const created = createToolRecord(turn, toolCallId, 'tool', status, delta.input, delta.output, delta.errorText, delta.input !== undefined);
         state.toolCalls.set(toolCallId, created);
         return;
       }
@@ -403,11 +408,26 @@ export function createAlmaSession(options = {}) {
     if (typeof threadId !== 'string' || !threadId) return;
     if (typeof item.threadId !== 'string' || item.threadId !== threadId) return;
     if (typeof item.requestId !== 'string' || !item.requestId) return;
-    if (handledApprovals.has(item.requestId)) return;
-    handledApprovals.add(item.requestId);
-    const task = resolveApproval(turn, item)
+    if (item.active === false) return;
+    const existing = turn.approvals.get(item.requestId);
+    if (existing) {
+      if (existing.done || existing.resolving || existing.posting) return;
+      if (existing.action && existing.postAttempts < APPROVAL_POST_MAX_ATTEMPTS) {
+        const retryTask = postApprovalResponse(existing)
+          .catch(() => {})
+          .finally(() => {
+            turn.approvalTasks.delete(retryTask);
+          });
+        turn.approvalTasks.add(retryTask);
+      }
+      return;
+    }
+    const state = { item, action: null, resolving: true, posting: false, postAttempts: 0, done: false };
+    turn.approvals.set(item.requestId, state);
+    const task = resolveApproval(turn, state)
       .catch(() => {})
       .finally(() => {
+        state.resolving = false;
         turn.approvalTasks.delete(task);
       });
     turn.approvalTasks.add(task);
@@ -432,23 +452,106 @@ export function createAlmaSession(options = {}) {
     });
   }
 
-  async function resolveApproval(turn, item) {
+  async function resolveApproval(turn, state) {
     let allowed = false;
     if (!approvalAborted(turn)) {
       try {
-        const pending = turn.requestPermission(item, turn.approvalAbort.signal);
+        const pending = turn.requestPermission(state.item, turn.approvalAbort.signal);
         allowed = await raceApproval(pending, turn.approvalAbort.signal);
       } catch {
         allowed = false;
       }
     }
     if (approvalAborted(turn)) allowed = false;
-    const action = allowed ? 'allow_once' : 'deny';
+    state.action = allowed ? 'allow_once' : 'deny';
+    await postApprovalResponse(state);
+  }
+
+  async function postApprovalResponse(state) {
+    if (state.done || state.posting || !state.action) return;
+    state.posting = true;
+    state.postAttempts += 1;
     try {
-      await requestJson(baseUrl, 'POST', '/api/handoff/tool-approvals', { requestId: item.requestId, response: { action } }, { timeoutMs: timeouts.requestMs });
+      await requestJson(baseUrl, 'POST', '/api/handoff/tool-approvals', { requestId: state.item.requestId, response: { action: state.action } }, { timeoutMs: timeouts.requestMs });
+      state.done = true;
     } catch (err) {
-      if (err && (err.status === 404 || err.status === 409)) return;
+      if (err && (err.status === 404 || err.status === 409)) state.done = true;
+      else if (state.postAttempts >= APPROVAL_POST_MAX_ATTEMPTS) state.done = true;
+    } finally {
+      state.posting = false;
     }
+  }
+
+  function handoffAborted(turn) {
+    return turn.settled || turn.cancelRequested || closed || activeTurn !== turn || turn.abort.signal.aborted;
+  }
+
+  function closeHandoffSocket(turn) {
+    if (turn.handoffTimer) {
+      clearTimeout(turn.handoffTimer);
+      turn.handoffTimer = null;
+    }
+    const ws = turn.handoffWs;
+    turn.handoffWs = null;
+    if (!ws) return;
+    try {
+      if (turn.handoffCloseListener) ws.removeEventListener('close', turn.handoffCloseListener);
+      if (turn.handoffErrorListener) ws.removeEventListener('error', turn.handoffErrorListener);
+    } catch {}
+    turn.handoffCloseListener = null;
+    turn.handoffErrorListener = null;
+    try {
+      if (ws.readyState === 0 || ws.readyState === 1) ws.close();
+    } catch {}
+  }
+
+  function attachHandoffSocket(turn, ws) {
+    const onClose = () => {
+      try {
+        ws.removeEventListener('close', onClose);
+        ws.removeEventListener('error', onError);
+      } catch {}
+      if (turn.handoffCloseListener === onClose) {
+        turn.handoffCloseListener = null;
+        turn.handoffErrorListener = null;
+      }
+      if (turn.handoffWs !== ws) return;
+      turn.handoffWs = null;
+      scheduleHandoffReconnect(turn);
+    };
+    const onError = () => {};
+    turn.handoffWs = ws;
+    turn.handoffCloseListener = onClose;
+    turn.handoffErrorListener = onError;
+    ws.addEventListener('close', onClose);
+    ws.addEventListener('error', onError);
+    if (ws.readyState === 2 || ws.readyState === 3) onClose();
+  }
+
+  function scheduleHandoffReconnect(turn) {
+    if (handoffAborted(turn) || turn.handoffWs || turn.handoffTimer) return;
+    if (turn.handoffReconnects >= HANDOFF_WS_RECONNECT_MAX) return;
+    turn.handoffReconnects += 1;
+    turn.handoffTimer = setTimeout(() => {
+      turn.handoffTimer = null;
+      if (handoffAborted(turn) || turn.handoffWs) return;
+      openHandoffSocket(turn).catch(() => {
+        scheduleHandoffReconnect(turn);
+      });
+    }, HANDOFF_WS_RECONNECT_DELAY_MS);
+  }
+
+  async function openHandoffSocket(turn) {
+    if (handoffAborted(turn)) return false;
+    const ws = await connectWebSocket(handoffWsUrl, Math.min(timeouts.connectMs, HANDOFF_WS_CONNECT_MS), turn.abort.signal);
+    if (handoffAborted(turn)) {
+      try {
+        ws.close();
+      } catch {}
+      return false;
+    }
+    attachHandoffSocket(turn, ws);
+    return true;
   }
 
   function sendStopGeneration(turn) {
@@ -607,6 +710,8 @@ export function createAlmaSession(options = {}) {
       turn.cancelTimer = null;
     }
     stopApprovalPolling(turn);
+    closeHandoffSocket(turn);
+    turn.approvals.clear();
     turn.cleanupSignals();
     try {
       turn.abort.abort();
@@ -649,6 +754,7 @@ export function createAlmaSession(options = {}) {
       turn.idleTimer = null;
     }
     stopApprovalPolling(turn);
+    closeHandoffSocket(turn);
     if (turn.sent) {
       const sentStop = sendStopGeneration(turn);
       if (sentStop) {
@@ -1062,6 +1168,18 @@ export function createAlmaSession(options = {}) {
     ws.addEventListener('message', turn.onWsMessage);
     ws.addEventListener('close', turn.onWsClose);
     ws.addEventListener('error', turn.onWsError);
+    if (turn.requestPermission) {
+      try {
+        await openHandoffSocket(turn);
+      } catch {}
+      if (turn.cancelRequested || turn.settled) {
+        closeHandoffSocket(turn);
+        try {
+          ws.close();
+        } catch {}
+        return;
+      }
+    }
     const turnOptions = options.getTurnOptions ? options.getTurnOptions() : null;
     const model = turnOptions && typeof turnOptions.model === 'string' && turnOptions.model ? turnOptions.model : null;
     const reasoningEffort = turnOptions && typeof turnOptions.reasoningEffort === 'string' && turnOptions.reasoningEffort ? turnOptions.reasoningEffort : null;
@@ -1127,6 +1245,12 @@ export function createAlmaSession(options = {}) {
         approvalTimer: null,
         approvalAbort: new AbortController(),
         approvalTasks: new Set(),
+        approvals: new Map(),
+        handoffWs: null,
+        handoffTimer: null,
+        handoffCloseListener: null,
+        handoffErrorListener: null,
+        handoffReconnects: 0,
         requestPermission: requestPermission || null,
         queue: Promise.resolve(),
         updateError: null,
@@ -1156,6 +1280,7 @@ export function createAlmaSession(options = {}) {
         if (signal) signal.removeEventListener('abort', onPromptAbort);
       };
       activeTurn = turn;
+      lastTurn = turn;
       runTurn(turn).catch((err) => finishTurn(turn, null, err));
     });
   }
@@ -1166,6 +1291,23 @@ export function createAlmaSession(options = {}) {
     await cancelTurn(turn);
   }
 
+  function waitApprovalTasks(turn, timeoutMs) {
+    const tasks = [...turn.approvalTasks];
+    if (tasks.length === 0) return Promise.resolve();
+    return new Promise((resolve) => {
+      let settled = false;
+      let timer = null;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve();
+      };
+      timer = setTimeout(finish, timeoutMs);
+      Promise.allSettled(tasks).then(finish, finish);
+    });
+  }
+
   async function close() {
     if (closed) {
       if (closing) await closing;
@@ -1173,8 +1315,12 @@ export function createAlmaSession(options = {}) {
     }
     closed = true;
     closing = (async () => {
-      const turn = activeTurn;
-      if (turn) await cancelTurn(turn);
+      const turn = activeTurn || lastTurn;
+      if (activeTurn) await cancelTurn(activeTurn);
+      if (turn) {
+        await waitApprovalTasks(turn, Math.min(timeouts.requestMs, 2000));
+        turn.approvals.clear();
+      }
     })();
     await closing;
   }

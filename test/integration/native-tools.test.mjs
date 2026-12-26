@@ -158,6 +158,10 @@ test("native tools, tool deltas and approval round-trip work end to end", async 
   assert.equal("noTools" in frames[0].data, false);
   assert.equal("enabledMCPServerIds" in frames[0].data, false);
   assert.equal(server.requests.some((r) => /settings|providers|mcp-servers/.test(r.path)), false);
+  const handoffOpenIndex = server.events.findIndex((e) => e.type === "handoff_ws_open");
+  const generateIndex = server.events.findIndex((e) => e.type === "generate_response");
+  assert.ok(handoffOpenIndex >= 0 && handoffOpenIndex < generateIndex);
+  await server.waitFor(() => server.handoffSockets.size === 0);
 });
 
 test("rejected approval posts deny once even while polls repeat and maps failure content", async (t) => {
