@@ -776,6 +776,15 @@ test("sessions isolate tools and Lody notifications and archive and close stay p
     assert.equal(isProcessAlive(pidA), true);
     assert.equal(isProcessAlive(pidB), true);
 
+    for (const method of ["_lody/session/archive", "_lody/session/unarchive"]) {
+      await assert.rejects(
+        () => client.request(method, { sessionId: a.sessionId }),
+        (err) => err.rpcError && err.rpcError.code === -32600 && /active/i.test(err.rpcError.message),
+        method
+      );
+    }
+    assert.equal(readRecord(recordFile).filter((event) => event.event === "setArchived").length, 0);
+
     assert.deepEqual(await client.request("session/archive", { sessionId: a.sessionId }), {});
     assert.deepEqual(await client.request("session/archive", { sessionId: a.sessionId }), {});
     assert.deepEqual(await client.request("session/unarchive", { sessionId: a.sessionId }), {});

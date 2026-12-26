@@ -326,6 +326,7 @@ export async function startFakeAlma(options = {}) {
           return;
         }
         const updates = body && typeof body === 'object' ? body : {};
+        const prevGtd = thread.metadata && typeof thread.metadata.gtdStatus === 'string' ? thread.metadata.gtdStatus : 'inbox';
         const metadata = updates.metadata && typeof updates.metadata === 'object' && !Array.isArray(updates.metadata) ? { ...updates.metadata } : null;
         if (typeof updates.title === 'string' && updates.title.trim() && thread.title !== updates.title) {
           thread.title = updates.title;
@@ -333,6 +334,16 @@ export async function startFakeAlma(options = {}) {
           else thread.metadata = { ...(thread.metadata || {}), titleByUser: true };
         }
         if (metadata) thread.metadata = { ...(thread.metadata || {}), ...metadata };
+        const nextGtd = thread.metadata && typeof thread.metadata.gtdStatus === 'string' ? thread.metadata.gtdStatus : 'inbox';
+        if (nextGtd !== prevGtd) {
+          for (const child of threads) {
+            if (!child || child.id === id) continue;
+            const childMeta = child.metadata && typeof child.metadata === 'object' ? child.metadata : null;
+            if (!childMeta || childMeta.leadParentId !== id) continue;
+            const childStatus = typeof childMeta.gtdStatus === 'string' ? childMeta.gtdStatus : 'inbox';
+            child.metadata = { ...childMeta, gtdStatus: nextGtd, leadStatusCascade: { by: id, to: nextGtd, from: childStatus } };
+          }
+        }
         for (const key of ['model', 'reasoningEffort', 'isGenerating']) {
           if (updates[key] !== undefined) thread[key] = updates[key];
         }

@@ -23,6 +23,7 @@ const TITLE_KEYS = new Set(['title', 'signal']);
 const TITLE_BACKEND_KEYS = new Set(['sessionId', 'title', 'signal']);
 const LIST_KEYS = new Set(['cwd', 'cursor', 'signal']);
 const ARCHIVE_KEYS = new Set(['sessionId', 'archived', 'signal']);
+const ARCHIVE_TITLE_MAX = 500;
 const USAGE_COUNTERS = [
   'inputTokens',
   'outputTokens',
@@ -556,9 +557,8 @@ function buildReplay(thread, messages) {
   return updates;
 }
 
-function threadGtdStatus(thread) {
-  const meta = isPlainObject(thread && thread.metadata) ? thread.metadata : {};
-  return typeof meta.gtdStatus === 'string' && meta.gtdStatus ? meta.gtdStatus : 'inbox';
+function archiveMarker(sessionId) {
+  return ' [alma-acp:' + createHash('sha256').update(sessionId, 'utf8').digest('hex').slice(0, 8) + ']';
 }
 
 async function verifyOwnership({ record, cwd, endpoint, baseUrl, timeouts, signal, needMessages, rejectBusy }) {
@@ -622,7 +622,7 @@ function buildCapabilities(hasStateDir) {
         usage: { version: 1 },
         sessionTitle: { version: 1 },
         subagentEvents: { version: 1 },
-        ...(hasStateDir ? { forkAtTurn: { version: 1 }, sessionArchive: { version: 1, mode: 'native' } } : {}),
+        ...(hasStateDir ? { forkAtTurn: { version: 1 }, sessionArchive: { version: 1, mode: 'title-marker' } } : {}),
       },
     },
   };
@@ -1005,6 +1005,24 @@ export function createAlmaBackend(options = {}) {
     return { title: updated.title };
   }
 
+  async function readOwnedThread(record, signal) {
+    const threads = await requestJson(
+      baseUrl,
+      'GET',
+      '/api/threads?ids=' + encodeURIComponent(record.threadId),
+      undefined,
+      { timeoutMs: timeouts.requestMs, signal }
+    );
+    checkAbort(signal);
+    if (!Array.isArray(threads)) throw almaError('Alma returned an invalid thread response', 'ALMA_BAD_RESPONSE');
+    if (threads.length !== 1) throw almaError('Alma session was not found', 'ALMA_NOT_FOUND');
+    const thread = threads[0];
+    if (!isPlainObject(thread) || thread.id !== record.threadId || thread.workspaceId !== record.workspaceId) {
+      throw almaError('Alma session was not found', 'ALMA_NOT_FOUND');
+    }
+    return thread;
+  }
+
   async function setArchived(rawArgs) {
     const args = rawArgs === undefined ? {} : rawArgs;
     assertAllowedKeys(args, ARCHIVE_KEYS, 'setArchived');
@@ -1016,48 +1034,23 @@ export function createAlmaBackend(options = {}) {
     const record = await readRecord(stateDir, args.sessionId);
     if (!record) throw almaError('Alma session was not found', 'ALMA_NOT_FOUND');
     if (record.endpoint !== endpointKey) throw almaError('Alma session was not found', 'ALMA_NOT_FOUND');
-    const verified = await verifyOwnership({
-      record,
-      cwd: record.cwd,
-      endpoint: endpointKey,
-      baseUrl,
-      timeouts,
-      signal,
-      needMessages: false,
-      rejectBusy: false,
-    });
-    const meta = isPlainObject(verified.thread.metadata) ? verified.thread.metadata : {};
-    if ((typeof meta.leadParentId === 'string' && meta.leadParentId) || isPlainObject(meta.leadStatusCascade)) {
-      throw almaError('Alma thread belongs to a Lead structure; refusing to change its status', 'ALMA_LEAD_LINKED');
+    if (!workspacePathMatches(record.workspacePath, record.cwd)) throw almaError('Alma session was not found', 'ALMA_NOT_FOUND');
+    const marker = archiveMarker(args.sessionId);
+    const thread = await readOwnedThread(record, signal);
+    const title = typeof thread.title === 'string' ? thread.title : '';
+    if (!title.trim()) throw almaError('Alma thread has no title to mark', 'ALMA_BAD_RESPONSE');
+    const marked = title.endsWith(marker);
+    if (args.archived === marked) return {};
+    if (args.archived && title.length + marker.length > ARCHIVE_TITLE_MAX) {
+      throw almaError('Alma thread title is too long to mark safely', 'ALMA_INVALID_PARAMS');
     }
-    const status = threadGtdStatus(verified.thread);
-    if (args.archived && status === 'archived') return {};
-    if (!args.archived && status !== 'archived') return {};
-    const restore = typeof meta.archivedFrom === 'string' && meta.archivedFrom && meta.archivedFrom !== 'archived' ? meta.archivedFrom : 'inbox';
-    const target = args.archived ? 'archived' : restore;
-    await requestJson(
-      baseUrl,
-      'PUT',
-      '/api/threads/' + encodeURIComponent(record.threadId),
-      args.archived
-        ? { metadata: { gtdStatus: 'archived', archivedFrom: status }, skipUpdatedAt: true }
-        : { metadata: { gtdStatus: restore, archivedFrom: null }, skipUpdatedAt: true },
-      { timeoutMs: timeouts.requestMs, signal }
-    );
+    const next = args.archived ? title + marker : title.slice(0, -marker.length);
     checkAbort(signal);
-    const confirmed = await requestJson(
-      baseUrl,
-      'GET',
-      '/api/threads?ids=' + encodeURIComponent(record.threadId),
-      undefined,
-      { timeoutMs: timeouts.requestMs, signal }
-    );
+    await requestJson(baseUrl, 'PUT', '/api/threads/' + encodeURIComponent(record.threadId), { title: next }, { timeoutMs: timeouts.requestMs, signal });
     checkAbort(signal);
-    if (!Array.isArray(confirmed) || confirmed.length !== 1 || !isPlainObject(confirmed[0]) || confirmed[0].id !== record.threadId || confirmed[0].workspaceId !== record.workspaceId) {
-      throw almaError('Alma did not confirm the thread status change', 'ALMA_BAD_RESPONSE');
-    }
-    if (threadGtdStatus(confirmed[0]) !== target) {
-      throw almaError('Alma did not apply the thread status change', 'ALMA_THREAD_STATE');
+    const confirmed = await readOwnedThread(record, signal);
+    if (typeof confirmed.title !== 'string' || confirmed.title !== next) {
+      throw almaError('Alma did not apply the title marker change', 'ALMA_THREAD_STATE');
     }
     return {};
   }

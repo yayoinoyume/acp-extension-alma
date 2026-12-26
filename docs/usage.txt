@@ -147,11 +147,14 @@ Lody 的自定义 ACP 命令按 POSIX 风格分词后直接启动 argv，不经�
 - session/set_title：活动会话走 session.setTitle；未打开或已关闭的列表项走
   backend.setTitle，经私有索引校验端点、记录、线程、工作区和路径归属后，
   用 PUT /api/threads/<threadId> 修改标题；无效记录不会创建隐藏工作区。
-- session/archive / session/unarchive：只对归属校验通过的线程修改 metadata.gtdStatus，
-  写入后用 GET /api/threads?ids= 复核实际状态，未生效即报错，不谎报成功。
-  参与 Lead 结构的线程（metadata.leadParentId 或已有 leadStatusCascade 记录）直接拒绝、不写入。
-  限制：Alma 自身在父线程状态变为 archived 时会级联其 Lead 子线程，而子线程无法在不读取
-  全库的前提下枚举；因此本连接器不声明“归档绝对不影响其他线程”，也不建议用它归档 Lead 父线程。
+- session/archive / session/unarchive：宣告 mode 为 title-marker，只改自己线程的标题，
+  在标题末尾追加 ' [alma-acp:<会话 ID 的 sha256 前 8 位>]'，撤销时精确剥掉同一标记、
+  原标题逐字还原；不写 metadata、不改 gtdStatus，因此不会触发 Alma 的 Lead 状态级联。
+  幂等：已带标记再归档、未带标记再撤销都不写入；标题未带本会话标记（例如用户手动改过）时，
+  撤销视为无操作，不覆盖用户标题。写入后用 GET /api/threads?ids= 复核标题，未生效即报错。
+  同一连接上仍活动的会话直接拒绝（先关闭再改），未知 ID、错误工作区、空标题均拒绝、零写入。
+  限制：title-marker 只标记标题，线程可能仍出现在 Alma 自己的列表里；这不是原生隐藏，
+  也不等同于删除。标题加标记后超过 500 字符时明确拒绝，不截断。
 - 模型与推理档位：从 GET /api/models 读取，经 configOptions 和
   session/set_config_option 切换，下一轮 generate_response 携带 model / reasoningEffort。
 - Lody 扩展：_lody/session/usage_update（多模型累计 modelUsage、delta、
@@ -175,8 +178,8 @@ Lody 的自定义 ACP 命令按 POSIX 风格分词后直接启动 argv，不经�
   不把全局工具注册当作会话隔离。
 - 不让模型回复自动执行命令；工具只能由显式 /tool 命令触发并逐次确认。
 - 不读取或修改非本连接器创建的线程；不直接访问 Alma 数据库或迁移。
-- 无法阻止 Alma 对 Lead 父线程的归档级联（枚举子线程需要全库读取）；只拒绝已知
-  参与 Lead 结构的子线程写入，并复核自己的写入是否生效。
+- 不支持原生（真正隐藏的）归档：只宣告 title-marker，不修改 gtdStatus，也不级联任何线程；
+  代价是已归档线程在 Alma 自己的列表里仍可能可见。
 - 不发布 npm 包、不部署、不合并生产分支。
 - 未在真实 Lody 界面或真实 Alma 上做端到端联调（本机未安装 Alma 可执行文件）；
   已做的是真实命令入口 + 协议层 + Alma 后端 + 受控回环 HTTP/WebSocket 服务，
@@ -215,6 +218,6 @@ npm run verify 会串行运行 ACP、Alma、集成测试，并执行 scripts/ver
 - 本连接器只面向本机 Alma 回环 HTTP/WebSocket API，接口参考 Alma v0.4.3056。
 - 真实 Alma 的线程归属依赖私有记录；不要在多个状态目录间复制记录，也不要伪造记录。
 - 标题、fork、归档、用量等行为只在对应 Alma API 与私有记录校验通过时生效。
-- 归档的 Lead 级联边界见第七节：连接器只能识别子线程一侧，父线程一侧的级联属于 Alma 自身行为。
+- 归档只改自己线程的标题标记，见第七节；不修改 Alma 状态，因此也没有级联边界问题。
 - 默认状态目录只用于正常运行；自动化测试、验证和排查请始终显式传入隔离的 --state-dir。
 - 不要用本适配器修改 Alma 全局设置、登录凭据或计费配置。

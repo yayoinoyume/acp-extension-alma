@@ -1372,6 +1372,13 @@ export function serveAcp(options) {
     return { title: result.title };
   }
 
+  function requireClosedForArchive(params, action) {
+    const session = isPlainObject(params) && typeof params.sessionId === "string" ? sessions.get(params.sessionId) : null;
+    if (session && !session.closed) {
+      throw new RpcError(ERROR_CODES.invalidRequest, "Session is still active on this connection; close it before " + action);
+    }
+  }
+
   async function handleArchive(params, archived, requestId, op, closeActive) {
     requireInitialized();
     if (!isPlainObject(params) || typeof params.sessionId !== "string" || !params.sessionId) {
@@ -1442,9 +1449,11 @@ export function serveAcp(options) {
         return handleArchive(params, false, id, op, false);
       case "_lody/session/archive":
         requireCapability(useBackend && Boolean(state.lody && state.lody.sessionArchive), method);
+        requireClosedForArchive(params, "archiving");
         return handleArchive(params, true, id, op);
       case "_lody/session/unarchive":
         requireCapability(useBackend && Boolean(state.lody && state.lody.sessionArchive), method);
+        requireClosedForArchive(params, "restoring");
         return handleArchive(params, false, id, op);
       case "session/prompt":
         return handlePrompt(params, op);
