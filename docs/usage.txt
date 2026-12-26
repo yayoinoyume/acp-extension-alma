@@ -132,7 +132,9 @@ Lody 的自定义 ACP 命令按 POSIX 风格分词后直接启动 argv，不经�
   partIndex 或 toolCallId 关联），tool_output_set 更新状态与输出；completed/failed
   的 tool_call_update 带 output 或 errorText 文本（对象转 JSON 文本）；同一
   toolCallId 不重复发 tool_call，只按变化发 tool_call_update。
-- 取消后不再向客户端输出迟到的更新；取消后可继续发送下一轮。
+- 取消后不再向客户端输出迟到的更新（压缩收尾帧例外，仍会发出终态）；取消后可继续发送下一轮。
+  ACP session/cancel 只取消本次 prompt，不会停止 Alma 后台的目标回合；要真正停止目标请用
+  _lody/session/goal 的 pause 或 clear（见第七节目标）。
 - 连接中断、Alma 错误帧、超时和异常退出会给出脱敏错误并清理资源，不停止 Alma。
 - stdin EOF 或 SIGINT/SIGTERM 时关闭本适配器打开的会话、WebSocket 和 MCP 子进程。
 
@@ -189,12 +191,18 @@ Lody 的自定义 ACP 命令按 POSIX 风格分词后直接启动 argv，不经�
   不把 prompt 文本发给 Alma。PUT /goal 返回 started:true（Alma 新起或继续了目标回合）时，
   这个 prompt 不立即结束，而是承接该回合：连接 /ws/threads，把 message_delta、part_add、
   part_update、tool_output_set、goal_updated、压缩与子代理事件按普通回合的映射转成
-  session/update，并照常应答审批与提问。结束条件是 GET run-status 连续两次（间隔 1 秒）
-  都为 busy=false 且 activity.goalRunning=false；两次是为了避开目标回合之间的间隙。
-  承接总时长上限 10 分钟，到点先推一条普通 agent_message_chunk，说明目标仍在 Alma 后台
-  运行、后续输出需重新加载会话，再返回 end_turn。started:false（已有 active goal 被
-  edit/pause，或线程忙没起回合）时立即返回 end_turn。承接期间 session/cancel 只停止承接
-  （返回 cancelled），不会停止 Alma 端的目标；close 时同样清理 WebSocket 与计时器。
+  session/update，并照常应答审批与提问。先 PUT /goal 再建立 /ws/threads，两者之间有极短
+  窗口，开头几个字符可能缺失。结束条件是 GET run-status 连续两次（间隔 1 秒）都为
+  busy=false 且 activity.goalRunning=false，且期间任何属于该线程的 WS 帧都会把空闲计数
+  归零；满足两次空闲后还会 GET /api/threads/<id>/goal 确认目标：只有 goal 为 null、
+  已 achieved 或已 paused 才结束，goal 仍 active（例如 Alma 正在评判上一回合、尚未继续
+  下一回合）则继续承接并重新计数，直到超时。承接总时长上限 10 分钟，到点先推一条普通
+  agent_message_chunk，说明目标仍在 Alma 后台运行、后续输出需重新加载会话，再返回
+  end_turn。started:false（已有 active goal 被 edit/pause，或线程忙没起回合）时立即返回
+  end_turn；goal resume 走 prompt 通道时 Alma 返回 started=false，适配器立即 end_turn，
+  这是正确行为，不是漏承接。承接期间 session/cancel 只停止本次 prompt/承接（返回
+  cancelled），不会停止 Alma 后台的目标回合；要真正停止目标请用 _lody/session/goal 的
+  pause 或 clear（见上）。close 时同样清理 WebSocket 与计时器。
   客户端没有声明 _meta.lody.goal 时完全不进这条路径。
   目标变更会通过 session_info_update 的 _meta.lody.goal 推快照（清除时推 null），
   会话打开后还会随活动轮询比对 Alma 的 goal 变化。
@@ -237,8 +245,12 @@ Lody 的自定义 ACP 命令按 POSIX 风格分词后直接启动 argv，不经�
   context_compaction_started 生成一条合成 tool_call（toolCallId "compaction:<threadId>:<毫秒>"，
   _meta.lody.activity { kind: "context_compaction", automatic: true }）；context_compacted
   补一条 tool_call_update，状态 completed 或 failed，并带上 usedTokensBefore/After、durationMs、
-  failureReason。回合结束时仍未有 context_compacted 的压缩会补一条 status=failed、
-  failureReason="turn ended" 的 tool_call_update；同一回合又收到 context_compaction_started 时，
+  failureReason。回合结束时仍未有 context_compacted 的压缩不会立刻判失败：适配器进入最多
+  30 秒的有界收尾窗口（保持或重建该会话的 /ws/threads 监听该线程），窗口内收到
+  context_compacted 就补 completed（带令牌/消息数等可得字段）；窗口到期仍未收到，或窗口
+  期间 close/cancel 中止，则补 status=failed、failureReason="compaction finished after turn
+  ended" 的 tool_call_update（取消时也会强制发出收尾帧，不留 in_progress）。同一线程多个
+  压缩串行时按先后顺序各自收尾，不互相覆盖；同一回合又收到 context_compaction_started 时，
   先按 failureReason="compaction restarted" 收尾旧的，再开新的，不留永久 in_progress 的工具调用。
 - 提问桥（elicitation）：仅当客户端声明 elicitation.form 时启用。活动回合开始前连接
   ws://<host>:<port>/ws/handoff/user-questions（有界超时、失败不崩、最多重连 2 次），
@@ -262,10 +274,16 @@ Lody 的自定义 ACP 命令按 POSIX 风格分词后直接启动 argv，不经�
   里的 thinking 视为 reasoning_effort 的别名）→ 已有会话/线程状态 → GET /api/models 的第一个模型。
   modelId 或 model 不在 Alma 模型列表里时按未指定处理，回落到默认模型；thinking 档位在当前模型
   不可用时回落到默认档，两者都不报 -32602（seed 只是提示，失败会让会话彻底不可用）。显式的
-  reasoning_effort 仍然严格校验。切模型时 reasoning_effort 跟着换成新模型的档位，旧档位不在新
+  reasoning_effort 仍然严格校验。session/set_config_option 传 model="" 或不在选项表里的值
+  一律返回 -32602（选项表里不再有空值项；seed 路径仍把空串当未指定处理）。
+  load/resume 时若线程记录的模型已被删除或改名（不在 GET /api/models 里），不报错，静默
+  回落到第一个可用模型。切模型时 reasoning_effort 跟着换成新模型的档位，旧档位不在新
   模型里就回落到默认档；新模型不支持推理时该选项消失。
-- 建线程就带模型：会话确定模型后，POST /api/threads 的 model 字段直接带上该模型（与
-  configOptions 的 model.currentValue 一致），线程 model 不再为空。
+- 建线程就带模型与推理档位：会话确定模型后，POST /api/threads 的 model 字段直接带上该模型
+  （与 configOptions 的 model.currentValue 一致），模型支持推理时同时带上解析后的
+  reasoningEffort（与该模型档位表的合法档位、configOptions 的 reasoning_effort.currentValue
+  以及每轮 generate_response 的 reasoningEffort 一致）；模型无 reasoningLevels 时不带
+  reasoningEffort。线程 model 不再为空，线程 reasoningEffort 不再落到 Alma 默认 medium。
 - Lody 扩展：_lody/session/usage_update（多模型累计 modelUsage、delta、
   usageScopeId，历史回放不重计）、_lody/subagents/event（需要客户端能力协商）、
   session_info_update 标题来源标记。
@@ -354,9 +372,10 @@ Lody 的自定义 ACP 命令按 POSIX 风格分词后直接启动 argv，不经�
 
 验证状态：
 - 已验证（受控 fake Alma + 协议层 + 集成测试）：session/delete、session/status、
-  session/options、session/set_model、goal（含 prompt 通道承接目标回合的两连空闲结束、超时说明、
-  cancel 中止）、steering、sessionActivity、sessionHistory、
-  subagents list/cancel/output 与事件、compaction 工具生命周期、elicitation 桥、
+  session/options、session/set_model、goal（含 prompt 通道承接目标回合的两连空闲结束、帧重置
+  空闲计数、结束时复核 goal 仍 active、超时说明、cancel 中止）、steering、sessionActivity、
+  sessionHistory、subagents list/cancel/output 与事件、compaction 工具生命周期（含回合结束后
+  有界收尾窗口与 cancel/close 收尾）、elicitation 桥、
   worktreeProject 参数校验、native 归档（metadata.gtdStatus）。
 - 未验证：以上新能力都还没有在真实 Alma 0.4.3076 上逐个跑通（本轮只做协议/单测/集成测试，
   按任务限制没有发真实模型请求、没有改 Alma 配置），也没有在真实 Lody 界面点击联调。

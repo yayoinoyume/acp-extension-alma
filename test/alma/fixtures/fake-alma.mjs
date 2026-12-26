@@ -365,7 +365,7 @@ export async function startFakeAlma(options = {}) {
         title: body.title,
         workspaceId: typeof body.workspaceId === 'string' ? body.workspaceId : null,
         model: typeof body.model === 'string' && body.model ? body.model : null,
-        reasoningEffort: null,
+        reasoningEffort: typeof body.reasoningEffort === 'string' && body.reasoningEffort ? body.reasoningEffort : null,
         isGenerating: false,
         metadata: {},
         createdAt: '2026-01-01T00:00:00.000Z',

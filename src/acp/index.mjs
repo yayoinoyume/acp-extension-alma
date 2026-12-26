@@ -881,7 +881,15 @@ export function serveAcp(options) {
 
   function cancelActivePrompt(session) {
     const active = session.activePrompt;
-    if (!active || active.finished || active.cancelled) return;
+    if (!active || active.finished || active.cancelled) {
+      if (typeof session.session.cancel === "function") {
+        try {
+          const result = session.session.cancel();
+          if (result && typeof result.then === "function") result.catch(() => {});
+        } catch {}
+      }
+      return;
+    }
     active.cancelled = true;
     active.controller.abort();
     if (active.sessionActive) {

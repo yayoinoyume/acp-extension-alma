@@ -93,6 +93,10 @@ test("parity: status, options, goal, steer, subagents, history and delete work e
   await client.request("session/prompt", { sessionId: session.sessionId, prompt: [{ type: "text", text: "seed" }] }, { timeoutMs: 10000 });
   const threadId = "thread-1";
   assert.equal(server.threads.find((item) => item.id === threadId).model, initialOptions.model.currentValue);
+  const firstCreate = server.requests.find((r) => r.method === "POST" && r.path === "/api/threads");
+  assert.equal(firstCreate.body.model, initialOptions.model.currentValue);
+  assert.equal(firstCreate.body.reasoningEffort, initialOptions.reasoning_effort.currentValue);
+  assert.equal(server.threads.find((item) => item.id === threadId).reasoningEffort, initialOptions.reasoning_effort.currentValue);
 
   assert.deepEqual(await client.request("session/status", { sessionId: session.sessionId }), { status: "open" });
   const options = await client.request("session/options", { cwd });
@@ -281,6 +285,132 @@ test("parity: activity, compaction, subagent events and elicitation bridge end t
     assert.equal(msg.params.version, 1);
     assert.equal(["idle", "running", "requires_action"].includes(msg.params.state), true);
   }
+  assert.equal(client.invalidLines.length, 0);
+  await client.request("session/close", { sessionId: session.sessionId });
+});
+
+test("parity: thread creation carries sessionConfig thinking effort and omits it for non-reasoning models", async (t) => {
+  const work = await makeWorkDir(t, "int-reason-");
+  const stateDir = path.join(work, "state");
+  const cwd = path.join(work, "cwd");
+  await fs.mkdir(cwd);
+  const server = await startFakeAlma({ models: MODELS });
+  t.after(() => server.close());
+  server.onGenerate = (frame, conn) => simpleTurn(server, conn, frame);
+  const client = spawnAlmaAcp({ cwd, env: isolatedEnv(work), args: ["--port", String(server.port), "--state-dir", stateDir] });
+  t.after(() => client.dispose());
+  await initialize(client, 2, CAPS);
+  const creates = () => server.requests.filter((r) => r.method === "POST" && r.path === "/api/threads");
+
+  const seeded = await client.request("session/new", {
+    cwd,
+    mcpServers: [],
+    _meta: { lody: { sessionConfig: { version: 1, configOptionValues: { thinking: "high" } } } },
+  });
+  const seededEffort = seeded.configOptions.find((option) => option.id === "reasoning_effort");
+  assert.equal(seededEffort.currentValue, "high");
+  await client.request("session/prompt", { sessionId: seeded.sessionId, prompt: [{ type: "text", text: "seed high" }] }, { timeoutMs: 10000 });
+  assert.equal(creates().length, 1);
+  assert.equal(creates()[0].body.model, "prov-1:model-a");
+  assert.equal(creates()[0].body.reasoningEffort, "high");
+  assert.equal(server.threads[0].reasoningEffort, "high");
+  const generate = server.frames.filter((frame) => frame.type === "generate_response").pop();
+  assert.equal(generate.data.reasoningEffort, seededEffort.currentValue);
+  await client.request("session/close", { sessionId: seeded.sessionId });
+
+  const plain = await client.request("session/new", {
+    cwd,
+    mcpServers: [],
+    _meta: { lody: { sessionConfig: { version: 1, modelId: "prov-1:model-b" } } },
+  });
+  assert.equal(plain.configOptions.find((option) => option.id === "reasoning_effort"), undefined);
+  await client.request("session/prompt", { sessionId: plain.sessionId, prompt: [{ type: "text", text: "seed plain" }] }, { timeoutMs: 10000 });
+  assert.equal(creates().length, 2);
+  assert.equal(creates()[1].body.model, "prov-1:model-b");
+  assert.equal("reasoningEffort" in creates()[1].body, false);
+  assert.equal(server.threads[1].reasoningEffort, null);
+  const plainGenerate = server.frames.filter((frame) => frame.type === "generate_response").pop();
+  assert.equal("reasoningEffort" in plainGenerate.data, false);
+  assert.equal(client.invalidLines.length, 0);
+  await client.request("session/close", { sessionId: plain.sessionId });
+});
+
+test("parity: compaction finishing after turn end completes through the session sink", async (t) => {
+  const work = await makeWorkDir(t, "int-compact-late-");
+  const stateDir = path.join(work, "state");
+  const cwd = path.join(work, "cwd");
+  await fs.mkdir(cwd);
+  const server = await startFakeAlma({ models: MODELS });
+  t.after(() => server.close());
+  let threadId = null;
+  server.onGenerate = (frame, conn) => {
+    threadId = frame.data.threadId;
+    const mid = threadId + "--late";
+    conn.send(threadGenerating(threadId, true));
+    conn.send({ type: "context_compaction_started", data: { threadId, messageCount: 5 } });
+    conn.send(messageAddedFrame(chatMessage({ id: mid, threadId, role: "assistant", parts: [{ type: "text", text: "ok" }] })));
+    conn.send(generationCompletedFrame(threadId, { assistantMessageId: mid, turnEndReason: "stop" }));
+  };
+  const client = spawnAlmaAcp({ cwd, env: isolatedEnv(work), args: ["--port", String(server.port), "--state-dir", stateDir] });
+  t.after(() => client.dispose());
+  await initialize(client, 2, CAPS);
+  const session = await client.request("session/new", { cwd, mcpServers: [] });
+  const before = client.messages.length;
+  const result = await client.request("session/prompt", { sessionId: session.sessionId, prompt: [{ type: "text", text: "compact" }] }, { timeoutMs: 10000 });
+  assert.equal(result.stopReason, "end_turn");
+  const updates = updatesSince(client, before, session.sessionId);
+  const compactionCall = updates.find((update) => update.sessionUpdate === "tool_call" && update.name === "context_compaction");
+  assert.ok(compactionCall);
+  const beforeSettle = new Set(server.sockets);
+  await waitFor(() => [...server.sockets].some((conn) => !beforeSettle.has(conn)), 4000, "settle socket");
+  server.broadcast({ type: "context_compacted", data: { threadId, originalTokens: 1200, compactedTokens: 400, compactedMessageCount: 5, success: true } });
+  const done = await waitFor(
+    () => updatesSince(client, before, session.sessionId).find((update) => update.sessionUpdate === "tool_call_update" && update.toolCallId === compactionCall.toolCallId),
+    4000,
+    "late compaction completion"
+  );
+  assert.equal(done.status, "completed");
+  assert.equal(done._meta.lody.activity.usedTokensBefore, 1200);
+  assert.equal(done._meta.lody.activity.usedTokensAfter, 400);
+  assert.equal(updatesSince(client, before, session.sessionId).some((update) => update.sessionUpdate === "tool_call_update" && update.status === "failed"), false);
+  assert.equal(client.invalidLines.length, 0);
+  await client.request("session/close", { sessionId: session.sessionId });
+});
+
+test("parity: session/cancel aborts an open compaction settle window with a terminal failure", async (t) => {
+  const work = await makeWorkDir(t, "int-compact-cancel-");
+  const stateDir = path.join(work, "state");
+  const cwd = path.join(work, "cwd");
+  await fs.mkdir(cwd);
+  const server = await startFakeAlma({ models: MODELS });
+  t.after(() => server.close());
+  let threadId = null;
+  server.onGenerate = (frame, conn) => {
+    threadId = frame.data.threadId;
+    const mid = threadId + "--cancel";
+    conn.send(threadGenerating(threadId, true));
+    conn.send({ type: "context_compaction_started", data: { threadId, messageCount: 4 } });
+    conn.send(messageAddedFrame(chatMessage({ id: mid, threadId, role: "assistant", parts: [{ type: "text", text: "ok" }] })));
+    conn.send(generationCompletedFrame(threadId, { assistantMessageId: mid, turnEndReason: "stop" }));
+  };
+  const client = spawnAlmaAcp({ cwd, env: isolatedEnv(work), args: ["--port", String(server.port), "--state-dir", stateDir] });
+  t.after(() => client.dispose());
+  await initialize(client, 2, CAPS);
+  const session = await client.request("session/new", { cwd, mcpServers: [] });
+  const before = client.messages.length;
+  const result = await client.request("session/prompt", { sessionId: session.sessionId, prompt: [{ type: "text", text: "compact" }] }, { timeoutMs: 10000 });
+  assert.equal(result.stopReason, "end_turn");
+  const compactionCall = updatesSince(client, before, session.sessionId).find((update) => update.sessionUpdate === "tool_call" && update.name === "context_compaction");
+  assert.ok(compactionCall);
+  client.notify("session/cancel", { sessionId: session.sessionId });
+  const done = await waitFor(
+    () => updatesSince(client, before, session.sessionId).find((update) => update.sessionUpdate === "tool_call_update" && update.toolCallId === compactionCall.toolCallId),
+    4000,
+    "compaction cancel settlement"
+  );
+  assert.equal(done.status, "failed");
+  assert.equal(done._meta.lody.activity.failureReason, "compaction finished after turn ended");
+  assert.equal(updatesSince(client, before, session.sessionId).some((update) => update.sessionUpdate === "tool_call_update" && update.toolCallId === compactionCall.toolCallId && update.status === "in_progress"), false);
   assert.equal(client.invalidLines.length, 0);
   await client.request("session/close", { sessionId: session.sessionId });
 });
