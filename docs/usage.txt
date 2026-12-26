@@ -246,10 +246,13 @@ Lody 的自定义 ACP 命令按 POSIX 风格分词后直接启动 argv，不经�
   _meta.lody.activity { kind: "context_compaction", automatic: true }）；context_compacted
   补一条 tool_call_update，状态 completed 或 failed，并带上 usedTokensBefore/After、durationMs、
   failureReason。回合结束时仍未有 context_compacted 的压缩不会立刻判失败：适配器进入最多
-  30 秒的有界收尾窗口（保持或重建该会话的 /ws/threads 监听该线程），窗口内收到
+  30 秒的有界收尾窗口（尽力建立/保持该会话的 /ws/threads 监听该线程；连接失败或意外
+  断开不重连，由 30 秒计时器兜底收尾），窗口内收到
   context_compacted 就补 completed（带令牌/消息数等可得字段）；窗口到期仍未收到，或窗口
   期间 close/cancel 中止，则补 status=failed、failureReason="compaction finished after turn
-  ended" 的 tool_call_update（取消时也会强制发出收尾帧，不留 in_progress）。同一线程多个
+  ended" 的 tool_call_update（取消时也会强制发出收尾帧，不留 in_progress）。ACP 层在
+  session/close 之后再出现的压缩终态不再投递给客户端（客户端已丢弃该会话），关闭前的
+  cancel 路径仍会投递。同一线程多个
   压缩串行时按先后顺序各自收尾，不互相覆盖；同一回合又收到 context_compaction_started 时，
   先按 failureReason="compaction restarted" 收尾旧的，再开新的，不留永久 in_progress 的工具调用。
 - 提问桥（elicitation）：仅当客户端声明 elicitation.form 时启用。活动回合开始前连接
@@ -281,9 +284,10 @@ Lody 的自定义 ACP 命令按 POSIX 风格分词后直接启动 argv，不经�
   模型里就回落到默认档；新模型不支持推理时该选项消失。
 - 建线程就带模型与推理档位：会话确定模型后，POST /api/threads 的 model 字段直接带上该模型
   （与 configOptions 的 model.currentValue 一致），模型支持推理时同时带上解析后的
-  reasoningEffort（与该模型档位表的合法档位、configOptions 的 reasoning_effort.currentValue
-  以及每轮 generate_response 的 reasoningEffort 一致）；模型无 reasoningLevels 时不带
-  reasoningEffort。线程 model 不再为空，线程 reasoningEffort 不再落到 Alma 默认 medium。
+  reasoningEffort（创建时与 configOptions 的 reasoning_effort.currentValue 及该模型档位表
+  的合法档位一致）；之后 set_config_option 切档只随每轮 generate_response 下发，不回写
+  线程记录。模型无 reasoningLevels 时不带该字段，Alma 线程记录仍为库默认值。线程 model
+  不再为空。
 - Lody 扩展：_lody/session/usage_update（多模型累计 modelUsage、delta、
   usageScopeId，历史回放不重计）、_lody/subagents/event（需要客户端能力协商）、
   session_info_update 标题来源标记。

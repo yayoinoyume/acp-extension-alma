@@ -1685,24 +1685,26 @@ export function createAlmaSession(options = {}) {
       return;
     }
     if (type === 'context_compacted') {
+      const started = turn.compaction;
+      if (started) {
+        turn.compaction = null;
+        pushUpdate(turn, buildCompactedUpdate(started, data).update);
+        return;
+      }
       if (pendingCompactions.length > 0) {
         completeNextPendingCompaction(data);
         return;
       }
-      const started = turn.compaction;
-      turn.compaction = null;
-      const built = buildCompactedUpdate(started, data);
-      if (!started) {
-        pushUpdate(turn, {
-          sessionUpdate: 'tool_call',
-          toolCallId: built.toolCallId,
-          title: 'Context compaction',
-          name: 'context_compaction',
-          kind: 'other',
-          status: 'in_progress',
-          _meta: { lody: { activity: { version: 1, kind: 'context_compaction', automatic: true } } },
-        });
-      }
+      const built = buildCompactedUpdate(null, data);
+      pushUpdate(turn, {
+        sessionUpdate: 'tool_call',
+        toolCallId: built.toolCallId,
+        title: 'Context compaction',
+        name: 'context_compaction',
+        kind: 'other',
+        status: 'in_progress',
+        _meta: { lody: { activity: { version: 1, kind: 'context_compaction', automatic: true } } },
+      });
       pushUpdate(turn, built.update);
       return;
     }

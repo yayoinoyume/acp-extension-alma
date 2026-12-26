@@ -757,6 +757,76 @@ test('compaction finishing after the turn ends completes inside the settle windo
   await session.close();
 });
 
+test('a later turn completes its own compaction while an earlier entry waits', async (t) => {
+  const server = await startFakeAlma({ models: MODELS });
+  t.after(() => server.close());
+  const dir = await makeStateDir(t);
+  let turnIndex = 0;
+  server.onGenerate = (frame, conn) => {
+    const threadId = frame.data.threadId;
+    turnIndex += 1;
+    const mid = threadId + '--own-' + turnIndex;
+    conn.send(threadGenerating(threadId, true));
+    conn.send({ type: 'context_compaction_started', data: { threadId, messageCount: turnIndex === 1 ? 4 : 9 } });
+    if (turnIndex === 2) {
+      conn.send({ type: 'context_compacted', data: { threadId, originalTokens: 900, compactedTokens: 200, compactedMessageCount: 3, success: true } });
+    }
+    conn.send(messageAddedFrame(chatMessage({ id: mid, threadId, role: 'assistant', parts: [{ type: 'text', text: 'ok' }] })));
+    conn.send(generationCompletedFrame(threadId, { assistantMessageId: mid, turnEndReason: 'stop' }));
+  };
+  const backend = createAlmaBackend({ baseUrl: server.url, stateDir: dir, compactionSettleMs: 3000 });
+  const session = await backend.openSession({ action: 'new', sessionId: 'compact-own-1', cwd: '/work/project-a' });
+  const updates = [];
+  assert.deepEqual(await session.prompt({ text: 'first', onUpdate: (update) => updates.push(update) }), { stopReason: 'end_turn' });
+  const beforeSettle = new Set(server.sockets);
+  await waitFor(() => [...server.sockets].some((conn) => !beforeSettle.has(conn)), 4000);
+  assert.deepEqual(await session.prompt({ text: 'second', onUpdate: (update) => updates.push(update) }), { stopReason: 'end_turn' });
+  const started = updates.filter((update) => update.sessionUpdate === 'tool_call' && update.name === 'context_compaction');
+  assert.equal(started.length, 2);
+  const own = started.find((update) => update.rawInput && update.rawInput.messageCount === 9);
+  const older = started.find((update) => update !== own);
+  assert.ok(own && older);
+  const ownDone = updates.find((update) => update.sessionUpdate === 'tool_call_update' && update.toolCallId === own.toolCallId);
+  assert.ok(ownDone);
+  assert.equal(ownDone.status, 'completed');
+  assert.equal(ownDone._meta.lody.activity.usedTokensBefore, 900);
+  assert.equal(ownDone._meta.lody.activity.usedTokensAfter, 200);
+  assert.equal(updates.some((update) => update.sessionUpdate === 'tool_call_update' && update.toolCallId === older.toolCallId), false);
+  await session.close();
+});
+
+test('a compaction frame during a later turn completes the waiting entry', async (t) => {
+  const server = await startFakeAlma({ models: MODELS });
+  t.after(() => server.close());
+  const dir = await makeStateDir(t);
+  let turnIndex = 0;
+  server.onGenerate = (frame, conn) => {
+    const threadId = frame.data.threadId;
+    turnIndex += 1;
+    const mid = threadId + '--wait-' + turnIndex;
+    conn.send(threadGenerating(threadId, true));
+    if (turnIndex === 1) conn.send({ type: 'context_compaction_started', data: { threadId, messageCount: 2 } });
+    if (turnIndex === 2) conn.send({ type: 'context_compacted', data: { threadId, originalTokens: 700, compactedTokens: 150, compactedMessageCount: 2, success: true } });
+    conn.send(messageAddedFrame(chatMessage({ id: mid, threadId, role: 'assistant', parts: [{ type: 'text', text: 'ok' }] })));
+    conn.send(generationCompletedFrame(threadId, { assistantMessageId: mid, turnEndReason: 'stop' }));
+  };
+  const backend = createAlmaBackend({ baseUrl: server.url, stateDir: dir, compactionSettleMs: 3000 });
+  const session = await backend.openSession({ action: 'new', sessionId: 'compact-wait-1', cwd: '/work/project-a' });
+  const updates = [];
+  await session.prompt({ text: 'first', onUpdate: (update) => updates.push(update) });
+  const beforeSettle = new Set(server.sockets);
+  await waitFor(() => [...server.sockets].some((conn) => !beforeSettle.has(conn)), 4000);
+  await session.prompt({ text: 'second', onUpdate: (update) => updates.push(update) });
+  const started = updates.find((update) => update.sessionUpdate === 'tool_call' && update.name === 'context_compaction');
+  assert.ok(started);
+  const done = updates.find((update) => update.sessionUpdate === 'tool_call_update' && update.toolCallId === started.toolCallId);
+  assert.ok(done);
+  assert.equal(done.status, 'completed');
+  assert.equal(done._meta.lody.activity.usedTokensBefore, 700);
+  assert.equal(done._meta.lody.activity.usedTokensAfter, 150);
+  await session.close();
+});
+
 test('compaction settle window expires with a clear failure reason and no in-progress call', async (t) => {
   const server = await startFakeAlma({ models: MODELS });
   t.after(() => server.close());
