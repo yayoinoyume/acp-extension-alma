@@ -200,11 +200,14 @@ Lody 的自定义 ACP 命令按 POSIX 风格分词后直接启动 argv，不经�
   其他 POST 失败会在后续轮询中重试（最多 5 次尝试），重试不会再次向 ACP 客户端
   弹出同一 requestId 的权限请求，也不使回合失败。同一回合内同一 requestId 只提示
   一次，回合结束或关闭时清理审批记录。
-  前置条件与限制：Alma 0.4.3076 的 Go 前端处理回合实测不发审批请求；只有当 Alma
-  自身运行在会发审批请求的路径上（例如 Node-only 模式并设置 ALMA_HEADLESS=1、
-  ALMA_TOOL_APPROVAL=ask，具体以实际 Alma 版本和运维启动参数为准）才可能触发审批。
-  本适配器不修改 Alma 启动参数、环境变量或全局配置，因此不能保证所有模式下都会出现
-  审批提示；真机触发条件仍需运维实测。
+  前置条件：真实 Alma 0.4.3076 需要以 ALMA_HEADLESS=1 与 ALMA_TOOL_APPROVAL=ask
+  启动才会发出审批请求（Go 前端在该启动参数下已实测触发审批）。哪些命令会进入审批由
+  Alma 的 BashAnalyzer 判定：安全命令（needsPermission=false / riskLevel=safe，例如
+  printf 写文件 + cat）即使 ask 模式也直接执行、不弹审批；被判定需要审批的命令
+  （如 rm、mv、cp、touch 及危险命令等）才会发 GET/POST /api/handoff/tool-approvals
+  与 WebSocket 通知，适配器保持 /ws/handoff/tool-approvals 监听并轮询 GET/POST
+  完成 ACP 权限桥接，经 session/request_permission 逐次确认。
+  本适配器不修改 Alma 启动参数、环境变量或全局配置。
 - 每会话 stdio MCP 服务器：仅在 session/new / load / resume / fork 中按该会话配置启动，
   不写全局配置，不跨会话共享。Alma 没有单会话 MCP 注册入口（注册 MCP server 只能
   写 Alma 全局配置），所以本适配器不把 Lody MCP 工具注册进 Alma，模型无法自动调用
@@ -232,10 +235,15 @@ Lody 的自定义 ACP 命令按 POSIX 风格分词后直接启动 argv，不经�
 - 不支持原生（真正隐藏的）归档：只宣告 title-marker，不修改 gtdStatus，也不级联任何线程；
   代价是已归档线程在 Alma 自己的列表里仍可能可见。
 - 不发布 npm 包、不部署、不合并生产分支。
-- 未在真实 Lody 界面或真实 Alma 上做端到端联调；已做的是真实命令入口 + 协议层 +
-  Alma 后端 + 受控回环 HTTP/WebSocket 服务，以及一次对默认回环地址的 --check 探测。
-  原生工具、审批流程与 handoff WebSocket 监听只在受控 fixture 中验证，未在真实
-  Alma 上实际触发工具调用或审批请求。
+- 已验证：真实 Alma 0.4.3076（Go 前端）+ 适配器 0c39915，在 ALMA_HEADLESS=1 与
+  ALMA_TOOL_APPROVAL=ask 下 allow_once / reject_once 两条审批路径已实测通过，均无
+  <｜｜DSML｜｜ 文本；allow 路径收到 ACP session/request_permission
+  （toolCall rawInput 含 rm 命令）并实际执行；reject 路径工具 failed
+  （[Bash Permission] Command denied by user.），目标文件保留、标记未生成、回合正常
+  结束；pending 审批请求被适配器 POST 正确清理。
+- 未验证：真实 Lody 界面点击联调、Node-only 模式、不同模型与不同风险命令的全量覆盖。
+  已做的是真实命令入口 + 协议层 + Alma 后端 + 受控回环 HTTP/WebSocket 服务，以及
+  一次对默认回环地址的 --check 探测。
 
 九、常见错误
 ------------
@@ -270,10 +278,11 @@ npm run verify 会串行运行 ACP、Alma、集成测试，并执行 scripts/ver
 - 本连接器只面向本机 Alma 回环 HTTP/WebSocket API，接口参考 Alma v0.4.3076。
 - Alma 原生工具审批依赖 Alma 提供 GET/POST /api/handoff/tool-approvals 与
   ws://<host>:<port>/ws/handoff/tool-approvals WebSocket；若 Alma 未开放这些接口，
-  适配器观察不到审批请求，也不会自动放行任何工具调用。即使接口存在，Alma 也需要
-  运行在会发审批请求的模式（例如 Node-only headless ask 路径；Go 前端回合在
-  0.4.3076 实测不发审批请求），否则不会出现审批提示；本适配器不会修改 Alma
-  启动参数或配置来强行开启审批。
+  适配器观察不到审批请求，也不会自动放行任何工具调用。真实 Alma 0.4.3076 需要以
+  ALMA_HEADLESS=1 与 ALMA_TOOL_APPROVAL=ask 运行才会发出审批请求；哪些命令触发审批
+  由 Alma 的 BashAnalyzer 判定：安全命令不询问直接执行，需要审批的命令经 ACP
+  session/request_permission 逐次确认。适配器已持有 /ws/handoff/tool-approvals
+  监听并用 GET/POST 应答；不修改 Alma 启动参数或配置来强行开启审批。
 - 审批只提供单次允许或拒绝，不提供 allow_always，不写授权，也不修改 Alma 设置。
 - Lody MCP 工具不会被模型自动调用，仍需手动 /tools、/tool。
 - 真实 Alma 的线程归属依赖私有记录；不要在多个状态目录间复制记录，也不要伪造记录。
