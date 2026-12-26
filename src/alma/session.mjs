@@ -50,6 +50,8 @@ const GOAL_ADOPT_IDLE_READS = 2;
 const GOAL_ADOPT_TIMEOUT_MS = 600000;
 const COMPACTION_CANCELLED_REASON = 'compaction cancelled';
 const COMPACTION_RECONNECT_MS = [1000, 2000, 5000, 10000, 30000];
+const COMPACTION_FRAME_DEDUPE_MS = 5000;
+const COMPACTION_FRAME_DEDUPE_LIMIT = 32;
 const GOAL_POLL_EVERY = 5;
 const QUESTION_WS_CONNECT_MS = 2000;
 const QUESTION_WS_RECONNECT_MAX = 2;
@@ -136,6 +138,8 @@ export function createAlmaSession(options = {}) {
   let compactionRetryIndex = 0;
   let compactionLive = null;
   let lastCompactionSignature = null;
+  const compactionFrameSeen = new Array(COMPACTION_FRAME_DEDUPE_LIMIT).fill(null);
+  let compactionFrameSeenIndex = 0;
 
   function messageState(turn, messageId) {
     let state = turn.messages.get(messageId);
@@ -1296,12 +1300,24 @@ export function createAlmaSession(options = {}) {
     } catch {}
   }
 
+  function isReplayedCompactionFrame(type, data) {
+    const now = Date.now();
+    const signature = type + '|' + JSON.stringify(data);
+    for (const entry of compactionFrameSeen) {
+      if (entry && entry.signature === signature && now - entry.at < COMPACTION_FRAME_DEDUPE_MS) return true;
+    }
+    compactionFrameSeen[compactionFrameSeenIndex] = { signature, at: now };
+    compactionFrameSeenIndex = (compactionFrameSeenIndex + 1) % COMPACTION_FRAME_DEDUPE_LIMIT;
+    return false;
+  }
+
   function handleCompactionFrame(frame) {
     if (!frame || typeof frame !== 'object') return;
     const type = frame.type;
     if (type !== 'context_compaction_started' && type !== 'context_compacted') return;
     const data = frame.data;
     if (!data || typeof data !== 'object' || data.threadId !== threadId) return;
+    if (isReplayedCompactionFrame(type, data)) return;
     if (type === 'context_compaction_started') startCompaction(data);
     else finishCompaction(data);
   }
@@ -1981,7 +1997,6 @@ export function createAlmaSession(options = {}) {
       questionAbort: new AbortController(),
       questionTasks: new Set(),
       questions: new Map(),
-      compaction: null,
       requestPermission: fields.requestPermission || null,
       requestElicitation: fields.requestElicitation || null,
       queue: Promise.resolve(),
@@ -2215,6 +2230,8 @@ export function createAlmaSession(options = {}) {
     closed = true;
     stopMonitor();
     closeCompactionSocket();
+    compactionFrameSeen.fill(null);
+    compactionFrameSeenIndex = 0;
     closing = (async () => {
       failActiveCompaction(COMPACTION_CANCELLED_REASON);
       const turn = activeTurn || lastTurn;

@@ -720,6 +720,66 @@ test('duplicate compaction frames and replays stay idempotent', async (t) => {
   await session.close();
 });
 
+test('a replayed started and compacted pair after completion stays one call', async (t) => {
+  const server = await startFakeAlma({ models: MODELS });
+  t.after(() => server.close());
+  const dir = await makeStateDir(t);
+  server.onGenerate = (frame, conn) => simpleCompletion(conn, frame.data.threadId, frame.data.threadId + '--replay-pair');
+  const backend = createAlmaBackend({ baseUrl: server.url, stateDir: dir });
+  const session = await backend.openSession({ action: 'new', sessionId: 'compact-replay-pair-1', cwd: '/work/project-a' });
+  const streamed = [];
+  session.setEventSink({ update: (update) => streamed.push(update) });
+  await session.prompt({ text: 'seed' });
+  const threadId = session.getThreadInfo().threadId;
+  await waitFor(() => server.sockets.size === 1);
+
+  const started = { type: 'context_compaction_started', data: { threadId, messageCount: 6 } };
+  const compacted = { type: 'context_compacted', data: { threadId, originalTokens: 800, compactedTokens: 120, compactedMessageCount: 6, success: true } };
+  server.broadcast(started);
+  server.broadcast(compacted);
+  const call = await waitFor(() => streamed.find((update) => update.sessionUpdate === 'tool_call' && update.name === 'context_compaction'));
+  const done = await waitFor(() => streamed.find((update) => update.sessionUpdate === 'tool_call_update' && update.toolCallId === call.toolCallId));
+  assert.equal(done.status, 'completed');
+
+  server.broadcast(started);
+  server.broadcast(compacted);
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.equal(streamed.filter((update) => update.sessionUpdate === 'tool_call' && update.name === 'context_compaction').length, 1);
+  assert.equal(streamed.filter((update) => update.sessionUpdate === 'tool_call_update').length, 1);
+  await session.close();
+});
+
+test('a second compaction beyond the replay window starts a new call', async (t) => {
+  const server = await startFakeAlma({ models: MODELS });
+  t.after(() => server.close());
+  const dir = await makeStateDir(t);
+  server.onGenerate = (frame, conn) => simpleCompletion(conn, frame.data.threadId, frame.data.threadId + '--second-compaction');
+  const backend = createAlmaBackend({ baseUrl: server.url, stateDir: dir });
+  const session = await backend.openSession({ action: 'new', sessionId: 'compact-second-1', cwd: '/work/project-a' });
+  const streamed = [];
+  session.setEventSink({ update: (update) => streamed.push(update) });
+  await session.prompt({ text: 'seed' });
+  const threadId = session.getThreadInfo().threadId;
+  await waitFor(() => server.sockets.size === 1);
+
+  const started = { type: 'context_compaction_started', data: { threadId, messageCount: 5 } };
+  server.broadcast(started);
+  server.broadcast({ type: 'context_compacted', data: { threadId, originalTokens: 900, compactedTokens: 200, compactedMessageCount: 5, success: true } });
+  const first = await waitFor(() => streamed.find((update) => update.sessionUpdate === 'tool_call' && update.name === 'context_compaction'));
+  const firstDone = await waitFor(() => streamed.find((update) => update.sessionUpdate === 'tool_call_update' && update.toolCallId === first.toolCallId));
+  assert.equal(firstDone.status, 'completed');
+
+  await new Promise((resolve) => setTimeout(resolve, 5200));
+  server.broadcast(started);
+  const second = await waitFor(() => streamed.find((update) => update.sessionUpdate === 'tool_call' && update.name === 'context_compaction' && update.toolCallId !== first.toolCallId));
+  server.broadcast({ type: 'context_compacted', data: { threadId, originalTokens: 600, compactedTokens: 90, compactedMessageCount: 5, success: true } });
+  const secondDone = await waitFor(() => streamed.find((update) => update.sessionUpdate === 'tool_call_update' && update.toolCallId === second.toolCallId));
+  assert.equal(secondDone.status, 'completed');
+  assert.equal(streamed.filter((update) => update.sessionUpdate === 'tool_call' && update.name === 'context_compaction').length, 2);
+  assert.equal(streamed.filter((update) => update.sessionUpdate === 'tool_call_update').length, 2);
+  await session.close();
+});
+
 test('the resident socket reconnects and keeps receiving compaction frames until close', async (t) => {
   const server = await startFakeAlma({ models: MODELS });
   t.after(() => server.close());
