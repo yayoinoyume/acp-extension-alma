@@ -43,11 +43,17 @@ const HANDOFF_WS_CONNECT_MS = 2000;
 const HANDOFF_WS_RECONNECT_MAX = 2;
 const HANDOFF_WS_RECONNECT_DELAY_MS = 100;
 const ACTIVITY_POLL_MS = 1000;
+const ACTIVITY_POLL_FAILURES = 3;
+const ACTIVITY_POLL_BACKOFF_MS = 5000;
+const GOAL_ADOPT_POLL_MS = 1000;
+const GOAL_ADOPT_IDLE_READS = 2;
+const GOAL_ADOPT_TIMEOUT_MS = 600000;
 const GOAL_POLL_EVERY = 5;
 const QUESTION_WS_CONNECT_MS = 2000;
 const QUESTION_WS_RECONNECT_MAX = 2;
 const QUESTION_WS_RECONNECT_DELAY_MS = 100;
 const QUESTION_POLL_MS = 500;
+const QUESTION_POST_MAX_ATTEMPTS = 3;
 
 export async function probeAlma(options = {}) {
   const baseUrl = resolveEndpoint(options);
@@ -93,6 +99,8 @@ export function createAlmaSession(options = {}) {
   }
   const baseUrl = resolveEndpoint(options);
   const timeouts = resolveTimeouts(options.timeouts);
+  const goalAdoptTimeoutMs = typeof options.goalAdoptTimeoutMs === 'number' && Number.isFinite(options.goalAdoptTimeoutMs) && options.goalAdoptTimeoutMs > 0 ? options.goalAdoptTimeoutMs : GOAL_ADOPT_TIMEOUT_MS;
+  const goalAdoptPollMs = typeof options.goalAdoptPollMs === 'number' && Number.isFinite(options.goalAdoptPollMs) && options.goalAdoptPollMs > 0 ? options.goalAdoptPollMs : GOAL_ADOPT_POLL_MS;
   const wsUrl = toWebSocketUrl(baseUrl);
   const handoffWsUrl = toWebSocketUrl(baseUrl, '/ws/handoff/tool-approvals');
   const questionWsUrl = toWebSocketUrl(baseUrl, '/ws/handoff/user-questions');
@@ -115,6 +123,8 @@ export function createAlmaSession(options = {}) {
   let monitorRunning = false;
   let monitorKicked = false;
   let monitorTicks = 0;
+  let monitorDelayMs = ACTIVITY_POLL_MS;
+  let monitorFailures = 0;
   let monitorAbort = null;
   let lastActivity = null;
   let lastGoalSnapshot;
@@ -215,6 +225,8 @@ export function createAlmaSession(options = {}) {
     if (threadId) {
       try {
         const status = await requestJson(baseUrl, 'GET', '/api/threads/' + encodeURIComponent(threadId) + '/run-status', undefined, { timeoutMs: timeouts.requestMs, signal });
+        monitorFailures = 0;
+        monitorDelayMs = ACTIVITY_POLL_MS;
         if (closed || !eventSink) return;
         const activity = status && typeof status.activity === 'object' && status.activity ? status.activity : {};
         const shells = typeof activity.backgroundShells === 'number' && Number.isFinite(activity.backgroundShells) && activity.backgroundShells > 0 ? Math.floor(activity.backgroundShells) : 0;
@@ -223,7 +235,10 @@ export function createAlmaSession(options = {}) {
         let state = busy ? 'running' : 'idle';
         if (hasPendingApprovals() || hasPendingQuestions()) state = 'requires_action';
         emitActivityState(state, shells + tasks);
-      } catch {}
+      } catch {
+        monitorFailures += 1;
+        if (monitorFailures >= ACTIVITY_POLL_FAILURES) monitorDelayMs = ACTIVITY_POLL_BACKOFF_MS;
+      }
       if (monitorTicks % GOAL_POLL_EVERY === 0 && !closed && eventSink) {
         try {
           const payload = await requestJson(baseUrl, 'GET', '/api/threads/' + encodeURIComponent(threadId) + '/goal', undefined, { timeoutMs: timeouts.requestMs, signal });
@@ -258,7 +273,7 @@ export function createAlmaSession(options = {}) {
       monitorKicked = false;
       scheduleMonitor(0);
     } else {
-      scheduleMonitor(ACTIVITY_POLL_MS);
+      scheduleMonitor(monitorDelayMs);
     }
   }
 
@@ -955,11 +970,23 @@ export function createAlmaSession(options = {}) {
     if (state.done || state.posting || !state.response) return;
     state.posting = true;
     try {
-      await requestJson(baseUrl, 'POST', '/api/handoff/user-questions', { requestId: state.request.requestId, response: state.response }, { timeoutMs: timeouts.requestMs });
-      state.done = true;
-    } catch (err) {
-      if (err && (err.status === 404 || err.status === 409)) state.done = true;
-      else state.done = true;
+      for (let attempt = 1; ; attempt += 1) {
+        try {
+          await requestJson(baseUrl, 'POST', '/api/handoff/user-questions', { requestId: state.request.requestId, response: state.response }, { timeoutMs: timeouts.requestMs });
+          state.done = true;
+          return;
+        } catch (err) {
+          if (err && (err.status === 404 || err.status === 409)) {
+            state.done = true;
+            return;
+          }
+          if (attempt >= QUESTION_POST_MAX_ATTEMPTS) {
+            state.done = true;
+            return;
+          }
+          await new Promise((resolve) => setTimeout(resolve, QUESTION_POLL_MS));
+        }
+      }
     } finally {
       state.posting = false;
       kickMonitor();
@@ -1147,6 +1174,19 @@ export function createAlmaSession(options = {}) {
     }, timeouts.idleMs);
   }
 
+  function failCompaction(turn, reason) {
+    const started = turn.compaction;
+    if (!started) return;
+    turn.compaction = null;
+    pushUpdate(turn, {
+      sessionUpdate: 'tool_call_update',
+      toolCallId: started.toolCallId,
+      status: 'failed',
+      content: toolContentBlocks(reason),
+      _meta: { lody: { activity: { version: 1, kind: 'context_compaction', automatic: true, failureReason: reason } } },
+    });
+  }
+
   function finishTurn(turn, result, error) {
     if (turn.settled) return;
     turn.settled = true;
@@ -1158,6 +1198,16 @@ export function createAlmaSession(options = {}) {
       clearTimeout(turn.cancelTimer);
       turn.cancelTimer = null;
     }
+    if (turn.goalTimer) {
+      clearTimeout(turn.goalTimer);
+      turn.goalTimer = null;
+    }
+    if (turn.goalTimeout) {
+      clearTimeout(turn.goalTimeout);
+      turn.goalTimeout = null;
+    }
+    failCompaction(turn, 'turn ended');
+    subagentState.clear();
     stopApprovalPolling(turn);
     closeHandoffSocket(turn);
     stopQuestionPolling(turn);
@@ -1461,13 +1511,14 @@ export function createAlmaSession(options = {}) {
       if (candidate) queueTerminalVerification(turn, candidate);
       return;
     }
-    armIdleTimer(turn);
+    if (!turn.goalAdopt) armIdleTimer(turn);
     if (type === 'thread_generating' || type === 'generation_completed' || type === 'generation_error' || type === 'generation_stopped' || type === 'thread_updated') kickMonitor();
     if (type === 'goal_updated') {
       emitGoalFromAlma(data ? data.goal : null);
       return;
     }
     if (type === 'context_compaction_started') {
+      failCompaction(turn, 'compaction restarted');
       const startedAt = Date.now();
       const toolCallId = 'compaction:' + threadId + ':' + startedAt;
       turn.compaction = { toolCallId, startedAt, messageCount: data && Number.isFinite(data.messageCount) ? data.messageCount : undefined };
@@ -1586,6 +1637,10 @@ export function createAlmaSession(options = {}) {
       handleSubagentFrame(turn, type, data);
       return;
     }
+    if (turn.goalAdopt && (type === 'generation_completed' || type === 'generation_error' || type === 'generation_stopped')) {
+      if (type === 'generation_completed') turn.sawStart = true;
+      return;
+    }
     if (type === 'generation_completed') {
       const assistantId = data && typeof data.assistantMessageId === 'string' && data.assistantMessageId ? data.assistantMessageId : '';
       if (assistantId) {
@@ -1606,6 +1661,26 @@ export function createAlmaSession(options = {}) {
       if (!turn.sawStart && turn.messageIds.size === 0) return;
       queueTerminalVerification(turn, { kind: 'stopped', data });
     }
+  }
+
+  async function attachThreadSocket(turn) {
+    const ws = await connectWebSocket(wsUrl, timeouts.connectMs, turn.abort.signal);
+    if (turn.cancelRequested) {
+      try {
+        ws.close();
+      } catch {}
+      return false;
+    }
+    turn.ws = ws;
+    turn.onWsMessage = (event) => handleWsMessage(turn, event);
+    turn.onWsClose = () => handleWsClose(turn);
+    turn.onWsError = () => {
+      if (!turn.settled) finishTurn(turn, null, almaError('Alma WebSocket connection failed', 'ALMA_WS_ERROR'));
+    };
+    ws.addEventListener('message', turn.onWsMessage);
+    ws.addEventListener('close', turn.onWsClose);
+    ws.addEventListener('error', turn.onWsError);
+    return true;
   }
 
   async function runTurn(turn) {
@@ -1687,22 +1762,8 @@ export function createAlmaSession(options = {}) {
       }
       threadUncertain = false;
     }
-    const ws = await connectWebSocket(wsUrl, timeouts.connectMs, turn.abort.signal);
-    if (turn.cancelRequested) {
-      try {
-        ws.close();
-      } catch {}
-      return;
-    }
-    turn.ws = ws;
-    turn.onWsMessage = (event) => handleWsMessage(turn, event);
-    turn.onWsClose = () => handleWsClose(turn);
-    turn.onWsError = () => {
-      if (!turn.settled) finishTurn(turn, null, almaError('Alma WebSocket connection failed', 'ALMA_WS_ERROR'));
-    };
-    ws.addEventListener('message', turn.onWsMessage);
-    ws.addEventListener('close', turn.onWsClose);
-    ws.addEventListener('error', turn.onWsError);
+    if (!(await attachThreadSocket(turn))) return;
+    const ws = turn.ws;
     if (turn.requestPermission) {
       try {
         await openHandoffSocket(turn);
@@ -1754,6 +1815,157 @@ export function createAlmaSession(options = {}) {
     if (turn.requestElicitation) pollQuestions(turn).catch(() => {});
   }
 
+  function createTurn(fields) {
+    let resolvePrompt;
+    let rejectPrompt;
+    const promise = new Promise((resolve, reject) => {
+      resolvePrompt = resolve;
+      rejectPrompt = reject;
+    });
+    let resolveDone = null;
+    const done = new Promise((resolve) => {
+      resolveDone = resolve;
+    });
+    const turn = {
+      settled: false,
+      cancelRequested: false,
+      sent: false,
+      confirmedEnd: false,
+      terminalCheck: false,
+      pendingTerminal: null,
+      sawStart: false,
+      ws: null,
+      idleTimer: null,
+      cancelTimer: null,
+      goalAdopt: fields.goalAdopt === true,
+      goalTimer: null,
+      goalTimeout: null,
+      goalIdleReads: 0,
+      approvalTimer: null,
+      approvalAbort: new AbortController(),
+      approvalTasks: new Set(),
+      approvals: new Map(),
+      handoffWs: null,
+      handoffTimer: null,
+      handoffCloseListener: null,
+      handoffErrorListener: null,
+      handoffReconnects: 0,
+      questionWs: null,
+      questionTimer: null,
+      questionCloseListener: null,
+      questionErrorListener: null,
+      questionMessageListener: null,
+      questionReconnects: 0,
+      questionPollTimer: null,
+      questionAbort: new AbortController(),
+      questionTasks: new Set(),
+      questions: new Map(),
+      compaction: null,
+      requestPermission: fields.requestPermission || null,
+      requestElicitation: fields.requestElicitation || null,
+      queue: Promise.resolve(),
+      updateError: null,
+      messageIds: new Set(),
+      messages: new Map(),
+      abort: new AbortController(),
+      resolve: resolvePrompt,
+      reject: rejectPrompt,
+      done,
+      resolveDone,
+      onUpdate: fields.onUpdate,
+      onNotification: fields.onNotification,
+      usageEmitted: false,
+      userParts: fields.userParts,
+      titleText: fields.titleText,
+      sequence: ++turnSequence,
+      cleanupSignals: () => {},
+    };
+    const promptSignal = fields.promptSignal;
+    const abortSignal = fields.signal;
+    const onAbort = () => cancelTurn(turn);
+    if (promptSignal) promptSignal.addEventListener('abort', onAbort, { once: true });
+    if (abortSignal) abortSignal.addEventListener('abort', onAbort, { once: true });
+    turn.cleanupSignals = () => {
+      if (promptSignal) promptSignal.removeEventListener('abort', onAbort);
+      if (abortSignal) abortSignal.removeEventListener('abort', onAbort);
+    };
+    activeTurn = turn;
+    lastTurn = turn;
+    return { turn, promise };
+  }
+
+  function scheduleGoalPoll(turn, delay) {
+    if (turn.settled || turn.cancelRequested || turn.goalTimer) return;
+    turn.goalTimer = setTimeout(() => {
+      turn.goalTimer = null;
+      pollGoalRun(turn).catch(() => {});
+    }, delay);
+  }
+
+  async function pollGoalRun(turn) {
+    if (turn.settled || turn.cancelRequested) return;
+    let idle = false;
+    try {
+      const status = await requestJson(
+        baseUrl,
+        'GET',
+        '/api/threads/' + encodeURIComponent(threadId) + '/run-status',
+        undefined,
+        { timeoutMs: timeouts.requestMs, signal: turn.abort.signal }
+      );
+      const activity = status && typeof status.activity === 'object' && status.activity ? status.activity : {};
+      idle = !(status && status.busy === true) && activity.goalRunning !== true;
+    } catch (err) {
+      if (turn.settled || turn.cancelRequested) return;
+      if (err && err.code === 'ALMA_ABORTED') return;
+      idle = false;
+    }
+    if (turn.settled || turn.cancelRequested) return;
+    turn.goalIdleReads = idle ? turn.goalIdleReads + 1 : 0;
+    if (turn.goalIdleReads >= GOAL_ADOPT_IDLE_READS) {
+      finishTurn(turn, { stopReason: 'end_turn' });
+      return;
+    }
+    scheduleGoalPoll(turn, goalAdoptPollMs);
+  }
+
+  async function runGoalTurn(turn) {
+    if (turn.cancelRequested) return;
+    if (!threadId) throw almaError('Alma session was not found', 'ALMA_NOT_FOUND');
+    if (!(await attachThreadSocket(turn))) return;
+    if (turn.requestPermission) {
+      try {
+        await openHandoffSocket(turn);
+      } catch {}
+      if (turn.cancelRequested || turn.settled) {
+        closeHandoffSocket(turn);
+        return;
+      }
+    }
+    if (turn.requestElicitation) {
+      try {
+        await openQuestionSocket(turn);
+      } catch {}
+      if (turn.cancelRequested || turn.settled) {
+        closeQuestionSocket(turn);
+        closeHandoffSocket(turn);
+        return;
+      }
+    }
+    turn.goalTimeout = setTimeout(() => {
+      if (turn.settled || turn.cancelRequested) return;
+      pushUpdate(turn, {
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: 'The goal is still running in Alma; reload the session to see its remaining output.' },
+      });
+      finishTurn(turn, { stopReason: 'end_turn' });
+    }, goalAdoptTimeoutMs);
+    kickMonitor();
+    if (turn.requestPermission) pollApprovals(turn).catch(() => {});
+    if (turn.requestElicitation) pollQuestions(turn).catch(() => {});
+    scheduleGoalPoll(turn, goalAdoptPollMs);
+  }
+
   async function prompt(args = {}) {
     const text = args ? args.text : undefined;
     const promptSignal = args ? args.signal : undefined;
@@ -1783,72 +1995,46 @@ export function createAlmaSession(options = {}) {
     if (onNotification !== undefined && typeof onNotification !== 'function') throw almaError('onNotification must be a function', 'ALMA_INVALID_ARGUMENT');
     if (activeTurn) throw almaError('An Alma turn is already in progress for this session', 'ALMA_BUSY');
     if ((signal && signal.aborted) || (promptSignal && promptSignal.aborted)) return { stopReason: 'cancelled' };
-
-    return new Promise((resolve, reject) => {
-      const turn = {
-        settled: false,
-        cancelRequested: false,
-        sent: false,
-        confirmedEnd: false,
-        terminalCheck: false,
-        pendingTerminal: null,
-        sawStart: false,
-        ws: null,
-        idleTimer: null,
-        cancelTimer: null,
-        approvalTimer: null,
-        approvalAbort: new AbortController(),
-        approvalTasks: new Set(),
-        approvals: new Map(),
-        handoffWs: null,
-        handoffTimer: null,
-        handoffCloseListener: null,
-        handoffErrorListener: null,
-        handoffReconnects: 0,
-        questionWs: null,
-        questionTimer: null,
-        questionCloseListener: null,
-        questionErrorListener: null,
-        questionMessageListener: null,
-        questionReconnects: 0,
-        questionPollTimer: null,
-        questionAbort: new AbortController(),
-        questionTasks: new Set(),
-        questions: new Map(),
-        compaction: null,
-        requestPermission: requestPermission || null,
-        requestElicitation: requestElicitation || null,
-        queue: Promise.resolve(),
-        updateError: null,
-        messageIds: new Set(),
-        messages: new Map(),
-        abort: new AbortController(),
-        resolve,
-        reject,
-        done: null,
-        resolveDone: null,
-        onUpdate,
-        onNotification,
-        usageEmitted: false,
-        userParts,
-        titleText,
-        sequence: ++turnSequence,
-        cleanupSignals: () => {},
-      };
-      turn.done = new Promise((doneResolve) => {
-        turn.resolveDone = doneResolve;
-      });
-      const onPromptAbort = () => cancelTurn(turn);
-      if (promptSignal) promptSignal.addEventListener('abort', onPromptAbort, { once: true });
-      if (signal) signal.addEventListener('abort', onPromptAbort, { once: true });
-      turn.cleanupSignals = () => {
-        if (promptSignal) promptSignal.removeEventListener('abort', onPromptAbort);
-        if (signal) signal.removeEventListener('abort', onPromptAbort);
-      };
-      activeTurn = turn;
-      lastTurn = turn;
-      runTurn(turn).catch((err) => finishTurn(turn, null, err));
+    const started = createTurn({
+      onUpdate,
+      onNotification,
+      requestPermission,
+      requestElicitation,
+      signal,
+      promptSignal,
+      userParts,
+      titleText,
     });
+    runTurn(started.turn).catch((err) => finishTurn(started.turn, null, err));
+    return started.promise;
+  }
+
+  async function adoptGoalTurn(args = {}) {
+    const onUpdate = args ? args.onUpdate : undefined;
+    const onNotification = args ? args.onNotification : undefined;
+    const requestPermission = args ? args.requestPermission : undefined;
+    const requestElicitation = args ? args.requestElicitation : undefined;
+    const adoptSignal = args ? args.signal : undefined;
+    if (onUpdate !== undefined && typeof onUpdate !== 'function') throw almaError('onUpdate must be a function', 'ALMA_INVALID_ARGUMENT');
+    if (onNotification !== undefined && typeof onNotification !== 'function') throw almaError('onNotification must be a function', 'ALMA_INVALID_ARGUMENT');
+    if (requestPermission !== undefined && typeof requestPermission !== 'function') throw almaError('requestPermission must be a function', 'ALMA_INVALID_ARGUMENT');
+    if (requestElicitation !== undefined && typeof requestElicitation !== 'function') throw almaError('requestElicitation must be a function', 'ALMA_INVALID_ARGUMENT');
+    if (closed) throw almaError('Alma session is closed', 'ALMA_SESSION_CLOSED');
+    if (!threadId) throw almaError('Alma session was not found', 'ALMA_NOT_FOUND');
+    if (activeTurn) throw almaError('An Alma turn is already in progress for this session', 'ALMA_BUSY');
+    if (adoptSignal && adoptSignal.aborted) return { stopReason: 'cancelled' };
+    const started = createTurn({
+      goalAdopt: true,
+      onUpdate,
+      onNotification,
+      requestPermission,
+      requestElicitation,
+      signal: adoptSignal,
+      userParts: null,
+      titleText: '',
+    });
+    runGoalTurn(started.turn).catch((err) => finishTurn(started.turn, null, err));
+    return started.promise;
   }
 
   async function cancel() {
@@ -1958,7 +2144,7 @@ export function createAlmaSession(options = {}) {
     }
   }
 
-  return { prompt, cancel, close, setTitle, getThreadInfo, setEventSink, goalControl, steer };
+  return { prompt, adoptGoalTurn, cancel, close, setTitle, getThreadInfo, setEventSink, goalControl, steer };
 }
 
 export async function almaGoalControl(args) {
@@ -1968,7 +2154,7 @@ export async function almaGoalControl(args) {
   if (action === 'set') {
     if (typeof objective !== 'string' || !objective.trim()) throw almaError('goal objective must be a non-empty string', 'ALMA_INVALID_PARAMS');
     const response = await requestJson(baseUrl, 'PUT', goalPath, { condition: objective.trim() }, { timeoutMs: timeouts.requestMs, signal });
-    return { goal: mapAlmaGoalSnapshot(response && response.goal) };
+    return { goal: mapAlmaGoalSnapshot(response && response.goal), started: Boolean(response && response.started === true) };
   }
   if (action === 'pause' || action === 'resume') {
     const currentPayload = await requestJson(baseUrl, 'GET', goalPath, undefined, { timeoutMs: timeouts.requestMs, signal });

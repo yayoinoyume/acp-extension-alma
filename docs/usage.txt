@@ -151,8 +151,9 @@ Lody 的自定义 ACP 命令按 POSIX 风格分词后直接启动 argv，不经�
 - session/set_title：活动会话走 session.setTitle；未打开或已关闭的列表项走
   backend.setTitle，经私有索引校验端点、记录、线程、工作区和路径归属后，
   用 PUT /api/threads/<threadId> 修改标题；无效记录不会创建隐藏工作区。
-- 归档：宣告 _meta.lody.sessionArchive = { version: 1, mode: "native" }，标准 ACP 的
-  session/archive / session/unarchive 与 Lody 的 _lody/session/archive / unarchive 走同一实现：
+- 归档：启用私有状态目录时同时宣告 _meta.lody.sessionArchive = { version: 1, mode: "native" }
+  与 sessionCapabilities.archive，标准 ACP 的 session/archive / session/unarchive 与 Lody 的
+  _lody/session/archive / unarchive 走同一实现（没有其他别名）：
   PUT /api/threads/<threadId> { metadata: { gtdStatus: "archived" } } 归档，取消归档把
   gtdStatus 置回 "inbox"（Alma 默认值）。Alma 的 metadata 是浅合并，因此只改这一个键，
   不再改写标题、不再追加标题标记。
@@ -162,7 +163,8 @@ Lody 的自定义 ACP 命令按 POSIX 风格分词后直接启动 argv，不经�
   同一连接上仍活动的会话：_lody/ 方法先返回 -32600 要求 session/close；标准
   session/archive 会先关闭该会话再归档（ACP 语义）。
   注意：Alma 在 gtdStatus 变化时会按 leadParentId 级联子线程状态，这是 Alma 自身行为，
-  本适配器不额外写任何子线程。
+  本适配器不额外写任何子线程。旧版本用标题后缀标记过的归档不会被迁移：unarchive 只把
+  gtdStatus 置回 "inbox"，不剥离标题里的旧后缀，需要时请手工改标题。
 - session/delete：宣告 sessionCapabilities.delete。实现为 DELETE /api/threads/<threadId>
   （不传 permanent，Alma 走回收站，保留 30 天），同时取消活动回合、关闭 handoff WebSocket、
   清理待审批/待回答问题、停止活动轮询，并删除私有会话记录；Alma 对运行中的回合会先 abort
@@ -182,9 +184,19 @@ Lody 的自定义 ACP 命令按 POSIX 风格分词后直接启动 argv，不经�
   返回 { goal: LodyGoalSnapshot | null }：condition→objective，setAt/achievedAt/pausedAt
   → createdAtEpochSeconds/updatedAtEpochSeconds，turnsEvaluated→iterations，tokensSpent→tokensUsed，
   achievedAt→status "complete"，pausedAt→status "paused"，否则 "active"。
-  也接受 session/prompt 的 _meta.lody.goalControl（version 1；set 需 objective）：应用后
-  立即返回 end_turn，不把 prompt 文本发给 Alma。目标变更会通过 session_info_update 的
-  _meta.lody.goal 推快照（清除时推 null），会话打开后还会随活动轮询比对 Alma 的 goal 变化。
+  也接受 session/prompt 的 _meta.lody.goalControl（version 1；set 需 objective）：先应用动作，
+  不把 prompt 文本发给 Alma。PUT /goal 返回 started:true（Alma 新起或继续了目标回合）时，
+  这个 prompt 不立即结束，而是承接该回合：连接 /ws/threads，把 message_delta、part_add、
+  part_update、tool_output_set、goal_updated、压缩与子代理事件按普通回合的映射转成
+  session/update，并照常应答审批与提问。结束条件是 GET run-status 连续两次（间隔 1 秒）
+  都为 busy=false 且 activity.goalRunning=false；两次是为了避开目标回合之间的间隙。
+  承接总时长上限 10 分钟，到点先推一条普通 agent_message_chunk，说明目标仍在 Alma 后台
+  运行、后续输出需重新加载会话，再返回 end_turn。started:false（已有 active goal 被
+  edit/pause，或线程忙没起回合）时立即返回 end_turn。承接期间 session/cancel 只停止承接
+  （返回 cancelled），不会停止 Alma 端的目标；close 时同样清理 WebSocket 与计时器。
+  客户端没有声明 _meta.lody.goal 时完全不进这条路径。
+  目标变更会通过 session_info_update 的 _meta.lody.goal 推快照（清除时推 null），
+  会话打开后还会随活动轮询比对 Alma 的 goal 变化。
 - 引导（steering）：宣告 _meta.lody.steering = { version: 1, transport: "request",
   upstreamTurn: "same", configPolicy: "active" }。_lody/session/steer { sessionId, prompt, steerId }
   只取 text 块按换行拼接，在本会话有活动回合时 POST /api/threads/<id>/send { text }；
@@ -193,7 +205,8 @@ Lody 的自定义 ACP 命令按 POSIX 风格分词后直接启动 argv，不经�
   不抛错。没有活动回合时直接 failed，不发请求。空 prompt 或非法参数返回 -32602。
 - 会话活动（sessionActivity）：宣告 _meta.lody.sessionActivity = { version: 1 }，推送
   _lody/session/activity_update { version: 1, sessionId, state, backgroundTaskCount }。
-  会话打开后每 1 秒轮询 GET run-status，并额外在 WS 事件（thread_generating、
+  会话打开后每 1 秒轮询 GET run-status（连续 3 次失败后退避到 5 秒，成功一次立即恢复 1 秒，
+  关闭时停止），并额外在 WS 事件（thread_generating、
   generation_completed/error/stopped、thread_updated）与审批/问题变化时立即刷新；
   存在待审批或待回答问题时 state = "requires_action"，线程 busy 时 "running"，否则 "idle"；
   backgroundTaskCount = run-status.activity.backgroundShells + backgroundTasks。只在值变化时推送。
@@ -206,7 +219,12 @@ Lody 的自定义 ACP 命令按 POSIX 风格分词后直接启动 argv，不经�
   _lody/subagents/list 合并 GET /api/threads/<id>/subagents/live（running）、
   /subagent-messages（已存的子代理消息）与 /messages 里的 Task 工具 part，派生 taskId、描述、
   状态、模型/推理档与起止时间（秒）；activeOnly 只保留 running。
-  _lody/subagents/cancel → POST /api/subagents/<taskId>/stop；404/409 视为已结束，安全返回 {}。
+  _lody/subagents/cancel 先在该线程 /subagent-messages（metadata.subagentTaskId）与
+  /subagents/live（context.taskId 或 parentToolCallId）里确认 taskId 属于本线程，不属于或
+  不存在的 taskId 按已结束返回 {}，不发 stop；确认归属后才 POST /api/subagents/<taskId>/stop，
+  404/409 视为已结束，安全返回 {}。reason 参数接受并校验，但不下发（Alma 的 stop 端点没有 body）。
+  list 只在 /subagent-messages 为空或已有任务缺描述时才拉整份 /messages，避免长线程上
+  每次都读全部消息；此时任务描述与起止时间优先取 /subagent-messages 里的子代理消息。
   _lody/subagents/output 把该 taskId 的文本 part 拼接，tail 取末尾字符数。
   WS 的 subagent_message_added/delta/completed 转成 _lody/subagents/event 的 snapshot /
   progress / output（version 1，runId 用 Alma taskId，缺失时退回 parentToolCallId）；
@@ -215,7 +233,9 @@ Lody 的自定义 ACP 命令按 POSIX 风格分词后直接启动 argv，不经�
   context_compaction_started 生成一条合成 tool_call（toolCallId "compaction:<threadId>:<毫秒>"，
   _meta.lody.activity { kind: "context_compaction", automatic: true }）；context_compacted
   补一条 tool_call_update，状态 completed 或 failed，并带上 usedTokensBefore/After、durationMs、
-  failureReason。
+  failureReason。回合结束时仍未有 context_compacted 的压缩会补一条 status=failed、
+  failureReason="turn ended" 的 tool_call_update；同一回合又收到 context_compaction_started 时，
+  先按 failureReason="compaction restarted" 收尾旧的，再开新的，不留永久 in_progress 的工具调用。
 - 提问桥（elicitation）：仅当客户端声明 elicitation.form 时启用。活动回合开始前连接
   ws://<host>:<port>/ws/handoff/user-questions（有界超时、失败不崩、最多重连 2 次），
   并轮询 GET /api/handoff/user-questions 兜底；只处理 threadId 与本会话线程完全相等的请求。
@@ -223,7 +243,8 @@ Lody 的自定义 ACP 命令按 POSIX 风格分词后直接启动 argv，不经�
   metadata.toolCallId）、requestedSchema 由 questions 生成（options→oneOf/enum，multiSelect→array），
   _meta.lody.elicitation = { version: 1, questions } 保留 header/question/multiSelect/options/
   allowCustomAnswer。accept 时把 content 映射回 answers [{ selected, custom? }] 并 POST；
-  decline/cancel/超时/取消一律 POST decline；404/409 忽略。回合结束、取消或关闭时对未答问题
+  decline/cancel/超时/取消一律 POST decline；404/409 视为已解决。POST 遇到其他错误不丢答案，
+  最多尝试 3 次（间隔 500ms），仍失败才放弃该问题的答案，不无限重试。回合结束、取消或关闭时对未答问题
   发 decline 并关闭该 WebSocket。Alma 在没有任何监听者时会立即 decline，所以必须事前连上。
 - worktreeProject：宣告 _meta.lody.worktreeProject = { version: 1 }。session/new|load|resume|fork
   接受 _meta.lody.worktreeProject { version: 1, originProjectPath }，校验其为绝对路径且目录存在
@@ -318,7 +339,8 @@ Lody 的自定义 ACP 命令按 POSIX 风格分词后直接启动 argv，不经�
 
 验证状态：
 - 已验证（受控 fake Alma + 协议层 + 集成测试）：session/delete、session/status、
-  session/options、session/set_model、goal、steering、sessionActivity、sessionHistory、
+  session/options、session/set_model、goal（含 prompt 通道承接目标回合的两连空闲结束、超时说明、
+  cancel 中止）、steering、sessionActivity、sessionHistory、
   subagents list/cancel/output 与事件、compaction 工具生命周期、elicitation 桥、
   worktreeProject 参数校验、native 归档（metadata.gtdStatus）。
 - 未验证：以上新能力都还没有在真实 Alma 0.4.3076 上逐个跑通（本轮只做协议/单测/集成测试，
@@ -371,4 +393,7 @@ npm run verify 会串行运行 ACP、Alma、集成测试，并执行 scripts/ver
 - 标题、fork、归档、delete、goal、用量等行为只在对应 Alma API 与私有记录校验通过时生效。
 - 归档只写自己线程的 metadata.gtdStatus（Alma 会按 leadParentId 自行级联子线程），见第七节。
 - 默认状态目录只用于正常运行；自动化测试、验证和排查请始终显式传入隔离的 --state-dir。
+- 只有启用私有状态目录时才宣告 resume/list/fork/delete/status/options/archive 与
+  _meta.lody.sessionHistory；程序化直接调用 serveAcp 且 stateDir 为 null 时不宣告这些能力，
+  避免“宣告了却不可用”。
 - 不要用本适配器修改 Alma 全局设置、登录凭据或计费配置。

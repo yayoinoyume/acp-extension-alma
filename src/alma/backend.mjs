@@ -633,11 +633,8 @@ function buildCapabilities(hasStateDir) {
     mcpCapabilities: { http: false, sse: false },
     sessionCapabilities: {
       close: {},
-      delete: {},
-      status: {},
-      options: {},
       title: {},
-      ...(hasStateDir ? { resume: {}, list: {}, fork: {} } : {}),
+      ...(hasStateDir ? { resume: {}, list: {}, fork: {}, archive: {}, delete: {}, status: {}, options: {} } : {}),
     },
     _meta: {
       lody: {
@@ -648,10 +645,9 @@ function buildCapabilities(hasStateDir) {
         steering: { version: 1, transport: 'request', upstreamTurn: 'same', configPolicy: 'active' },
         subagents: { version: 1, lifecycle: true, list: true, cancel: true, output: true },
         compaction: { version: 1 },
-        sessionHistory: { version: 1 },
         sessionActivity: { version: 1 },
         worktreeProject: { version: 1 },
-        ...(hasStateDir ? { forkAtTurn: { version: 1 }, sessionArchive: { version: 1, mode: 'native' } } : {}),
+        ...(hasStateDir ? { forkAtTurn: { version: 1 }, sessionHistory: { version: 1 }, sessionArchive: { version: 1, mode: 'native' } } : {}),
       },
     },
   };
@@ -917,6 +913,17 @@ export function createAlmaBackend(options = {}) {
         if (closed) throw almaError('Alma session is closed', 'ALMA_SESSION_CLOSED');
         return internalSession.goalControl(options);
       },
+      async adoptGoalTurn(goalArgs) {
+        const adoptOptions = goalArgs === undefined ? {} : goalArgs;
+        if (closed) throw almaError('Alma session is closed', 'ALMA_SESSION_CLOSED');
+        return internalSession.adoptGoalTurn({
+          signal: adoptOptions.signal,
+          onUpdate: adoptOptions.onUpdate,
+          onNotification: adoptOptions.onNotification,
+          ...(adoptOptions.requestPermission !== undefined ? { requestPermission: adoptOptions.requestPermission } : {}),
+          ...(adoptOptions.requestElicitation !== undefined ? { requestElicitation: adoptOptions.requestElicitation } : {}),
+        });
+      },
       async steer(steerArgs) {
         const options = steerArgs === undefined ? {} : steerArgs;
         if (closed) throw almaError('Alma session is closed', 'ALMA_SESSION_CLOSED');
@@ -948,6 +955,8 @@ export function createAlmaBackend(options = {}) {
         : {}),
       initialTitle: threadRow && typeof threadRow.title === 'string' ? threadRow.title : undefined,
       usageLedger: ledger,
+      ...(options.goalAdoptTimeoutMs !== undefined ? { goalAdoptTimeoutMs: options.goalAdoptTimeoutMs } : {}),
+      ...(options.goalAdoptPollMs !== undefined ? { goalAdoptPollMs: options.goalAdoptPollMs } : {}),
     });
     openSessions.set(sessionId, session);
     return session;
@@ -1316,7 +1325,6 @@ export function createAlmaBackend(options = {}) {
     };
     const live = await fetchList('/subagents/live');
     const stored = await fetchList('/subagent-messages');
-    const messages = await fetchList('/messages');
     const tasks = new Map();
     const ensureTask = (taskId) => {
       let task = tasks.get(taskId);
@@ -1326,33 +1334,6 @@ export function createAlmaBackend(options = {}) {
       }
       return task;
     };
-    for (const row of messages) {
-      if (!isPlainObject(row) || row.parentToolCallId) continue;
-      const parts = row.message && Array.isArray(row.message.parts) ? row.message.parts : [];
-      for (const part of parts) {
-        if (!isToolPart(part)) continue;
-        const name = toolNameOf(part);
-        if (name !== 'Task' && name !== 'Agent') continue;
-        const output = isPlainObject(part.output) ? part.output : null;
-        const input = isPlainObject(part.input) ? part.input : {};
-        const taskId = output && typeof output.taskId === 'string' && output.taskId ? output.taskId : null;
-        if (!taskId) continue;
-        const task = ensureTask(taskId);
-        if (!task.subagentType) task.subagentType = name;
-        if (!task.description) {
-          if (typeof input.description === 'string' && input.description.trim()) task.description = sanitizeSnippet(input.description, 200);
-          else if (output && typeof output.description === 'string' && output.description.trim()) task.description = sanitizeSnippet(output.description, 200);
-        }
-        const mapped = mapSubagentStatus(output ? output.status : undefined, output, part.state);
-        if (mapped) task.status = mapped;
-        const created = output ? toEpochSeconds(output.createdAt) : null;
-        const updated = output ? toEpochSeconds(output.updatedAt) : null;
-        if (created !== null) task.startedAtEpochSeconds = created;
-        if (updated !== null && task.status && task.status !== 'running') task.endedAtEpochSeconds = updated;
-        if (output && typeof output.error === 'string' && output.error && !task.stopReason) task.stopReason = sanitizeSnippet(output.error, 200);
-        else if (output && typeof output.stopReason === 'string' && output.stopReason && !task.stopReason) task.stopReason = sanitizeSnippet(output.stopReason, 200);
-      }
-    }
     for (const row of stored) {
       if (!isPlainObject(row)) continue;
       const meta = isPlainObject(row.metadata) ? row.metadata : {};
@@ -1397,6 +1378,36 @@ export function createAlmaBackend(options = {}) {
         if (ts > task.lastTs) task.lastTs = ts;
       }
     }
+    if (stored.length === 0 || [...tasks.values()].some((task) => !task.description)) {
+      const messages = await fetchList('/messages');
+      for (const row of messages) {
+        if (!isPlainObject(row) || row.parentToolCallId) continue;
+        const parts = row.message && Array.isArray(row.message.parts) ? row.message.parts : [];
+        for (const part of parts) {
+          if (!isToolPart(part)) continue;
+          const name = toolNameOf(part);
+          if (name !== 'Task' && name !== 'Agent') continue;
+          const output = isPlainObject(part.output) ? part.output : null;
+          const input = isPlainObject(part.input) ? part.input : {};
+          const taskId = output && typeof output.taskId === 'string' && output.taskId ? output.taskId : null;
+          if (!taskId) continue;
+          const task = ensureTask(taskId);
+          if (!task.subagentType) task.subagentType = name;
+          if (!task.description) {
+            if (typeof input.description === 'string' && input.description.trim()) task.description = sanitizeSnippet(input.description, 200);
+            else if (output && typeof output.description === 'string' && output.description.trim()) task.description = sanitizeSnippet(output.description, 200);
+          }
+          const mapped = mapSubagentStatus(output ? output.status : undefined, output, part.state);
+          if (mapped && !task.live) task.status = mapped;
+          const created = output ? toEpochSeconds(output.createdAt) : null;
+          const updated = output ? toEpochSeconds(output.updatedAt) : null;
+          if (created !== null && !task.live) task.startedAtEpochSeconds = created;
+          if (updated !== null && task.status && task.status !== 'running') task.endedAtEpochSeconds = updated;
+          if (output && typeof output.error === 'string' && output.error && !task.stopReason) task.stopReason = sanitizeSnippet(output.error, 200);
+          else if (output && typeof output.stopReason === 'string' && output.stopReason && !task.stopReason) task.stopReason = sanitizeSnippet(output.stopReason, 200);
+        }
+      }
+    }
     const out = [];
     for (const task of tasks.values()) {
       let status = task.status;
@@ -1433,6 +1444,28 @@ export function createAlmaBackend(options = {}) {
     checkAbort(signal);
     const info = await resolveSessionThread({ sessionId: args.sessionId, signal, allowUnsaved: true });
     if (!info.threadId) return {};
+    let owned = false;
+    try {
+      const stored = await requestJson(baseUrl, 'GET', '/api/threads/' + encodeURIComponent(info.threadId) + '/subagent-messages', undefined, { timeoutMs: timeouts.requestMs, signal });
+      if (!Array.isArray(stored)) throw almaError('Alma returned an invalid subagent message list', 'ALMA_BAD_RESPONSE');
+      owned = stored.some((row) => isPlainObject(row) && isPlainObject(row.metadata) && row.metadata.subagentTaskId === args.taskId);
+    } catch (err) {
+      if (!err || err.status !== 404) throw err;
+    }
+    if (!owned) {
+      try {
+        const live = await requestJson(baseUrl, 'GET', '/api/threads/' + encodeURIComponent(info.threadId) + '/subagents/live', undefined, { timeoutMs: timeouts.requestMs, signal });
+        if (!Array.isArray(live)) throw almaError('Alma returned an invalid live subagent list', 'ALMA_BAD_RESPONSE');
+        owned = live.some((entry) => {
+          const context = isPlainObject(entry) && isPlainObject(entry.context) ? entry.context : null;
+          if (!context) return false;
+          return context.taskId === args.taskId || context.parentToolCallId === args.taskId;
+        });
+      } catch (err) {
+        if (!err || err.status !== 404) throw err;
+      }
+    }
+    if (!owned) return {};
     try {
       await requestJson(baseUrl, 'POST', '/api/subagents/' + encodeURIComponent(args.taskId) + '/stop', undefined, { timeoutMs: timeouts.requestMs, signal });
       return {};

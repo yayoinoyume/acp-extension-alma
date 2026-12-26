@@ -146,7 +146,8 @@ test("parity: status, options, goal, steer, subagents, history and delete work e
   assert.equal(listed.tasks.length, 2);
   const doneTask = listed.tasks.find((task) => task.taskId === "task-done");
   assert.equal(doneTask.status, "completed");
-  assert.equal(doneTask.description, "Run tests");
+  assert.equal(doneTask.description, "alpha");
+  assert.equal(server.requests.some((r) => r.method === "GET" && r.path === "/api/threads/" + threadId + "/messages"), false);
   const liveTask = listed.tasks.find((task) => task.taskId === "task-live");
   assert.equal(liveTask.status, "running");
   assert.equal(liveTask.endedAtEpochSeconds, null);

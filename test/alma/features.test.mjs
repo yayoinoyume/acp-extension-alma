@@ -131,13 +131,14 @@ test('backend capabilities depend on stateDir and unsupported persistent feature
   assert.equal(without.agentCapabilities.loadSession, false);
   assert.deepEqual(without.agentCapabilities.promptCapabilities, { image: true, audio: false, embeddedContext: true });
   assert.notEqual(without.agentCapabilities.sessionCapabilities.close, undefined);
-  assert.notEqual(without.agentCapabilities.sessionCapabilities.options, undefined);
+  assert.equal(without.agentCapabilities.sessionCapabilities.options, undefined);
   assert.notEqual(without.agentCapabilities.sessionCapabilities.title, undefined);
   assert.equal(without.agentCapabilities.sessionCapabilities.resume, undefined);
   assert.equal(without.agentCapabilities.sessionCapabilities.list, undefined);
   assert.equal(without.agentCapabilities.sessionCapabilities.fork, undefined);
-  assert.notEqual(without.agentCapabilities.sessionCapabilities.delete, undefined);
-  assert.notEqual(without.agentCapabilities.sessionCapabilities.status, undefined);
+  assert.equal(without.agentCapabilities.sessionCapabilities.archive, undefined);
+  assert.equal(without.agentCapabilities.sessionCapabilities.delete, undefined);
+  assert.equal(without.agentCapabilities.sessionCapabilities.status, undefined);
   assert.equal(without.agentCapabilities.sessionCapabilities.additionalDirectories, undefined);
   assert.equal(without.agentCapabilities.sessionCapabilities.systemPrompt, undefined);
   assert.equal(without.agentCapabilities._meta.lody.usage.version, 1);
@@ -154,7 +155,7 @@ test('backend capabilities depend on stateDir and unsupported persistent feature
   });
   assert.deepEqual(without.agentCapabilities._meta.lody.subagents, { version: 1, lifecycle: true, list: true, cancel: true, output: true });
   assert.deepEqual(without.agentCapabilities._meta.lody.compaction, { version: 1 });
-  assert.deepEqual(without.agentCapabilities._meta.lody.sessionHistory, { version: 1 });
+  assert.equal(without.agentCapabilities._meta.lody.sessionHistory, undefined);
   assert.deepEqual(without.agentCapabilities._meta.lody.sessionActivity, { version: 1 });
   assert.deepEqual(without.agentCapabilities._meta.lody.worktreeProject, { version: 1 });
   assert.equal(without.agentCapabilities._meta.lody.tasks, undefined);
@@ -169,8 +170,11 @@ test('backend capabilities depend on stateDir and unsupported persistent feature
   assert.notEqual(withDir.agentCapabilities.sessionCapabilities.fork, undefined);
   assert.equal(withDir.agentCapabilities._meta.lody.forkAtTurn.version, 1);
   assert.deepEqual(withDir.agentCapabilities._meta.lody.sessionArchive, { version: 1, mode: 'native' });
+  assert.notEqual(withDir.agentCapabilities.sessionCapabilities.archive, undefined);
   assert.notEqual(withDir.agentCapabilities.sessionCapabilities.delete, undefined);
   assert.notEqual(withDir.agentCapabilities.sessionCapabilities.status, undefined);
+  assert.notEqual(withDir.agentCapabilities.sessionCapabilities.options, undefined);
+  assert.deepEqual(withDir.agentCapabilities._meta.lody.sessionHistory, { version: 1 });
   assert.deepEqual(await listFiles(dir), []);
 });
 

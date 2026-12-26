@@ -248,8 +248,8 @@ test('subagents list, cancel and output map Alma live and stored data', async (t
       },
     ],
   });
-  server.addMessage('thread-1', { id: 'sub-1', role: 'assistant', parentToolCallId: 'call-task', metadata: { subagentTaskId: 'task-done', subagentModel: 'prov-1:model-a', subagentEffort: 'high' }, parts: [{ type: 'text', text: 'alpha' }] });
-  server.addMessage('thread-1', { id: 'sub-2', role: 'assistant', parentToolCallId: 'call-task', metadata: { subagentTaskId: 'task-done', subagentModel: 'prov-1:model-a' }, parts: [{ type: 'text', text: 'beta' }] });
+  server.addMessage('thread-1', { id: 'sub-1', role: 'assistant', parentToolCallId: 'call-task', timestamp: '2026-01-01T00:00:20.000Z', metadata: { subagentTaskId: 'task-done', subagentModel: 'prov-1:model-a', subagentEffort: 'high' }, parts: [{ type: 'text', text: 'alpha' }] });
+  server.addMessage('thread-1', { id: 'sub-2', role: 'assistant', parentToolCallId: 'call-task', timestamp: '2026-01-01T00:00:30.000Z', metadata: { subagentTaskId: 'task-done', subagentModel: 'prov-1:model-a' }, parts: [{ type: 'text', text: 'beta' }] });
   server.state.subagentsLive.set('thread-1', [
     {
       context: { taskId: 'task-live', threadId: 'thread-1', parentToolCallId: 'call-live', subagentMessageId: 'sub-live' },
@@ -261,12 +261,13 @@ test('subagents list, cancel and output map Alma live and stored data', async (t
   const listed = await backend.listSubagents({ sessionId: 'sub-1' });
   assert.equal(listed.tasks.length, 2);
   const done = listed.tasks.find((task) => task.taskId === 'task-done');
-  assert.equal(done.description, 'Run the tests');
+  assert.equal(done.description, 'alpha');
   assert.equal(done.status, 'completed');
   assert.equal(done.modelId, 'prov-1:model-a');
   assert.equal(done.thinkingEffort, 'high');
-  assert.equal(done.startedAtEpochSeconds, 1767225600);
-  assert.equal(done.endedAtEpochSeconds, 1767225610);
+  assert.equal(done.startedAtEpochSeconds, 1767225620);
+  assert.equal(done.endedAtEpochSeconds, 1767225630);
+  assert.equal(server.requests.some((request) => request.method === 'GET' && request.path === '/api/threads/thread-1/messages'), false);
   const live = listed.tasks.find((task) => task.taskId === 'task-live');
   assert.equal(live.status, 'running');
   assert.equal(live.modelId, 'prov-1:model-b');
@@ -279,6 +280,9 @@ test('subagents list, cancel and output map Alma live and stored data', async (t
   server.state.subagentTasks.add('task-live');
   assert.deepEqual(await backend.cancelSubagent({ sessionId: 'sub-1', taskId: 'task-live', reason: 'stop' }), {});
   assert.equal(server.requests.some((r) => r.method === 'POST' && r.path === '/api/subagents/task-live/stop'), true);
+  const stopPosts = server.requests.filter((r) => r.method === 'POST' && r.path.startsWith('/api/subagents/')).length;
+  assert.deepEqual(await backend.cancelSubagent({ sessionId: 'sub-1', taskId: 'task-other' }), {});
+  assert.equal(server.requests.filter((r) => r.method === 'POST' && r.path.startsWith('/api/subagents/')).length, stopPosts);
   assert.deepEqual(await backend.cancelSubagent({ sessionId: 'sub-1', taskId: 'task-live' }), {});
   server.state.subagentStopResponse = { status: 409, body: { error: 'not running' } };
   assert.deepEqual(await backend.cancelSubagent({ sessionId: 'sub-1', taskId: 'task-done' }), {});
@@ -291,6 +295,15 @@ test('subagents list, cancel and output map Alma live and stored data', async (t
   assert.deepEqual(await backend.readSubagentOutput({ sessionId: 'sub-1', taskId: 'unknown' }), { output: '' });
   await assert.rejects(() => backend.readSubagentOutput({ sessionId: 'sub-1', taskId: 'task-done', tail: 0 }), (err) => err.code === 'ALMA_INVALID_PARAMS');
   await assert.rejects(() => backend.listSubagents({ sessionId: 'missing' }), (err) => err.code === 'ALMA_NOT_FOUND');
+
+  server.messages.splice(0, server.messages.length, ...server.messages.filter((message) => message.id !== 'sub-1' && message.id !== 'sub-2'));
+  const beforeFallback = server.requests.length;
+  const fallback = await backend.listSubagents({ sessionId: 'sub-1' });
+  const fallbackDone = fallback.tasks.find((task) => task.taskId === 'task-done');
+  assert.equal(fallbackDone.description, 'Run the tests');
+  assert.equal(fallbackDone.startedAtEpochSeconds, 1767225600);
+  assert.equal(fallbackDone.endedAtEpochSeconds, 1767225610);
+  assert.equal(server.requests.slice(beforeFallback).some((request) => request.method === 'GET' && request.path === '/api/threads/thread-1/messages'), true);
 });
 
 test('session history read replays stored messages without opening the session', async (t) => {
@@ -454,21 +467,184 @@ test('elicitation bridges user questions with thread filtering and accept, decli
   await waitFor(() => responses.length === 2);
   assert.deepEqual(responses[1].response, { action: 'accept', answers: [{ selected: [], custom: 'Custom answer' }] });
 
+  server.state.failures['POST /api/handoff/user-questions'] = { status: 500 };
+  const questionPosts = () => server.requests.filter((request) => request.method === 'POST' && request.path === '/api/handoff/user-questions').length;
+  const postsBefore = questionPosts();
+  server.showQuestion({ requestId: 'q-retry', source: 'claude', threadId, questions: [baseQuestions[0]] });
+  await waitFor(() => questionPosts() > postsBefore);
+  delete server.state.failures['POST /api/handoff/user-questions'];
+  await waitFor(() => questionPosts() > postsBefore + 1, 4000);
+  assert.equal(responses.some((entry) => entry.request.requestId === 'q-retry'), true);
+
   nextResult = { action: 'decline' };
   server.showQuestion({ requestId: 'q3', source: 'claude', threadId, questions: [baseQuestions[0]] });
-  await waitFor(() => responses.length === 3);
-  assert.deepEqual(responses[2].response, { action: 'decline' });
+  await waitFor(() => responses.length === 4);
+  assert.deepEqual(responses[3].response, { action: 'decline' });
 
   nextResult = (request, signal) => new Promise((resolve) => {
     if (signal.aborted) return resolve({ action: 'accept', content: { question_0: 'A' } });
     signal.addEventListener('abort', () => resolve({ action: 'accept', content: { question_0: 'A' } }), { once: true });
   });
   server.showQuestion({ requestId: 'q4', source: 'claude', threadId, questions: [baseQuestions[0]] });
-  await waitFor(() => seen.length === 4);
+  await waitFor(() => seen.length === 5);
   finish();
   await promptPromise;
-  await waitFor(() => responses.length === 4);
-  assert.deepEqual(responses[3].response, { action: 'decline' });
+  await waitFor(() => responses.length === 5);
+  assert.deepEqual(responses[4].response, { action: 'decline' });
   await waitFor(() => server.questionSockets.size === 0);
+  await session.close();
+});
+
+test('goal adoption forwards goal turn updates and ends only after two idle run-status reads', async (t) => {
+  const server = await startFakeAlma({ models: MODELS });
+  t.after(() => server.close());
+  const dir = await makeStateDir(t);
+  server.onGenerate = (frame, conn) => simpleCompletion(conn, frame.data.threadId, frame.data.threadId + '--m');
+  const backend = createAlmaBackend({ baseUrl: server.url, stateDir: dir, goalAdoptPollMs: 20 });
+  const session = await backend.openSession({ action: 'new', sessionId: 'goal-adopt-1', cwd: '/work/project-a' });
+  await session.prompt({ text: 'seed' });
+  const threadId = session.getThreadInfo().threadId;
+  const reads = () => server.requests.filter((request) => request.method === 'GET' && request.path === '/api/threads/' + threadId + '/run-status').length;
+
+  server.setThreadStatus(threadId, { busy: true, goalRunning: true });
+  const updates = [];
+  let settled = false;
+  const priorSockets = new Set(server.sockets);
+  const adoption = session.adoptGoalTurn({ onUpdate: (update) => updates.push(update) });
+  adoption.then(() => {
+    settled = true;
+  }, () => {
+    settled = true;
+  });
+  await waitFor(() => [...server.sockets].some((conn) => !priorSockets.has(conn)));
+  server.broadcast(messageAddedFrame(chatMessage({ id: 'goal-msg', threadId, role: 'assistant', parts: [] })));
+  server.broadcast(messageDeltaFrame(threadId, 'goal-msg', [{ type: 'text_append', messageId: 'goal-msg', partType: 'text', text: 'goal output' }]));
+  await waitFor(() => updates.some((update) => update.sessionUpdate === 'agent_message_chunk' && update.content.text === 'goal output'));
+
+  const before = reads();
+  await waitFor(() => reads() > before, 4000);
+  assert.equal(settled, false);
+
+  server.setThreadStatus(threadId, { busy: false, goalRunning: true });
+  const goalIdleStart = reads();
+  await waitFor(() => reads() > goalIdleStart, 4000);
+  assert.equal(settled, false);
+
+  server.setThreadStatus(threadId, { busy: false, goalRunning: false });
+  const idleStart = reads();
+  await waitFor(() => reads() > idleStart, 4000);
+  assert.equal(settled, false);
+  assert.deepEqual(await adoption, { stopReason: 'end_turn' });
+  await waitFor(() => server.sockets.size === 0);
+  await session.close();
+});
+
+test('goal adoption reports the bounded timeout and stops adopting on cancel', async (t) => {
+  const server = await startFakeAlma({ models: MODELS });
+  t.after(() => server.close());
+  const dir = await makeStateDir(t);
+  server.onGenerate = (frame, conn) => simpleCompletion(conn, frame.data.threadId, frame.data.threadId + '--m');
+  const backend = createAlmaBackend({ baseUrl: server.url, stateDir: dir, goalAdoptPollMs: 20, goalAdoptTimeoutMs: 60 });
+  const session = await backend.openSession({ action: 'new', sessionId: 'goal-adopt-2', cwd: '/work/project-a' });
+  await session.prompt({ text: 'seed' });
+  const threadId = session.getThreadInfo().threadId;
+  server.setThreadStatus(threadId, { busy: true, goalRunning: true });
+  const updates = [];
+  const adoption = session.adoptGoalTurn({ onUpdate: (update) => updates.push(update) });
+  assert.deepEqual(await adoption, { stopReason: 'end_turn' });
+  const notice = updates.find((update) => update.sessionUpdate === 'agent_message_chunk');
+  assert.equal(notice.content.text.includes('still running in Alma'), true);
+  await waitFor(() => server.sockets.size === 0);
+
+  const cancelledUpdates = [];
+  const second = session.adoptGoalTurn({ onUpdate: (update) => cancelledUpdates.push(update) });
+  await waitFor(() => server.sockets.size === 1);
+  await session.cancel();
+  assert.deepEqual(await second, { stopReason: 'cancelled' });
+  await waitFor(() => server.sockets.size === 0);
+  assert.equal(server.frames.some((frame) => frame.type === 'stop_generation'), false);
+  await session.close();
+});
+
+test('compaction tool calls fail with a reason when the turn ends or a new compaction starts', async (t) => {
+  const server = await startFakeAlma({ models: MODELS });
+  t.after(() => server.close());
+  const dir = await makeStateDir(t);
+  server.onGenerate = (frame, conn) => {
+    const threadId = frame.data.threadId;
+    conn.send(threadGenerating(threadId, true));
+    conn.send({ type: 'context_compaction_started', data: { threadId, messageCount: 4 } });
+    setTimeout(() => {
+      conn.send({ type: 'context_compaction_started', data: { threadId, messageCount: 5 } });
+      const mid = threadId + '--c';
+      conn.send(messageAddedFrame(chatMessage({ id: mid, threadId, role: 'assistant', parts: [{ type: 'text', text: 'ok' }] })));
+      conn.send(generationCompletedFrame(threadId, { assistantMessageId: mid, turnEndReason: 'stop' }));
+    }, 15);
+  };
+  const backend = createAlmaBackend({ baseUrl: server.url, stateDir: dir });
+  const session = await backend.openSession({ action: 'new', sessionId: 'compact-1', cwd: '/work/project-a' });
+  const updates = [];
+  assert.deepEqual(await session.prompt({ text: 'compact', onUpdate: (update) => updates.push(update) }), { stopReason: 'end_turn' });
+  const started = updates.filter((update) => update.sessionUpdate === 'tool_call');
+  assert.equal(started.length, 2);
+  const first = updates.find((update) => update.sessionUpdate === 'tool_call_update' && update.toolCallId === started[0].toolCallId);
+  assert.equal(first.status, 'failed');
+  assert.equal(first._meta.lody.activity.failureReason, 'compaction restarted');
+  const second = updates.find((update) => update.sessionUpdate === 'tool_call_update' && update.toolCallId === started[1].toolCallId);
+  assert.equal(second.status, 'failed');
+  assert.equal(second._meta.lody.activity.failureReason, 'turn ended');
+  await session.close();
+});
+
+test('session monitor reports requires_action while a tool approval is pending', async (t) => {
+  const server = await startFakeAlma({ models: MODELS });
+  t.after(() => server.close());
+  const dir = await makeStateDir(t);
+  let threadId = null;
+  let finish = null;
+  server.onGenerate = (frame, conn) => {
+    threadId = frame.data.threadId;
+    conn.send(threadGenerating(threadId, true));
+    finish = () => {
+      const mid = threadId + '--a';
+      conn.send(messageAddedFrame(chatMessage({ id: mid, threadId, role: 'assistant', parts: [{ type: 'text', text: 'ok' }] })));
+      conn.send(generationCompletedFrame(threadId, { assistantMessageId: mid, turnEndReason: 'stop' }));
+    };
+  };
+  const backend = createAlmaBackend({ baseUrl: server.url, stateDir: dir });
+  const session = await backend.openSession({ action: 'new', sessionId: 'requires-1', cwd: '/work/project-a' });
+  const states = [];
+  session.setEventSink({
+    notification: (method, params) => {
+      if (method === '_lody/session/activity_update') states.push(params.state);
+    },
+  });
+  const promptPromise = session.prompt({ text: 'run', requestPermission: () => new Promise(() => {}) });
+  await waitFor(() => threadId && finish);
+  server.state.approvals.push({ threadId, requestId: 'ap-1', active: true, title: 'Bash', metadata: { command: 'rm -f x' } });
+  await waitFor(() => states.includes('requires_action'), 4000);
+  finish();
+  await promptPromise;
+  await session.close();
+});
+
+test('session monitor backs off after repeated run-status failures', async (t) => {
+  const server = await startFakeAlma({ models: MODELS });
+  t.after(() => server.close());
+  const dir = await makeStateDir(t);
+  server.onGenerate = (frame, conn) => simpleCompletion(conn, frame.data.threadId, frame.data.threadId + '--m');
+  const backend = createAlmaBackend({ baseUrl: server.url, stateDir: dir });
+  const session = await backend.openSession({ action: 'new', sessionId: 'backoff-1', cwd: '/work/project-a' });
+  await session.prompt({ text: 'seed' });
+  const threadId = session.getThreadInfo().threadId;
+  const reads = () => server.requests.filter((request) => request.method === 'GET' && request.path === '/api/threads/' + threadId + '/run-status').length;
+  session.setEventSink({ notification: () => {} });
+  await waitFor(() => reads() >= 1, 4000);
+  server.threads.splice(0, server.threads.length, ...server.threads.filter((thread) => thread.id !== threadId));
+  const failuresStart = reads();
+  await waitFor(() => reads() >= failuresStart + 3, 8000);
+  const backedOff = reads();
+  await new Promise((resolve) => setTimeout(resolve, 1200));
+  assert.equal(reads(), backedOff);
   await session.close();
 });

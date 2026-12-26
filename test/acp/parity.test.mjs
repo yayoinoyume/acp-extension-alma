@@ -134,7 +134,11 @@ test("goal, steering, subagents and history requests map to the backend with err
     });
     assert.deepEqual(promptGoal, { stopReason: "end_turn" });
     assert.ok(readRecord(recordFile).some((event) => event.event === "goalControlSession" && event.action === "set" && event.objective === "Prompt goal"));
-    assert.equal(client.messages.slice(beforePromptMeta).some((msg) => msg.method === "session/update" && msg.params && msg.params.update && msg.params.update.sessionUpdate === "agent_message_chunk"), false);
+    assert.ok(readRecord(recordFile).some((event) => event.event === "adoptGoalTurn" && event.sessionId === session.sessionId));
+    const goalChunk = client.messages
+      .slice(beforePromptMeta)
+      .find((msg) => msg.method === "session/update" && msg.params && msg.params.update && msg.params.update.sessionUpdate === "agent_message_chunk");
+    assert.equal(goalChunk.params.update.content.text, "goal turn adopted");
     await assert.rejects(
       () => client.request("session/prompt", { sessionId: session.sessionId, prompt: [{ type: "text", text: "x" }], _meta: { lody: { goalControl: { version: 2, action: "clear" } } } }),
       (err) => err.rpcError && err.rpcError.code === -32602

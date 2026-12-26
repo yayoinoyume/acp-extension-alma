@@ -1184,12 +1184,14 @@ export function serveAcp(options) {
     if (!session || session.closed) throw new RpcError(ERROR_CODES.notFound, "Session not found", { sessionId: params.sessionId });
     if (session.activePrompt) throw new RpcError(ERROR_CODES.invalidRequest, "Session already has an active prompt");
     const goalControl = parseGoalPromptMeta(params._meta);
+    let goalAdopt = false;
     if (goalControl) {
       if (typeof session.session.goalControl !== "function") {
         throw new RpcError(ERROR_CODES.methodNotFound, "Method not found: _lody/session/goal");
       }
+      let applied;
       try {
-        await session.session.goalControl({
+        applied = await session.session.goalControl({
           action: goalControl.action,
           ...(goalControl.objective !== undefined ? { objective: goalControl.objective } : {}),
           signal: op ? op.abort.signal : undefined,
@@ -1201,16 +1203,19 @@ export function serveAcp(options) {
         }
         throw mapped;
       }
-      return { stopReason: "end_turn" };
+      goalAdopt = isPlainObject(applied) && applied.started === true && typeof session.session.adoptGoalTurn === "function";
+      if (!goalAdopt) return { stopReason: "end_turn" };
     }
     if (op) op.cancel = () => cancelActivePrompt(session);
-    let parsed;
-    try {
-      parsed = session.backend
-        ? Object.assign({ sessionId: params.sessionId }, parsePromptBlocks(params.prompt, negotiated.promptCapabilities))
-        : parsePrompt(params);
-    } catch (err) {
-      throw backendErrorOf(err);
+    let parsed = null;
+    if (!goalAdopt) {
+      try {
+        parsed = session.backend
+          ? Object.assign({ sessionId: params.sessionId }, parsePromptBlocks(params.prompt, negotiated.promptCapabilities))
+          : parsePrompt(params);
+      } catch (err) {
+        throw backendErrorOf(err);
+      }
     }
     const controller = new AbortController();
     const active = {
@@ -1239,38 +1244,54 @@ export function serveAcp(options) {
       : undefined;
     let stopReason = "end_turn";
     let failure = null;
+    let result;
     try {
-      const command = parseSlashCommand(parsed.blocks, parsed.text);
-      if (command) {
-        stopReason = await runCommand(session, active, emit, command);
-      } else {
+      if (goalAdopt) {
         active.sessionActive = true;
-        let result;
-        try {
-          if (session.backend) {
-            const filter = session.updateFilter;
-            result = await session.session.prompt({
-              text: parsed.text,
-              blocks: parsed.blocks,
-              signal: controller.signal,
-              onUpdate: (update) => {
-                const clean = filter(update);
-                return clean ? emit(clean) : Promise.resolve();
-              },
-              onNotification: (method, notifyParams) => sendLodyNotification(session, method, notifyParams),
-              requestPermission: (request, turnSignal) => requestToolPermission(session, active, request, turnSignal),
-              ...(requestElicitation ? { requestElicitation } : {}),
-            });
-          } else {
-            result = await session.session.prompt({ text: parsed.text, signal: controller.signal, onUpdate });
-          }
-        } catch (err) {
-          if (active.cancelled || controller.signal.aborted) {
-            result = { stopReason: "cancelled" };
-          } else {
-            throw backendErrorOf(err);
+        result = await session.session.adoptGoalTurn({
+          signal: controller.signal,
+          onUpdate: (update) => {
+            const clean = session.updateFilter(update);
+            return clean ? emit(clean) : Promise.resolve();
+          },
+          onNotification: (method, notifyParams) => sendLodyNotification(session, method, notifyParams),
+          requestPermission: (request, turnSignal) => requestToolPermission(session, active, request, turnSignal),
+          ...(requestElicitation ? { requestElicitation } : {}),
+        });
+      } else {
+        const command = parseSlashCommand(parsed.blocks, parsed.text);
+        if (command) {
+          stopReason = await runCommand(session, active, emit, command);
+        } else {
+          active.sessionActive = true;
+          try {
+            if (session.backend) {
+              const filter = session.updateFilter;
+              result = await session.session.prompt({
+                text: parsed.text,
+                blocks: parsed.blocks,
+                signal: controller.signal,
+                onUpdate: (update) => {
+                  const clean = filter(update);
+                  return clean ? emit(clean) : Promise.resolve();
+                },
+                onNotification: (method, notifyParams) => sendLodyNotification(session, method, notifyParams),
+                requestPermission: (request, turnSignal) => requestToolPermission(session, active, request, turnSignal),
+                ...(requestElicitation ? { requestElicitation } : {}),
+              });
+            } else {
+              result = await session.session.prompt({ text: parsed.text, signal: controller.signal, onUpdate });
+            }
+          } catch (err) {
+            if (active.cancelled || controller.signal.aborted) {
+              result = { stopReason: "cancelled" };
+            } else {
+              throw backendErrorOf(err);
+            }
           }
         }
+      }
+      if (result !== undefined) {
         if (active.cancelled) {
           stopReason = "cancelled";
         } else if (!isPlainObject(result) || typeof result.stopReason !== "string") {

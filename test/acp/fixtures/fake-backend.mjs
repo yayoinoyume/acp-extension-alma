@@ -383,7 +383,14 @@ export function createFakeBackend(options = {}) {
             objective: typeof goalArgs.objective === "string" && goalArgs.objective ? goalArgs.objective : "existing goal",
             status: goalArgs.action === "pause" ? "paused" : "active",
           },
+          started: goalArgs.action === "set",
         };
+      };
+      session.adoptGoalTurn = async (adoptArgs = {}) => {
+        record({ event: "adoptGoalTurn", sessionId: sid, keys: Object.keys(adoptArgs).sort() });
+        if (closed) throw almaError("Session is closed", "ALMA_NOT_FOUND");
+        await adoptArgs.onUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "goal turn adopted" } });
+        return { stopReason: "end_turn" };
       };
       session.steer = async (steerArgs = {}) => {
         record({ event: "steerSession", sessionId: sid, text: steerArgs.text ?? "" });

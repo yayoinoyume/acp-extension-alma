@@ -908,6 +908,12 @@ test("archive uses native gtdStatus metadata, is idempotent, and rejects active 
   assert.equal(parent.metadata.gtdStatus, "inbox");
 
   await client.request("session/close", { sessionId: session1.sessionId });
+  assert.deepEqual(await client2.request("session/archive", { sessionId: session1.sessionId }), {});
+  assert.deepEqual(await client2.request("session/unarchive", { sessionId: session1.sessionId }), {});
+  assert.deepEqual(
+    putsFor(thread1).slice(-2).map((put) => put.body),
+    [{ metadata: { gtdStatus: "archived" } }, { metadata: { gtdStatus: "inbox" } }]
+  );
   const resumed = await client.request("session/resume", { sessionId: session1.sessionId, cwd, mcpServers: [] }, { timeoutMs: 10000 });
   assert.equal(typeof resumed.sessionId, "undefined");
   assert.ok(Array.isArray(resumed.configOptions));
