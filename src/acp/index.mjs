@@ -374,6 +374,7 @@ function normalizeLodySessionConfig(raw) {
   if (model !== undefined) initial.model = model;
   else if (configModel !== undefined) initial.model = configModel;
   if (typeof values.reasoning_effort === "string" && values.reasoning_effort) initial.reasoning_effort = values.reasoning_effort;
+  else if (typeof values.thinking === "string" && values.thinking) initial.thinking = values.thinking;
   return initial;
 }
 

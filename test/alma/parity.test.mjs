@@ -91,8 +91,8 @@ test('delete, status and options follow the owned session record and Alma thread
 
   const defaults = await backend.getSessionOptions({});
   assert.equal(defaults.configOptions[0].id, 'model');
-  assert.equal(defaults.configOptions[0].currentValue, '');
-  assert.deepEqual(defaults.configOptions[0].options.map((option) => option.value), ['', 'prov-1:model-a', 'prov-1:model-b']);
+  assert.equal(defaults.configOptions[0].currentValue, 'prov-1:model-a');
+  assert.deepEqual(defaults.configOptions[0].options.map((option) => option.value), ['prov-1:model-a', 'prov-1:model-b']);
   await session.setConfigOption({ configId: 'model', value: 'prov-1:model-a' });
   const openOptions = await backend.getSessionOptions({ sessionId: 's1' });
   assert.equal(openOptions.configOptions.find((option) => option.id === 'model').currentValue, 'prov-1:model-a');
@@ -325,6 +325,47 @@ test('session history read replays stored messages without opening the session',
   ]);
   assert.deepEqual(await backend.getSessionStatus({ sessionId: 'hist-1' }), { status: 'saved' });
   await assert.rejects(() => backend.readSessionHistory({ sessionId: 'unknown' }), (err) => err.code === 'ALMA_NOT_FOUND');
+});
+
+test('session defaults resolve a real model, follow model switches and treat seed hints leniently', async (t) => {
+  const server = await startFakeAlma({ models: MODELS });
+  t.after(() => server.close());
+  const dir = await makeStateDir(t);
+  server.onGenerate = (frame, conn) => simpleCompletion(conn, frame.data.threadId, frame.data.threadId + '--m');
+  const backend = createAlmaBackend({ baseUrl: server.url, stateDir: dir });
+
+  const seeded = await backend.openSession({ action: 'new', sessionId: 'seed-1', cwd: '/work/project-a', initialConfig: { thinking: 'high' } });
+  const seededById = Object.fromEntries(seeded.configOptions.map((option) => [option.id, option]));
+  assert.equal(seededById.model.currentValue, 'prov-1:model-a');
+  assert.equal(seededById.reasoning_effort.currentValue, 'high');
+  await seeded.close();
+
+  const session = await backend.openSession({
+    action: 'new',
+    sessionId: 'seed-2',
+    cwd: '/work/project-a',
+    initialConfig: { model: 'lody:unknown', thinking: 'ultra' },
+  });
+  const optionsById = Object.fromEntries(session.configOptions.map((option) => [option.id, option]));
+  assert.equal(optionsById.model.currentValue, 'prov-1:model-a');
+  assert.equal(optionsById.reasoning_effort.currentValue, 'low');
+  assert.deepEqual(await backend.readSessionHistory({ sessionId: 'seed-2' }), { updates: [] });
+
+  const switched = await session.setConfigOption({ configId: 'model', value: 'prov-1:model-b' });
+  assert.equal(switched.configOptions.find((option) => option.id === 'model').currentValue, 'prov-1:model-b');
+  assert.equal(switched.configOptions.find((option) => option.id === 'reasoning_effort'), undefined);
+  await session.prompt({ text: 'seed' });
+  assert.equal(server.threads[0].model, 'prov-1:model-b');
+  const generate = server.frames.filter((frame) => frame.type === 'generate_response').pop();
+  assert.equal(generate.data.model, 'prov-1:model-b');
+  assert.equal('reasoningEffort' in generate.data, false);
+
+  const back = await session.setConfigOption({ configId: 'model', value: 'prov-1:model-a' });
+  const backEffort = back.configOptions.find((option) => option.id === 'reasoning_effort');
+  assert.equal(backEffort.currentValue, 'low');
+  assert.deepEqual(backEffort.options.map((option) => option.value), ['low', 'medium', 'high']);
+  await assert.rejects(() => session.setConfigOption({ configId: 'reasoning_effort', value: 'ultra' }), (err) => err.code === 'ALMA_INVALID_PARAMS');
+  await session.close();
 });
 
 test('session monitor emits activity changes and WS goal, compaction, subagent and task metadata', async (t) => {

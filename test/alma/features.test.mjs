@@ -184,13 +184,17 @@ test('new session and option probe have no side effects and selected model and r
   const dir = await makeStateDir(t);
   const backend = createAlmaBackend({ baseUrl: server.url, stateDir: dir });
   const probe = await backend.openSession({ action: 'new', sessionId: 'probe-1', cwd: '/work/project-a' });
-  assert.equal(probe.configOptions.length, 1);
+  assert.equal(probe.configOptions.length, 2);
   const modelOpt = probe.configOptions[0];
   assert.equal(modelOpt.id, 'model');
   assert.equal(modelOpt.type, 'select');
   assert.equal(modelOpt.category, 'model');
-  assert.equal(modelOpt.currentValue, '');
-  assert.deepEqual(modelOpt.options.map((o) => o.value), ['', 'prov-1:model-a', 'prov-1:model-b', 'prov-1:model-c']);
+  assert.equal(modelOpt.currentValue, 'prov-1:model-a');
+  assert.deepEqual(modelOpt.options.map((o) => o.value), ['prov-1:model-a', 'prov-1:model-b', 'prov-1:model-c']);
+  const probeEffort = probe.configOptions[1];
+  assert.equal(probeEffort.id, 'reasoning_effort');
+  assert.equal(probeEffort.currentValue, 'low');
+  assert.deepEqual(probeEffort.options.map((o) => o.value), ['low', 'medium', 'high']);
   assert.equal(probe.replay, undefined);
   await probe.close();
   assert.deepEqual(await listFiles(dir), []);
@@ -200,7 +204,7 @@ test('new session and option probe have no side effects and selected model and r
   const session = await backend.openSession({ action: 'new', sessionId: 'acp-1', cwd: '/work/project-a', initialConfig: { model: 'prov-1:model-a', reasoning_effort: 'low' } });
   assert.equal(session.configOptions.find((o) => o.id === 'model').currentValue, 'prov-1:model-a');
   const reasoning = session.configOptions.find((o) => o.id === 'reasoning_effort');
-  assert.deepEqual(reasoning.options.map((o) => o.value), ['', 'low', 'medium', 'high']);
+  assert.deepEqual(reasoning.options.map((o) => o.value), ['low', 'medium', 'high']);
   assert.equal(reasoning.currentValue, 'low');
   const changed = await session.setConfigOption({ configId: 'reasoning_effort', value: 'high' });
   assert.equal(changed.configOptions.find((o) => o.id === 'reasoning_effort').currentValue, 'high');
@@ -228,6 +232,7 @@ test('new session and option probe have no side effects and selected model and r
   assert.equal('enabledMCPServerIds' in generate.data, false);
   assert.deepEqual(generate.data.userMessage, { role: 'user', parts: [{ type: 'text', text: 'hello' }] });
   assert.equal(server.threads.length, 1);
+  assert.equal(server.threads[0].model, session.configOptions.find((o) => o.id === 'model').currentValue);
   const files = await listFiles(dir);
   assert.equal(files.length, 1);
   const recordRaw = await fs.readFile(path.join(dir, files[0]), 'utf8');
@@ -300,7 +305,7 @@ test('multiple sessions survive factory rebuild with list, load replay, resume, 
   assert.ok(!JSON.stringify(loaded.replay).includes('ABANDONED'));
   assert.ok(!JSON.stringify(loaded.replay).includes('SUBAGENT'));
   assert.ok(!loaded.replay.some((u) => u.sessionUpdate === 'usage_update'));
-  assert.equal(loaded.configOptions.find((o) => o.id === 'model').currentValue, '');
+  assert.equal(loaded.configOptions.find((o) => o.id === 'model').currentValue, 'prov-1:model-a');
   await loaded.prompt({ text: 'three' });
   const generateFrames = server.frames.filter((f) => f.type === 'generate_response');
   assert.equal(generateFrames[generateFrames.length - 1].data.threadId, thread1);

@@ -263,6 +263,14 @@ test("Lody startup config seeds model and reasoning effort and switching returns
     assert.deepEqual(opened.keys, ["action", "cwd", "initialConfig", "sessionId", "signal"]);
     assert.deepEqual(opened.initialConfig, { model: "model-2", reasoning_effort: "high" });
 
+    await client.request("session/new", {
+      cwd: repoRoot,
+      mcpServers: [],
+      _meta: { lody: { sessionConfig: { version: 1, configOptionValues: { thinking: "low" } } } },
+    });
+    const thinkingOpened = readRecord(recordFile).filter((event) => event.event === "openSession").pop();
+    assert.deepEqual(thinkingOpened.initialConfig, { thinking: "low" });
+
     const second = await client.request("session/new", {
       cwd: repoRoot,
       mcpServers: [],

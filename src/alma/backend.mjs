@@ -307,15 +307,27 @@ function normalizeSelection(catalog, state) {
   if (!selected || !state.reasoningEffort || !levels.includes(state.reasoningEffort)) state.reasoningEffort = null;
 }
 
+function resolveSelection(catalog, state) {
+  if (!catalog || catalog.models.length === 0) return { model: null, reasoningEffort: null, levels: [] };
+  const model = typeof state.model === 'string' && catalog.byValue.has(state.model) ? state.model : catalog.models[0].value;
+  const levels = catalog.byValue.get(model).levels;
+  let reasoningEffort = null;
+  if (levels.length > 0) {
+    reasoningEffort =
+      typeof state.reasoningEffort === 'string' && levels.includes(state.reasoningEffort) ? state.reasoningEffort : levels[0];
+  }
+  return { model, reasoningEffort, levels };
+}
+
 function buildConfigOptions(catalog, state) {
-  if (!catalog || catalog.models.length === 0) return [];
-  const modelOptions = [{ value: '', name: 'Alma default' }];
+  const selection = resolveSelection(catalog, state);
+  if (!selection.model) return [];
+  const modelOptions = [];
   for (const model of catalog.models) {
     const option = { value: model.value, name: model.name };
     if (model.description) option.description = model.description;
     modelOptions.push(option);
   }
-  const currentModel = typeof state.model === 'string' && modelOptions.some((option) => option.value === state.model) ? state.model : '';
   const options = [
     {
       id: 'model',
@@ -323,26 +335,19 @@ function buildConfigOptions(catalog, state) {
       description: 'Alma model used for subsequent messages',
       category: 'model',
       type: 'select',
-      currentValue: currentModel,
+      currentValue: selection.model,
       options: modelOptions,
     },
   ];
-  const selected = currentModel ? catalog.byValue.get(currentModel) : null;
-  const levels = selected && selected.reasoning ? selected.levels : [];
-  if (levels.length > 0) {
-    const levelOptions = [{ value: '', name: 'Alma default' }];
-    for (const level of levels) levelOptions.push({ value: level, name: level });
-    const currentEffort =
-      typeof state.reasoningEffort === 'string' && levelOptions.some((option) => option.value === state.reasoningEffort)
-        ? state.reasoningEffort
-        : '';
+  if (selection.levels.length > 0) {
+    const levelOptions = selection.levels.map((level) => ({ value: level, name: level }));
     options.push({
       id: 'reasoning_effort',
       name: 'Reasoning effort',
       description: 'Reasoning effort for the selected model',
       category: 'thought_level',
       type: 'select',
-      currentValue: currentEffort,
+      currentValue: selection.reasoningEffort,
       options: levelOptions,
     });
   }
@@ -353,7 +358,7 @@ function applyInitialConfig(catalog, state, initialConfig) {
   if (initialConfig === undefined || initialConfig === null) return;
   if (!isPlainObject(initialConfig)) throw almaError('initialConfig must be an object', 'ALMA_INVALID_PARAMS');
   for (const key of Object.keys(initialConfig)) {
-    if (key !== 'model' && key !== 'reasoning_effort') throw almaError('Unsupported initial config option: ' + key, 'ALMA_INVALID_PARAMS');
+    if (key !== 'model' && key !== 'reasoning_effort' && key !== 'thinking') throw almaError('Unsupported initial config option: ' + key, 'ALMA_INVALID_PARAMS');
     if (typeof initialConfig[key] !== 'string') throw almaError('initial config value for ' + key + ' must be a string', 'ALMA_INVALID_PARAMS');
   }
   if (Object.prototype.hasOwnProperty.call(initialConfig, 'model')) {
@@ -361,9 +366,9 @@ function applyInitialConfig(catalog, state, initialConfig) {
     if (value === '') {
       state.model = null;
       normalizeSelection(catalog, state);
-    } else {
-      if (!catalog || catalog.models.length === 0) throw almaError('Alma model options are unavailable', 'ALMA_INVALID_PARAMS');
-      if (!catalog.byValue.has(value)) throw almaError('Unknown Alma model option: ' + value, 'ALMA_INVALID_PARAMS');
+    } else if (!catalog || catalog.models.length === 0) {
+      throw almaError('Alma model options are unavailable', 'ALMA_INVALID_PARAMS');
+    } else if (catalog.byValue.has(value)) {
       state.model = value;
       normalizeSelection(catalog, state);
     }
@@ -380,6 +385,10 @@ function applyInitialConfig(catalog, state, initialConfig) {
     }
     if (!option.options.some((item) => item.value === value)) throw almaError('Invalid reasoning_effort value: ' + value, 'ALMA_INVALID_PARAMS');
     state.reasoningEffort = value === '' ? null : value;
+  }
+  if (Object.prototype.hasOwnProperty.call(initialConfig, 'thinking') && !Object.prototype.hasOwnProperty.call(initialConfig, 'reasoning_effort')) {
+    const option = buildConfigOptions(catalog, state).find((item) => item.id === 'reasoning_effort');
+    if (option && option.options.some((item) => item.value === initialConfig.thinking)) state.reasoningEffort = initialConfig.thinking;
   }
 }
 
@@ -937,7 +946,10 @@ export function createAlmaBackend(options = {}) {
       timeouts,
       signal,
       ...(threadInfo ? { threadId: threadInfo.threadId, workspaceId: threadInfo.workspaceId, workspacePath: threadInfo.workspacePath } : {}),
-      getTurnOptions: () => ({ model: state.model, reasoningEffort: state.reasoningEffort }),
+      getTurnOptions: () => {
+        const selection = resolveSelection(catalog, state);
+        return { model: selection.model, reasoningEffort: selection.reasoningEffort };
+      },
       ...(stateDir && action === 'new'
         ? {
             ensureRecord: async (info) => {
@@ -1509,6 +1521,11 @@ export function createAlmaBackend(options = {}) {
     if (typeof args.sessionId !== 'string' || !args.sessionId) throw almaError('readSessionHistory requires sessionId', 'ALMA_INVALID_PARAMS');
     const signal = args.signal;
     checkAbort(signal);
+    const open = openSessions.get(args.sessionId);
+    if (open) {
+      const info = typeof open.getThreadInfo === 'function' ? open.getThreadInfo() : null;
+      if (!info || typeof info.threadId !== 'string' || !info.threadId) return { updates: [] };
+    }
     if (!stateDir) throw almaError('Alma session was not found', 'ALMA_NOT_FOUND');
     const record = await readRecord(stateDir, args.sessionId);
     if (!record || record.endpoint !== endpointKey) throw almaError('Alma session was not found', 'ALMA_NOT_FOUND');

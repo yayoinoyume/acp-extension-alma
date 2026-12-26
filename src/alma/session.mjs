@@ -1703,13 +1703,16 @@ export function createAlmaSession(options = {}) {
       workspaceId = workspace.id;
       workspacePath = path.resolve(workspace.path);
     }
+    const turnOptions = options.getTurnOptions ? options.getTurnOptions() : null;
+    const model = turnOptions && typeof turnOptions.model === 'string' && turnOptions.model ? turnOptions.model : null;
+    const reasoningEffort = turnOptions && typeof turnOptions.reasoningEffort === 'string' && turnOptions.reasoningEffort ? turnOptions.reasoningEffort : null;
     if (!threadId) {
       const desiredTitle = pendingTitle || makeTitle(turn.titleText || '');
       const thread = await requestJson(
         baseUrl,
         'POST',
         '/api/threads',
-        { title: desiredTitle, workspaceId },
+        { title: desiredTitle, workspaceId, ...(model ? { model } : {}) },
         { timeoutMs: timeouts.requestMs, signal: turn.abort.signal }
       );
       if (turn.cancelRequested) return;
@@ -1789,9 +1792,6 @@ export function createAlmaSession(options = {}) {
         return;
       }
     }
-    const turnOptions = options.getTurnOptions ? options.getTurnOptions() : null;
-    const model = turnOptions && typeof turnOptions.model === 'string' && turnOptions.model ? turnOptions.model : null;
-    const reasoningEffort = turnOptions && typeof turnOptions.reasoningEffort === 'string' && turnOptions.reasoningEffort ? turnOptions.reasoningEffort : null;
     try {
       ws.send(
         JSON.stringify({

@@ -523,7 +523,7 @@ test("model switch and multi-model usage stay cumulative, scoped, and replay doe
   assert.equal(modelOption.currentValue, "prov-1:model-a");
   const reasoningOption = session.configOptions.find((option) => option.id === "reasoning_effort");
   assert.equal(reasoningOption.currentValue, "high");
-  assert.deepEqual(reasoningOption.options.map((option) => option.value), ["", "low", "medium", "high"]);
+  assert.deepEqual(reasoningOption.options.map((option) => option.value), ["low", "medium", "high"]);
   const before1 = client.messages.length;
   const first = await client.request("session/prompt", { sessionId: session.sessionId, prompt: [{ type: "text", text: "first" }] }, { timeoutMs: 10000 });
   assert.equal(first.stopReason, "end_turn");

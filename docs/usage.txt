@@ -174,7 +174,8 @@ Lody 的自定义 ACP 命令按 POSIX 风格分词后直接启动 argv，不经�
   { status: "saved" }；未知会话返回 -32002。不加载、不恢复、不改状态。
 - session/options：宣告 sessionCapabilities.options。返回 { configOptions }，与 session/new
   同源：有 sessionId 时按该会话的模型状态生成（未打开时校验私有记录并按线程 model 推导），
-  没有 sessionId 时返回基于 GET /api/models 的默认选项；不创建或恢复会话，也不连 MCP。
+  没有 sessionId 时返回基于 GET /api/models 的默认选项（model 取第一个模型，推理档位取该模型
+  默认档）；不创建或恢复会话，也不连 MCP。
 - session/set_model（旧式 raw 方法）：转调 model config option，成功返回 {}。
 - 目标（goal）：宣告 _meta.lody.goal = { version: 1, actions: ["set", "pause", "resume", "clear"],
   controlActions: ["pause", "clear"], promptActions: ["set", "resume"] }。
@@ -211,7 +212,9 @@ Lody 的自定义 ACP 命令按 POSIX 风格分词后直接启动 argv，不经�
   存在待审批或待回答问题时 state = "requires_action"，线程 busy 时 "running"，否则 "idle"；
   backgroundTaskCount = run-status.activity.backgroundShells + backgroundTasks。只在值变化时推送。
 - 会话历史（sessionHistory）：宣告 _meta.lody.sessionHistory = { version: 1 }。
-  _lody/session/history/read { sessionId } 立即返回 {}，并按 session/load 的回放逻辑逐条推送
+  _lody/session/history/read { sessionId } 立即返回 {}；会话已打开但还没建 Alma 线程（新会话未发
+  第一条消息）时直接返回 {} 且不推送任何 session/update，只有 sessionId 未知或记录不属于本端点
+  才返回 -32002。有线程时按 session/load 的回放逻辑逐条推送
   session/update（user_message_chunk、agent_message_chunk、agent_thought_chunk、tool_call 等，
   按当前客户端能力过滤）。不打开会话、不创建线程、不重计用量。
 - 子代理：宣告 _meta.lody.subagents = { version: 1, lifecycle: true, list: true, cancel: true,
@@ -229,7 +232,8 @@ Lody 的自定义 ACP 命令按 POSIX 风格分词后直接启动 argv，不经�
   WS 的 subagent_message_added/delta/completed 转成 _lody/subagents/event 的 snapshot /
   progress / output（version 1，runId 用 Alma taskId，缺失时退回 parentToolCallId）；
   Task/Agent 工具 part 的 tool_call / tool_call_update 带 _meta.lody.task { kind: "subagent", ... }。
-- 压缩（compaction）：宣告 _meta.lody.compaction = { version: 1 }。WS 的
+- 压缩（compaction）：宣告 _meta.lody.compaction = { version: 1 }。只能由 Alma 自身压缩触发，
+  适配器无法主动发起（没有等价端点，也不伪造压缩）。WS 的
   context_compaction_started 生成一条合成 tool_call（toolCallId "compaction:<threadId>:<毫秒>"，
   _meta.lody.activity { kind: "context_compaction", automatic: true }）；context_compacted
   补一条 tool_call_update，状态 completed 或 failed，并带上 usedTokensBefore/After、durationMs、
@@ -251,6 +255,17 @@ Lody 的自定义 ACP 命令按 POSIX 风格分词后直接启动 argv，不经�
   （否则 -32602）；不改变 cwd，也不传给 Alma（Alma 线程没有该字段）。
 - 模型与推理档位：从 GET /api/models 读取，经 configOptions 和
   session/set_config_option 切换，下一轮 generate_response 携带 model / reasoningEffort。
+  session/new|load|resume|fork 返回的 configOptions 里 model.currentValue 一定是真实模型
+  （providerId:modelName），不会为空（GET /api/models 不可用时整个 configOptions 为空）；该模型支持推理档位时 reasoning_effort 同时存在，
+  currentValue 取默认档（该模型第一个可用档），选项列表即该模型的 reasoningLevels。
+  取值优先级：_meta.lody.sessionConfig.modelId → configOptionValues 的 model（configOptionValues
+  里的 thinking 视为 reasoning_effort 的别名）→ 已有会话/线程状态 → GET /api/models 的第一个模型。
+  modelId 或 model 不在 Alma 模型列表里时按未指定处理，回落到默认模型；thinking 档位在当前模型
+  不可用时回落到默认档，两者都不报 -32602（seed 只是提示，失败会让会话彻底不可用）。显式的
+  reasoning_effort 仍然严格校验。切模型时 reasoning_effort 跟着换成新模型的档位，旧档位不在新
+  模型里就回落到默认档；新模型不支持推理时该选项消失。
+- 建线程就带模型：会话确定模型后，POST /api/threads 的 model 字段直接带上该模型（与
+  configOptions 的 model.currentValue 一致），线程 model 不再为空。
 - Lody 扩展：_lody/session/usage_update（多模型累计 modelUsage、delta、
   usageScopeId，历史回放不重计）、_lody/subagents/event（需要客户端能力协商）、
   session_info_update 标题来源标记。

@@ -81,8 +81,18 @@ test("parity: status, options, goal, steer, subagents, history and delete work e
     _meta: { lody: { worktreeProject: { version: 1, originProjectPath: cwd } } },
   });
   assert.equal(typeof session.sessionId, "string");
+  const initialOptions = Object.fromEntries(session.configOptions.map((option) => [option.id, option]));
+  assert.equal(initialOptions.model.currentValue, "prov-1:model-a");
+  assert.equal(initialOptions.reasoning_effort.currentValue, "low");
+  assert.deepEqual(initialOptions.reasoning_effort.options.map((option) => option.value), ["low", "medium", "high"]);
+  const beforeFirstTurn = client.messages.length;
+  assert.deepEqual(await client.request("_lody/session/history/read", { sessionId: session.sessionId }), {});
+  const replayUpdates = ["user_message_chunk", "agent_message_chunk", "tool_call"];
+  const historyReadUpdates = updatesSince(client, beforeFirstTurn, session.sessionId);
+  assert.equal(historyReadUpdates.some((update) => replayUpdates.includes(update.sessionUpdate)), false);
   await client.request("session/prompt", { sessionId: session.sessionId, prompt: [{ type: "text", text: "seed" }] }, { timeoutMs: 10000 });
   const threadId = "thread-1";
+  assert.equal(server.threads.find((item) => item.id === threadId).model, initialOptions.model.currentValue);
 
   assert.deepEqual(await client.request("session/status", { sessionId: session.sessionId }), { status: "open" });
   const options = await client.request("session/options", { cwd });
