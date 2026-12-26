@@ -819,6 +819,91 @@ test('closing the session settles an open compaction', async (t) => {
   await server.waitFor(() => server.sockets.size === 0);
 });
 
+test('session monitor reports requires_action while a tool approval is pending', async (t) => {
+  const server = await startFakeAlma({ models: MODELS });
+  t.after(() => server.close());
+  const dir = await makeStateDir(t);
+  let threadId = null;
+  let finish = null;
+  server.onGenerate = (frame, conn) => {
+    threadId = frame.data.threadId;
+    conn.send(threadGenerating(threadId, true));
+    finish = () => {
+      const mid = threadId + '--a';
+      conn.send(messageAddedFrame(chatMessage({ id: mid, threadId, role: 'assistant', parts: [{ type: 'text', text: 'ok' }] })));
+      conn.send(generationCompletedFrame(threadId, { assistantMessageId: mid, turnEndReason: 'stop' }));
+    };
+  };
+  const backend = createAlmaBackend({ baseUrl: server.url, stateDir: dir });
+  const session = await backend.openSession({ action: 'new', sessionId: 'requires-1', cwd: '/work/project-a' });
+  const states = [];
+  session.setEventSink({
+    notification: (method, params) => {
+      if (method === '_lody/session/activity_update') states.push(params.state);
+    },
+  });
+  const promptPromise = session.prompt({ text: 'run', requestPermission: () => new Promise(() => {}) });
+  await waitFor(() => threadId && finish);
+  server.state.approvals.push({ threadId, requestId: 'ap-1', active: true, title: 'Bash', metadata: { command: 'rm -f x' } });
+  await waitFor(() => states.includes('requires_action'), 4000);
+  finish();
+  await promptPromise;
+  await session.close();
+});
+
+test('session monitor backs off after repeated run-status failures', async (t) => {
+  const server = await startFakeAlma({ models: MODELS });
+  t.after(() => server.close());
+  const dir = await makeStateDir(t);
+  server.onGenerate = (frame, conn) => simpleCompletion(conn, frame.data.threadId, frame.data.threadId + '--m');
+  const backend = createAlmaBackend({ baseUrl: server.url, stateDir: dir });
+  const session = await backend.openSession({ action: 'new', sessionId: 'backoff-1', cwd: '/work/project-a' });
+  await session.prompt({ text: 'seed' });
+  const threadId = session.getThreadInfo().threadId;
+  const reads = () => server.requests.filter((request) => request.method === 'GET' && request.path === '/api/threads/' + threadId + '/run-status').length;
+  session.setEventSink({ notification: () => {} });
+  await waitFor(() => reads() >= 1, 4000);
+  server.threads.splice(0, server.threads.length, ...server.threads.filter((thread) => thread.id !== threadId));
+  const failuresStart = reads();
+  await waitFor(() => reads() >= failuresStart + 3, 8000);
+  const backedOff = reads();
+  await new Promise((resolve) => setTimeout(resolve, 1200));
+  assert.equal(reads(), backedOff);
+  await session.close();
+});
+
+test('thread creation carries the resolved reasoning effort and omits it for non-reasoning models', async (t) => {
+  const server = await startFakeAlma({ models: MODELS });
+  t.after(() => server.close());
+  const dir = await makeStateDir(t);
+  server.onGenerate = (frame, conn) => simpleCompletion(conn, frame.data.threadId, frame.data.threadId + '--m');
+  const backend = createAlmaBackend({ baseUrl: server.url, stateDir: dir });
+  const creates = () => server.requests.filter((request) => request.method === 'POST' && request.path === '/api/threads');
+
+  const seeded = await backend.openSession({ action: 'new', sessionId: 'thread-reason-1', cwd: '/work/project-a', initialConfig: { thinking: 'high' } });
+  assert.equal(seeded.configOptions.find((option) => option.id === 'reasoning_effort').currentValue, 'high');
+  await seeded.prompt({ text: 'seed high' });
+  assert.equal(creates().length, 1);
+  assert.equal(creates()[0].body.model, 'prov-1:model-a');
+  assert.equal(creates()[0].body.reasoningEffort, 'high');
+  assert.equal(server.threads[0].model, 'prov-1:model-a');
+  assert.equal(server.threads[0].reasoningEffort, 'high');
+  const generate = server.frames.filter((frame) => frame.type === 'generate_response').pop();
+  assert.equal(generate.data.reasoningEffort, seeded.configOptions.find((option) => option.id === 'reasoning_effort').currentValue);
+  await seeded.close();
+
+  const plain = await backend.openSession({ action: 'new', sessionId: 'thread-reason-2', cwd: '/work/project-a', initialConfig: { model: 'prov-1:model-b' } });
+  assert.equal(plain.configOptions.find((option) => option.id === 'reasoning_effort'), undefined);
+  await plain.prompt({ text: 'seed plain' });
+  assert.equal(creates().length, 2);
+  assert.equal(creates()[1].body.model, 'prov-1:model-b');
+  assert.equal('reasoningEffort' in creates()[1].body, false);
+  assert.equal(server.threads[1].reasoningEffort, null);
+  const plainGenerate = server.frames.filter((frame) => frame.type === 'generate_response').pop();
+  assert.equal('reasoningEffort' in plainGenerate.data, false);
+  await plain.close();
+});
+
 test('goal adoption resets its idle counter on thread frames and ends after two quiet idle reads', async (t) => {
   const server = await startFakeAlma({ models: MODELS });
   t.after(() => server.close());
