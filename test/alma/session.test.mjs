@@ -27,7 +27,7 @@ test('probe and session initialization create no thread and only touch /api/heal
   assert.equal(typeof session.close, 'function');
   assert.deepEqual(server.requests.map((r) => r.method + ' ' + r.path), ['GET /api/health']);
   assert.equal(server.threads.length, 0);
-  assert.equal(server.sockets.size, 0);
+  await server.waitFor(() => server.sockets.size === 1);
 
   await session.cancel();
   await session.close();
@@ -173,7 +173,7 @@ test('rejects a thread created in a different workspace and does not cache it', 
   };
   const session = createAlmaSession({ sessionId: 's-ws-mismatch', cwd: '/work/project', baseUrl: server.url, timeouts: { requestMs: 500 } });
   await assert.rejects(() => session.prompt({ text: 'first' }), /workspace/i);
-  assert.equal(server.sockets.size, 0);
+  await server.waitFor(() => server.sockets.size === 1);
   assert.equal(server.frames.length, 0);
   assert.equal(server.requests.filter((r) => r.path === '/api/threads').length, 1);
   server.state.threadOverrides = null;
@@ -193,7 +193,7 @@ test('rejects thread responses with missing or empty workspaceId', async () => {
     try {
       const session = createAlmaSession({ sessionId: 's-ws-empty', cwd: '/work/project', baseUrl: server.url, timeouts: { requestMs: 500 } });
       await assert.rejects(() => session.prompt({ text: 'hi' }), /workspace/i);
-      assert.equal(server.sockets.size, 0);
+      await server.waitFor(() => server.sockets.size === 1);
       assert.equal(server.frames.length, 0);
       assertOnlyAllowedRequests(server.requests, server);
     } finally {
@@ -244,7 +244,7 @@ test('cancel during resolve-path resolves cancelled without creating a thread or
   gate.release();
   assert.equal(result.stopReason, 'cancelled');
   assert.equal(server.threads.length, 0);
-  assert.equal(server.sockets.size, 0);
+  await server.waitFor(() => server.sockets.size === 1);
   assert.equal(server.frames.length, 0);
   assertOnlyAllowedRequests(server.requests, server);
 });
@@ -260,7 +260,7 @@ test('cancel during thread creation resolves cancelled without opening a websock
   const result = await pending;
   gate.release();
   assert.equal(result.stopReason, 'cancelled');
-  assert.equal(server.sockets.size, 0);
+  await server.waitFor(() => server.sockets.size === 1);
   assert.equal(server.frames.length, 0);
   assert.equal(server.requests.filter((r) => r.path === '/api/threads').length, 1);
   assertOnlyAllowedRequests(server.requests, server);

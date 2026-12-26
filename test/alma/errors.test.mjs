@@ -38,7 +38,7 @@ test('generation_error rejects with a bounded single-line diagnostic message', a
     }
   );
   assert.equal(server.requests.some((r) => r.path === '/api/threads/thread-1/run-status'), true);
-  await server.waitFor(() => server.sockets.size === 0);
+  await server.waitFor(() => server.sockets.size === 1);
   assertOnlyAllowedRequests(server.requests, server);
 });
 
@@ -89,7 +89,7 @@ test('state-only events do not count as success; the turn times out and stops it
   await server.waitFor(() => server.frames.some((f) => f.type === 'stop_generation'));
   const stop = server.frames.find((f) => f.type === 'stop_generation');
   assert.deepEqual(stop.data, { threadId: 'thread-1' });
-  await server.waitFor(() => server.sockets.size === 0);
+  await server.waitFor(() => server.sockets.size === 1);
   assertOnlyAllowedRequests(server.requests, server);
 });
 
@@ -109,7 +109,7 @@ test('server error frame and HTTP failures surface safe errors without further r
     }
   );
   assert.equal(httpServer.requests.filter((r) => r.path === '/api/threads').length, 0);
-  assert.equal(httpServer.sockets.size, 0);
+  await httpServer.waitFor(() => httpServer.sockets.size === 1);
   assertOnlyAllowedRequests(httpServer.requests, httpServer);
 
   const frameServer = await startFakeAlma();

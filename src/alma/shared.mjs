@@ -222,6 +222,9 @@ export function connectWebSocket(wsUrl, timeoutMs, signal) {
         if (settled) return;
         settled = true;
         cleanup();
+        try {
+          ws.close();
+        } catch {}
         reject(almaError('Alma WebSocket connection failed at ' + wsUrl, 'ALMA_WS_CONNECT'));
       },
       { once: true }

@@ -212,8 +212,8 @@ test("parity: activity, compaction, subagent events and elicitation bridge end t
     threadId = frame.data.threadId;
     const mid = threadId + "--m";
     conn.send(threadGenerating(threadId, true));
-    conn.send({ type: "context_compaction_started", data: { threadId, messageCount: 6 } });
-    conn.send({ type: "context_compacted", data: { threadId, originalTokens: 900, compactedTokens: 200, compactedMessageCount: 6, success: true } });
+    server.broadcast({ type: "context_compaction_started", data: { threadId, messageCount: 6 } });
+    server.broadcast({ type: "context_compacted", data: { threadId, originalTokens: 900, compactedTokens: 200, compactedMessageCount: 6, success: true } });
     const context = { taskId: "ws-task", threadId, parentToolCallId: "call-1", subagentMessageId: "sub-1" };
     conn.send(subagentMessageAddedFrame(context, { id: "sub-1", role: "assistant", parts: [{ type: "text", text: "sub" }] }));
     conn.send(subagentMessageDeltaFrame(context, [{ type: "part_add", partIndex: 1, part: { type: "tool-Read", toolCallId: "sub-tool", state: "input-available", input: { path: "x" } } }]));
@@ -243,6 +243,7 @@ test("parity: activity, compaction, subagent events and elicitation bridge end t
   };
   await initialize(client, 2, CAPS);
   const session = await client.request("session/new", { cwd, mcpServers: [] });
+  await waitFor(() => server.sockets.size >= 1, 5000, "resident socket");
   const before = client.messages.length;
   const promptPromise = client.request("session/prompt", { sessionId: session.sessionId, prompt: [{ type: "text", text: "go" }] }, { timeoutMs: 15000 });
   await waitFor(() => threadId && finished, 5000, "generation start");
@@ -262,6 +263,7 @@ test("parity: activity, compaction, subagent events and elicitation bridge end t
   const result = await promptPromise;
   assert.equal(result.stopReason, "end_turn");
 
+  await waitFor(() => updatesSince(client, before, session.sessionId).some((update) => update.sessionUpdate === "tool_call_update" && update._meta && update._meta.lody && update._meta.lody.activity && update._meta.lody.activity.kind === "context_compaction"), 5000, "compaction completion");
   const updates = updatesSince(client, before, session.sessionId);
   const compactionCall = updates.find((update) => update.sessionUpdate === "tool_call" && update.name === "context_compaction");
   assert.ok(compactionCall);
@@ -335,7 +337,7 @@ test("parity: thread creation carries sessionConfig thinking effort and omits it
   await client.request("session/close", { sessionId: plain.sessionId });
 });
 
-test("parity: compaction finishing after turn end completes through the session sink", async (t) => {
+test("parity: compaction finishing after turn end completes on the resident socket", async (t) => {
   const work = await makeWorkDir(t, "int-compact-late-");
   const stateDir = path.join(work, "state");
   const cwd = path.join(work, "cwd");
@@ -347,7 +349,7 @@ test("parity: compaction finishing after turn end completes through the session 
     threadId = frame.data.threadId;
     const mid = threadId + "--late";
     conn.send(threadGenerating(threadId, true));
-    conn.send({ type: "context_compaction_started", data: { threadId, messageCount: 5 } });
+    server.broadcast({ type: "context_compaction_started", data: { threadId, messageCount: 5 } });
     conn.send(messageAddedFrame(chatMessage({ id: mid, threadId, role: "assistant", parts: [{ type: "text", text: "ok" }] })));
     conn.send(generationCompletedFrame(threadId, { assistantMessageId: mid, turnEndReason: "stop" }));
   };
@@ -355,14 +357,16 @@ test("parity: compaction finishing after turn end completes through the session 
   t.after(() => client.dispose());
   await initialize(client, 2, CAPS);
   const session = await client.request("session/new", { cwd, mcpServers: [] });
+  await waitFor(() => server.sockets.size >= 1, 5000, "resident socket");
   const before = client.messages.length;
   const result = await client.request("session/prompt", { sessionId: session.sessionId, prompt: [{ type: "text", text: "compact" }] }, { timeoutMs: 10000 });
   assert.equal(result.stopReason, "end_turn");
-  const updates = updatesSince(client, before, session.sessionId);
-  const compactionCall = updates.find((update) => update.sessionUpdate === "tool_call" && update.name === "context_compaction");
+  const compactionCall = await waitFor(
+    () => updatesSince(client, before, session.sessionId).find((update) => update.sessionUpdate === "tool_call" && update.name === "context_compaction"),
+    5000,
+    "compaction start"
+  );
   assert.ok(compactionCall);
-  const beforeSettle = new Set(server.sockets);
-  await waitFor(() => [...server.sockets].some((conn) => !beforeSettle.has(conn)), 4000, "settle socket");
   server.broadcast({ type: "context_compacted", data: { threadId, originalTokens: 1200, compactedTokens: 400, compactedMessageCount: 5, success: true } });
   const done = await waitFor(
     () => updatesSince(client, before, session.sessionId).find((update) => update.sessionUpdate === "tool_call_update" && update.toolCallId === compactionCall.toolCallId),
@@ -377,7 +381,7 @@ test("parity: compaction finishing after turn end completes through the session 
   await client.request("session/close", { sessionId: session.sessionId });
 });
 
-test("parity: session/cancel aborts an open compaction settle window with a terminal failure", async (t) => {
+test("parity: session/cancel settles an open compaction with a terminal failure", async (t) => {
   const work = await makeWorkDir(t, "int-compact-cancel-");
   const stateDir = path.join(work, "state");
   const cwd = path.join(work, "cwd");
@@ -389,7 +393,7 @@ test("parity: session/cancel aborts an open compaction settle window with a term
     threadId = frame.data.threadId;
     const mid = threadId + "--cancel";
     conn.send(threadGenerating(threadId, true));
-    conn.send({ type: "context_compaction_started", data: { threadId, messageCount: 4 } });
+    server.broadcast({ type: "context_compaction_started", data: { threadId, messageCount: 4 } });
     conn.send(messageAddedFrame(chatMessage({ id: mid, threadId, role: "assistant", parts: [{ type: "text", text: "ok" }] })));
     conn.send(generationCompletedFrame(threadId, { assistantMessageId: mid, turnEndReason: "stop" }));
   };
@@ -397,10 +401,15 @@ test("parity: session/cancel aborts an open compaction settle window with a term
   t.after(() => client.dispose());
   await initialize(client, 2, CAPS);
   const session = await client.request("session/new", { cwd, mcpServers: [] });
+  await waitFor(() => server.sockets.size >= 1, 5000, "resident socket");
   const before = client.messages.length;
   const result = await client.request("session/prompt", { sessionId: session.sessionId, prompt: [{ type: "text", text: "compact" }] }, { timeoutMs: 10000 });
   assert.equal(result.stopReason, "end_turn");
-  const compactionCall = updatesSince(client, before, session.sessionId).find((update) => update.sessionUpdate === "tool_call" && update.name === "context_compaction");
+  const compactionCall = await waitFor(
+    () => updatesSince(client, before, session.sessionId).find((update) => update.sessionUpdate === "tool_call" && update.name === "context_compaction"),
+    5000,
+    "compaction start"
+  );
   assert.ok(compactionCall);
   client.notify("session/cancel", { sessionId: session.sessionId });
   const done = await waitFor(
@@ -409,7 +418,7 @@ test("parity: session/cancel aborts an open compaction settle window with a term
     "compaction cancel settlement"
   );
   assert.equal(done.status, "failed");
-  assert.equal(done._meta.lody.activity.failureReason, "compaction finished after turn ended");
+  assert.equal(done._meta.lody.activity.failureReason, "compaction cancelled");
   assert.equal(updatesSince(client, before, session.sessionId).some((update) => update.sessionUpdate === "tool_call_update" && update.toolCallId === compactionCall.toolCallId && update.status === "in_progress"), false);
   assert.equal(client.invalidLines.length, 0);
   await client.request("session/close", { sessionId: session.sessionId });

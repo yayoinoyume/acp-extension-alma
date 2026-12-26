@@ -115,6 +115,6 @@ test('completion without assistantMessageId is verified against thread state and
   assert.equal(result.stopReason, 'end_turn');
   assert.equal(updates.filter((x) => x.sessionUpdate === 'agent_message_chunk').map((x) => x.content.text).join(''), 'final text');
   assert.equal(server.requests.filter((r) => r.path === '/api/threads/' + threadId + '/run-status').length, 2);
-  await server.waitFor(() => server.sockets.size === 0);
+  await server.waitFor(() => server.sockets.size === 1);
   assertOnlyAllowedRequests(server.requests, server);
 });

@@ -44,6 +44,7 @@ test('accepts loopback hosts and port configuration', async (t) => {
   assert.ok(byPort);
   const byLocalhost = createAlmaSession({ sessionId: 's-localhost', cwd: '/work/project', baseUrl: 'http://localhost:23001' });
   assert.ok(byLocalhost);
+  await byLocalhost.close();
   const probe = await probeAlma({ port: server.port });
   assert.equal(probe.ok, true);
   assertOnlyAllowedRequests(server.requests, server);
@@ -57,7 +58,7 @@ test('does not follow redirects from Alma', async (t) => {
   const session = createAlmaSession({ sessionId: 's-redirect', cwd: '/work/project', baseUrl: server.url });
   await assert.rejects(() => session.prompt({ text: 'hi' }), /redirect/i);
   assert.equal(server.threads.length, 0);
-  assert.equal(server.sockets.size, 0);
+  await server.waitFor(() => server.sockets.size === 1);
   assertOnlyAllowedRequests(server.requests, server);
 });
 
