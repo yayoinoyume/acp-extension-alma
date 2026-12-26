@@ -15,6 +15,27 @@ import {
 } from './fixtures/fake-alma.mjs';
 import { createAlmaSession } from '../../src/alma/index.mjs';
 
+const NATIVE_TOOLS = [
+  'Task',
+  'TodoWrite',
+  'EnterPlanMode',
+  'ExitPlanMode',
+  'Skill',
+  'SlashCommand',
+  'Bash',
+  'BashOutput',
+  'KillShell',
+  'Glob',
+  'Grep',
+  'Read',
+  'Edit',
+  'Write',
+  'NotebookEdit',
+  'WebFetch',
+  'WebSearch',
+  'ToolSearch',
+];
+
 function wait(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -92,7 +113,9 @@ test('two turns reuse one workspace and thread with deduplicated chunks and no c
   assert.equal(threadRequests[0].body.workspaceId, 'ws-1');
   assert.equal(generateFrames.length, 1);
   assert.equal(generateFrames[0].data.threadId, 'thread-1');
-  assert.equal(generateFrames[0].data.noTools, true);
+  assert.deepEqual(generateFrames[0].data.tools, NATIVE_TOOLS);
+  assert.equal('noTools' in generateFrames[0].data, false);
+  assert.equal('enabledMCPServerIds' in generateFrames[0].data, false);
   assert.deepEqual(generateFrames[0].data.userMessage, { role: 'user', parts: [{ type: 'text', text: 'hello there' }] });
 
   const updates2 = [];
@@ -104,7 +127,9 @@ test('two turns reuse one workspace and thread with deduplicated chunks and no c
   assert.equal(server.requests.filter((r) => r.path === '/api/workspaces/resolve-path').length, 1);
   assert.equal(generateFrames.length, 2);
   assert.equal(generateFrames[1].data.threadId, generateFrames[0].data.threadId);
-  assert.equal(generateFrames[1].data.noTools, true);
+  assert.deepEqual(generateFrames[1].data.tools, NATIVE_TOOLS);
+  assert.equal('noTools' in generateFrames[1].data, false);
+  assert.equal('enabledMCPServerIds' in generateFrames[1].data, false);
 
   assertOnlyAllowedRequests(server.requests, server);
 });

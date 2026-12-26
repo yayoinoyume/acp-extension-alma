@@ -50,7 +50,14 @@ test('maps tool statuses, reasoning chunks and context usage to standard ACP upd
   assert.equal(toolCall.status, 'pending');
   assert.deepEqual(toolCall.rawInput, { command: 'ls' });
   const toolUpdates = updates.filter((u) => u.sessionUpdate === 'tool_call_update');
-  assert.deepEqual(toolUpdates, [{ sessionUpdate: 'tool_call_update', toolCallId: 'call-1', status: 'completed' }]);
+  assert.deepEqual(toolUpdates, [
+    {
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'call-1',
+      status: 'completed',
+      content: [{ type: 'content', content: { type: 'text', text: JSON.stringify({ exitCode: 0 }) } }],
+    },
+  ]);
   assert.deepEqual(
     updates.filter((u) => u.sessionUpdate === 'usage_update'),
     [{ sessionUpdate: 'usage_update', used: 100, size: 1000 }]

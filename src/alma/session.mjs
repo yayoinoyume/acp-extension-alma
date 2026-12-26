@@ -16,6 +16,28 @@ import {
   makeTitle,
 } from './shared.mjs';
 
+export const ALMA_NATIVE_TOOLS = [
+  'Task',
+  'TodoWrite',
+  'EnterPlanMode',
+  'ExitPlanMode',
+  'Skill',
+  'SlashCommand',
+  'Bash',
+  'BashOutput',
+  'KillShell',
+  'Glob',
+  'Grep',
+  'Read',
+  'Edit',
+  'Write',
+  'NotebookEdit',
+  'WebFetch',
+  'WebSearch',
+  'ToolSearch',
+];
+const APPROVAL_POLL_MS = 500;
+
 export async function probeAlma(options = {}) {
   const baseUrl = resolveEndpoint(options);
   const timeouts = resolveTimeouts(options.timeouts);
@@ -74,6 +96,7 @@ export function createAlmaSession(options = {}) {
   let closing = null;
   let turnSequence = 0;
   const subagentState = new Map();
+  const handledApprovals = new Set();
 
   function messageState(turn, messageId) {
     let state = turn.messages.get(messageId);
@@ -142,6 +165,95 @@ export function createAlmaSession(options = {}) {
     emitChunk(turn, messageId, kind, extra);
   }
 
+  function cloneToolInput(input) {
+    if (input !== null && typeof input === 'object' && !Array.isArray(input)) return { ...input };
+    return input;
+  }
+
+  function sameJsonValue(a, b) {
+    if (a === b) return true;
+    try {
+      return JSON.stringify(a) === JSON.stringify(b);
+    } catch {
+      return false;
+    }
+  }
+
+  function stringifyToolValue(value) {
+    if (typeof value === 'string') return value;
+    if (value === undefined || value === null) return '';
+    try {
+      const text = JSON.stringify(value);
+      return typeof text === 'string' ? text : String(value);
+    } catch {
+      return String(value);
+    }
+  }
+
+  function toolContentText(output, errorText) {
+    if (errorText !== undefined && errorText !== null && errorText !== '') return stringifyToolValue(errorText);
+    return stringifyToolValue(output);
+  }
+
+  function toolContentBlocks(text) {
+    return [{ type: 'content', content: { type: 'text', text } }];
+  }
+
+  function resolveDeltaToolCallId(state, delta) {
+    if (typeof delta.toolCallId === 'string' && delta.toolCallId) {
+      if (Number.isInteger(delta.partIndex) && delta.partIndex >= 0) state.partTools.set(delta.partIndex, delta.toolCallId);
+      return delta.toolCallId;
+    }
+    if (Number.isInteger(delta.partIndex) && state.partTools.has(delta.partIndex)) return state.partTools.get(delta.partIndex);
+    return null;
+  }
+
+  function applyToolRecord(turn, toolCallId, record, patch) {
+    const update = { sessionUpdate: 'tool_call_update', toolCallId };
+    let changed = false;
+    if (patch.status !== undefined && patch.status !== record.status) {
+      record.status = patch.status;
+      update.status = patch.status;
+      changed = true;
+    }
+    if (patch.input !== undefined) {
+      const nextInput = cloneToolInput(patch.input);
+      if (!sameJsonValue(record.input, nextInput)) {
+        record.input = nextInput;
+        update.rawInput = nextInput;
+        changed = true;
+      }
+    }
+    if (Object.prototype.hasOwnProperty.call(patch, 'output')) record.output = patch.output;
+    if (Object.prototype.hasOwnProperty.call(patch, 'errorText')) record.errorText = patch.errorText;
+    if (record.status === 'completed' || record.status === 'failed') {
+      const text = toolContentText(record.output, record.errorText);
+      if (text !== record.contentText) {
+        record.contentText = text;
+        if (text) {
+          update.content = toolContentBlocks(text);
+          changed = true;
+        }
+      }
+    }
+    if (changed) pushUpdate(turn, update);
+  }
+
+  function createToolRecord(turn, toolCallId, name, status, input, output, errorText, emitRawInput) {
+    const record = { name, status, input: input !== undefined ? cloneToolInput(input) : undefined, output, errorText, contentText: '' };
+    const update = { sessionUpdate: 'tool_call', toolCallId, title: name, name, status };
+    if (emitRawInput) update.rawInput = input;
+    pushUpdate(turn, update);
+    if (status === 'completed' || status === 'failed') {
+      const text = toolContentText(output, errorText);
+      if (text) {
+        record.contentText = text;
+        pushUpdate(turn, { sessionUpdate: 'tool_call_update', toolCallId, content: toolContentBlocks(text) });
+      }
+    }
+    return record;
+  }
+
   function syncToolPart(turn, messageId, partIndex, part) {
     const state = messageState(turn, messageId);
     let toolCallId = typeof part.toolCallId === 'string' && part.toolCallId ? part.toolCallId : null;
@@ -151,16 +263,15 @@ export function createAlmaSession(options = {}) {
     const status = mapToolStatus(part.state);
     const record = state.toolCalls.get(toolCallId);
     if (!record) {
-      state.toolCalls.set(toolCallId, { name, status });
-      const update = { sessionUpdate: 'tool_call', toolCallId, title: name, name, status };
-      if (part.input !== undefined) update.rawInput = part.input;
-      pushUpdate(turn, update);
+      const created = createToolRecord(turn, toolCallId, name, status, part.input, part.output, part.errorText, part.input !== undefined);
+      state.toolCalls.set(toolCallId, created);
       return;
     }
-    if (record.status !== status) {
-      record.status = status;
-      pushUpdate(turn, { sessionUpdate: 'tool_call_update', toolCallId, status });
-    }
+    const patch = { status };
+    if (part.input !== undefined) patch.input = part.input;
+    if (Object.prototype.hasOwnProperty.call(part, 'output')) patch.output = part.output;
+    if (Object.prototype.hasOwnProperty.call(part, 'errorText')) patch.errorText = part.errorText;
+    applyToolRecord(turn, toolCallId, record, patch);
   }
 
   function syncSnapshot(turn, chatMessage) {
@@ -200,22 +311,143 @@ export function createAlmaSession(options = {}) {
       else if (isToolPart(part)) syncToolPart(turn, messageId, delta.partIndex, part);
       return;
     }
+    if (delta.type === 'tool_input_append') {
+      const state = messageState(turn, messageId);
+      const toolCallId = resolveDeltaToolCallId(state, delta);
+      if (!toolCallId) return;
+      const record = state.toolCalls.get(toolCallId);
+      const inputKey = typeof delta.inputKey === 'string' && delta.inputKey ? delta.inputKey : null;
+      const text = typeof delta.text === 'string' ? delta.text : '';
+      if (!record || !inputKey || !text) return;
+      const nextInput = record.input !== null && typeof record.input === 'object' && !Array.isArray(record.input) ? { ...record.input } : {};
+      const previous = nextInput[inputKey];
+      const base = typeof previous === 'string' ? previous : previous === undefined || previous === null ? '' : String(previous);
+      nextInput[inputKey] = base + text;
+      applyToolRecord(turn, toolCallId, record, { input: nextInput });
+      return;
+    }
+    if (delta.type === 'part_update') {
+      const state = messageState(turn, messageId);
+      const toolCallId = resolveDeltaToolCallId(state, delta);
+      const updates = delta.updates && typeof delta.updates === 'object' && !Array.isArray(delta.updates) ? delta.updates : null;
+      if (!toolCallId || !updates) return;
+      const record = state.toolCalls.get(toolCallId);
+      if (!record) return;
+      const patch = {};
+      if (typeof updates.state === 'string') patch.status = mapToolStatus(updates.state);
+      if (updates.input !== undefined) patch.input = updates.input;
+      if (Object.prototype.hasOwnProperty.call(updates, 'output')) patch.output = updates.output;
+      if (Object.prototype.hasOwnProperty.call(updates, 'errorText')) patch.errorText = updates.errorText;
+      if (Object.keys(patch).length === 0) return;
+      applyToolRecord(turn, toolCallId, record, patch);
+      return;
+    }
     if (delta.type === 'tool_output_set') {
       const state = messageState(turn, messageId);
-      let toolCallId = typeof delta.toolCallId === 'string' && delta.toolCallId ? delta.toolCallId : null;
-      if (!toolCallId && Number.isInteger(delta.partIndex)) toolCallId = state.partTools.get(delta.partIndex) || null;
+      const toolCallId = resolveDeltaToolCallId(state, delta);
       if (!toolCallId) return;
       const status = mapToolStatus(delta.state);
       const record = state.toolCalls.get(toolCallId);
       if (!record) {
-        state.toolCalls.set(toolCallId, { name: 'tool', status });
-        pushUpdate(turn, { sessionUpdate: 'tool_call', toolCallId, title: 'tool', name: 'tool', status });
+        const created = createToolRecord(turn, toolCallId, 'tool', status, delta.input, delta.output, delta.errorText, false);
+        state.toolCalls.set(toolCallId, created);
         return;
       }
-      if (record.status !== status) {
-        record.status = status;
-        pushUpdate(turn, { sessionUpdate: 'tool_call_update', toolCallId, status });
+      const patch = { status };
+      if (delta.output !== undefined) patch.output = delta.output;
+      if (delta.errorText !== undefined) patch.errorText = delta.errorText;
+      if (delta.input !== undefined) patch.input = delta.input;
+      applyToolRecord(turn, toolCallId, record, patch);
+    }
+  }
+
+  function approvalAborted(turn) {
+    return turn.settled || turn.cancelRequested || closed || turn.approvalAbort.signal.aborted || activeTurn !== turn;
+  }
+
+  function stopApprovalPolling(turn) {
+    if (turn.approvalTimer) {
+      clearTimeout(turn.approvalTimer);
+      turn.approvalTimer = null;
+    }
+    try {
+      turn.approvalAbort.abort();
+    } catch {}
+  }
+
+  function scheduleApprovalPoll(turn) {
+    if (!turn.requestPermission || approvalAborted(turn) || turn.approvalTimer) return;
+    turn.approvalTimer = setTimeout(() => {
+      turn.approvalTimer = null;
+      pollApprovals(turn).catch(() => {});
+    }, APPROVAL_POLL_MS);
+  }
+
+  async function pollApprovals(turn) {
+    if (!turn.requestPermission || approvalAborted(turn)) return;
+    try {
+      const list = await requestJson(baseUrl, 'GET', '/api/handoff/tool-approvals', undefined, {
+        timeoutMs: timeouts.requestMs,
+        signal: turn.approvalAbort.signal,
+      });
+      if (!approvalAborted(turn) && Array.isArray(list)) {
+        for (const item of list) handleApproval(turn, item);
       }
+    } catch {}
+    scheduleApprovalPoll(turn);
+  }
+
+  function handleApproval(turn, item) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return;
+    if (approvalAborted(turn)) return;
+    if (typeof threadId !== 'string' || !threadId) return;
+    if (typeof item.threadId !== 'string' || item.threadId !== threadId) return;
+    if (typeof item.requestId !== 'string' || !item.requestId) return;
+    if (handledApprovals.has(item.requestId)) return;
+    handledApprovals.add(item.requestId);
+    const task = resolveApproval(turn, item)
+      .catch(() => {})
+      .finally(() => {
+        turn.approvalTasks.delete(task);
+      });
+    turn.approvalTasks.add(task);
+  }
+
+  function raceApproval(promise, signal) {
+    if (signal.aborted) return Promise.resolve(false);
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = (value) => {
+        if (done) return;
+        done = true;
+        signal.removeEventListener('abort', onAbort);
+        resolve(value === true);
+      };
+      const onAbort = () => finish(false);
+      signal.addEventListener('abort', onAbort, { once: true });
+      Promise.resolve(promise).then(
+        (value) => finish(value === true),
+        () => finish(false)
+      );
+    });
+  }
+
+  async function resolveApproval(turn, item) {
+    let allowed = false;
+    if (!approvalAborted(turn)) {
+      try {
+        const pending = turn.requestPermission(item, turn.approvalAbort.signal);
+        allowed = await raceApproval(pending, turn.approvalAbort.signal);
+      } catch {
+        allowed = false;
+      }
+    }
+    if (approvalAborted(turn)) allowed = false;
+    const action = allowed ? 'allow_once' : 'deny';
+    try {
+      await requestJson(baseUrl, 'POST', '/api/handoff/tool-approvals', { requestId: item.requestId, response: { action } }, { timeoutMs: timeouts.requestMs });
+    } catch (err) {
+      if (err && (err.status === 404 || err.status === 409)) return;
     }
   }
 
@@ -374,6 +606,7 @@ export function createAlmaSession(options = {}) {
       clearTimeout(turn.cancelTimer);
       turn.cancelTimer = null;
     }
+    stopApprovalPolling(turn);
     turn.cleanupSignals();
     try {
       turn.abort.abort();
@@ -415,6 +648,7 @@ export function createAlmaSession(options = {}) {
       clearTimeout(turn.idleTimer);
       turn.idleTimer = null;
     }
+    stopApprovalPolling(turn);
     if (turn.sent) {
       const sentStop = sendStopGeneration(turn);
       if (sentStop) {
@@ -838,7 +1072,7 @@ export function createAlmaSession(options = {}) {
           data: {
             threadId,
             userMessage: { role: 'user', parts: turn.userParts },
-            noTools: true,
+            tools: [...ALMA_NATIVE_TOOLS],
             ...(model ? { model } : {}),
             ...(reasoningEffort ? { reasoningEffort } : {}),
           },
@@ -849,6 +1083,7 @@ export function createAlmaSession(options = {}) {
     }
     turn.sent = true;
     armIdleTimer(turn);
+    if (turn.requestPermission) pollApprovals(turn).catch(() => {});
   }
 
   async function prompt(args = {}) {
@@ -856,6 +1091,10 @@ export function createAlmaSession(options = {}) {
     const promptSignal = args ? args.signal : undefined;
     const onUpdate = args ? args.onUpdate : undefined;
     const onNotification = args ? args.onNotification : undefined;
+    const requestPermission = args ? args.requestPermission : undefined;
+    if (requestPermission !== undefined && typeof requestPermission !== 'function') {
+      throw almaError('requestPermission must be a function', 'ALMA_INVALID_ARGUMENT');
+    }
     if (closed) throw almaError('Alma session is closed', 'ALMA_SESSION_CLOSED');
     let userParts;
     let titleText;
@@ -885,6 +1124,10 @@ export function createAlmaSession(options = {}) {
         ws: null,
         idleTimer: null,
         cancelTimer: null,
+        approvalTimer: null,
+        approvalAbort: new AbortController(),
+        approvalTasks: new Set(),
+        requestPermission: requestPermission || null,
         queue: Promise.resolve(),
         updateError: null,
         messageIds: new Set(),

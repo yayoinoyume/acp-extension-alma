@@ -32,6 +32,27 @@ import {
   recordName,
 } from "./fixtures/harness.mjs";
 
+const NATIVE_TOOLS = [
+  'Task',
+  'TodoWrite',
+  'EnterPlanMode',
+  'ExitPlanMode',
+  'Skill',
+  'SlashCommand',
+  'Bash',
+  'BashOutput',
+  'KillShell',
+  'Glob',
+  'Grep',
+  'Read',
+  'Edit',
+  'Write',
+  'NotebookEdit',
+  'WebFetch',
+  'WebSearch',
+  'ToolSearch',
+];
+
 function simpleTurn(server, conn, frame, options = {}) {
   const threadId = frame.data.threadId;
   const mid = options.mid || threadId + "--m" + server.frames.filter((f) => f.type === "generate_response").length;
@@ -123,7 +144,9 @@ test("two streaming turns reuse one Alma thread and deliver ordered chunks", asy
   assert.deepEqual(updates2.filter((u) => u.sessionUpdate === "agent_message_chunk").map((u) => u.content.text), ["part2a", "part2b"]);
   assert.equal(framesSeen.length, 2);
   assert.equal(framesSeen[0].data.threadId, framesSeen[1].data.threadId);
-  assert.equal(framesSeen[0].data.noTools, true);
+  assert.deepEqual(framesSeen[0].data.tools, NATIVE_TOOLS);
+  assert.equal("noTools" in framesSeen[0].data, false);
+  assert.equal("enabledMCPServerIds" in framesSeen[0].data, false);
   assert.equal(server.requests.filter((r) => r.method === "POST" && r.path === "/api/threads").length, 1);
   assert.equal(server.threads.length, 1);
   assert.equal((await fs.readdir(stateDir)).length, 1);
@@ -518,7 +541,9 @@ test("model switch and multi-model usage stay cumulative, scoped, and replay doe
   assert.equal(typeof scopeId, "string");
   assert.equal(generateFrames[0].data.model, "prov-1:model-a");
   assert.equal(generateFrames[0].data.reasoningEffort, "high");
-  assert.equal(generateFrames[0].data.noTools, true);
+  assert.deepEqual(generateFrames[0].data.tools, NATIVE_TOOLS);
+  assert.equal("noTools" in generateFrames[0].data, false);
+  assert.equal("enabledMCPServerIds" in generateFrames[0].data, false);
   const switched = await client.request("session/set_config_option", { sessionId: session.sessionId, configId: "model", value: "prov-1:model-b" });
   assert.equal(switched.configOptions.find((option) => option.id === "model").currentValue, "prov-1:model-b");
   assert.equal(switched.configOptions.some((option) => option.id === "reasoning_effort"), false);

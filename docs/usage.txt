@@ -15,7 +15,7 @@ acp-extension-alma / alma-acp 使用说明
 - 运行时不依赖任何第三方 npm 包；连接器不会安装、启动或修改 Alma，也不读取 Alma 的配置文件。
 
 实际对话另外需要（与连接器是否部署无关）：
-- 本机已有一个正在运行的 Alma，参考版本 v0.4.3056，监听回环 HTTP 地址，默认 http://127.0.0.1:23001。
+- 本机已有一个正在运行的 Alma，参考版本 v0.4.3076，监听回环 HTTP 地址，默认 http://127.0.0.1:23001。
   没有在跑的 Alma 时，只有 --check 与进程启动可用，发送消息会失败。
 - 仅支持 http + 回环地址（127.0.0.0/8、localhost、::1）；拒绝非回环、带凭据、带路径或重定向的地址。
 
@@ -95,7 +95,7 @@ Lody 的自定义 ACP 命令按 POSIX 风格分词后直接启动 argv，不经�
 
 成功时 stdout 输出类似：
 
-  alma-acp: Alma reachable at http://127.0.0.1:23001 version=0.4.3056
+  alma-acp: Alma reachable at http://127.0.0.1:23001 version=0.4.3076
 
 失败时退出码非 0，stderr 给出简短脱敏错误。--check 不会创建状态目录、不会发送消息、
 不会读取线程或模型列表，也不会调用付费模型。
@@ -127,7 +127,11 @@ Lody 的自定义 ACP 命令按 POSIX 风格分词后直接启动 argv，不经�
 - initialize 返回 agentInfo：name=alma-acp，version=0.1.0。
 - session/new、session/prompt 多轮对话、session/cancel、session/close。
 - 流式 agent_message_chunk、agent_thought_chunk，以及 Alma 工具 part 到
-  tool_call / tool_call_update 的映射。
+  tool_call / tool_call_update 的映射：首次 tool_call 带 rawInput，状态按
+  mapToolStatus 映射；tool_input_append 与 part_update 更新 input/state（按
+  partIndex 或 toolCallId 关联），tool_output_set 更新状态与输出；completed/failed
+  的 tool_call_update 带 output 或 errorText 文本（对象转 JSON 文本）；同一
+  toolCallId 不重复发 tool_call，只按变化发 tool_call_update。
 - 取消后不再向客户端输出迟到的更新；取消后可继续发送下一轮。
 - 连接中断、Alma 错误帧、超时和异常退出会给出脱敏错误并清理资源，不停止 Alma。
 - stdin EOF 或 SIGINT/SIGTERM 时关闭本适配器打开的会话、WebSocket 和 MCP 子进程。
@@ -165,10 +169,29 @@ Lody 的自定义 ACP 命令按 POSIX 风格分词后直接启动 argv，不经�
 - Lody 扩展：_lody/session/usage_update（多模型累计 modelUsage、delta、
   usageScopeId，历史回放不重计）、_lody/subagents/event（需要客户端能力协商）、
   session_info_update 标题来源标记。
+- Alma 原生工具：每轮 generate_response 携带 Alma 内置工具列表（Task、TodoWrite、
+  EnterPlanMode、ExitPlanMode、Skill、SlashCommand、Bash、BashOutput、KillShell、
+  Glob、Grep、Read、Edit、Write、NotebookEdit、WebFetch、WebSearch、ToolSearch
+  共 18 个 toolKeys），不再发送 noTools；不发送 enabledMCPServerIds，不启用任何
+  全局 MCP server，也不修改 Alma 全局设置、providers、mcp-servers 或线程 tools 字段。
+- Alma 原生工具审批：只在活动回合内轮询只读 GET /api/handoff/tool-approvals
+  （间隔 500ms，回合结束、取消或关闭后立即停止）。仅处理 threadId 与本会话线程
+  完全相等、requestId 为非空字符串且尚未处理过的请求；其他线程、缺少 threadId
+  或 requestId 的请求一律忽略，不提示也不回答。对匹配请求向 ACP 客户端发送
+  session/request_permission，只提供 allow_once 与 reject_once 两个选项，不提供
+  allow_always，也不写入任何持久授权；toolCall 使用 metadata.toolCallId（缺失时用
+  基于 requestId 的稳定 id），title 用 request.title 或 metadata.command，status
+  为 pending、kind 为 other，rawInput 包含 metadata 字段（含 command）。
+  只有客户端返回 selected/allow_once 时才 POST allow_once，其余情况（拒绝、取消、
+  超时、非法响应、异常）都 POST deny；拒绝、取消、超时不会执行该工具调用。
+  取消、关闭或回合结束会中止等待并尽力对未解决请求 POST deny；POST 返回 409/404
+  视为已解决并忽略，不重复提示，也不使回合失败。同一 requestId 只提示一次。
 - 每会话 stdio MCP 服务器：仅在 session/new / load / resume / fork 中按该会话配置启动，
-  不写全局配置，不跨会话共享。工具只通过显式斜杠命令 /tools 与
-  /tool <工具名> [JSON 参数] 调用；每次调用都向客户端发送 session/request_permission，
-  只有 allow_once 才执行，拒绝、取消、超时都不会执行。Alma 原生工具始终 noTools:true。
+  不写全局配置，不跨会话共享。Alma 没有单会话 MCP 注册入口（注册 MCP server 只能
+  写 Alma 全局配置），所以本适配器不把 Lody MCP 工具注册进 Alma，模型无法自动调用
+  这些 MCP 工具。工具只通过显式斜杠命令 /tools 与 /tool <工具名> [JSON 参数] 手动调用；
+  每次调用都向客户端发送 session/request_permission，只有 allow_once 才执行，
+  拒绝、取消、超时都不会执行。
 - 提示内容：text、resource_link、内嵌 resource（文本或图片）、image（PNG/JPEG/GIF/WebP
   base64）按顺序映射；音频明确拒绝。大于 64 KiB 的合法单帧和图片已通过集成测试。
 
@@ -181,14 +204,18 @@ Lody 的自定义 ACP 命令按 POSIX 风格分词后直接启动 argv，不经�
   sessionActivity、rateLimits、worktreeProject、sessionHistory、mcpApps 等扩展能力。
 - 不修改 Alma 全局配置（不调用 settings、providers、mcp-servers 等接口），
   不把全局工具注册当作会话隔离。
-- 不让模型回复自动执行命令；工具只能由显式 /tool 命令触发并逐次确认。
+- 不把 Lody MCP 工具注册进 Alma：Alma 没有单会话 MCP 注册入口，注册 MCP server
+  只能写全局配置，因此 Lody MCP 工具仍只能由显式 /tools、/tool 命令手动调用，
+  模型不能自动调用它们。
+- 模型可以使用 Alma 原生工具（如 Bash、Read、Write），但需要审批的调用会逐次经
+  ACP session/request_permission 确认；未获得 allow_once 的调用不会执行。
 - 不读取或修改非本连接器创建的线程；不直接访问 Alma 数据库或迁移。
 - 不支持原生（真正隐藏的）归档：只宣告 title-marker，不修改 gtdStatus，也不级联任何线程；
   代价是已归档线程在 Alma 自己的列表里仍可能可见。
 - 不发布 npm 包、不部署、不合并生产分支。
-- 未在真实 Lody 界面或真实 Alma 上做端到端联调（本机未安装 Alma 可执行文件）；
-  已做的是真实命令入口 + 协议层 + Alma 后端 + 受控回环 HTTP/WebSocket 服务，
-  以及一次对默认回环地址的 --check 探测。
+- 未在真实 Lody 界面或真实 Alma 上做端到端联调；已做的是真实命令入口 + 协议层 +
+  Alma 后端 + 受控回环 HTTP/WebSocket 服务，以及一次对默认回环地址的 --check 探测。
+  原生工具与审批流程只在受控 fixture 中验证，未在真实 Alma 上实际触发工具调用。
 
 九、常见错误
 ------------
@@ -220,7 +247,11 @@ npm run verify 会串行运行 ACP、Alma、集成测试，并执行 scripts/ver
 
 十一、限制与注意
 ----------------
-- 本连接器只面向本机 Alma 回环 HTTP/WebSocket API，接口参考 Alma v0.4.3056。
+- 本连接器只面向本机 Alma 回环 HTTP/WebSocket API，接口参考 Alma v0.4.3076。
+- Alma 原生工具审批依赖 Alma 提供 GET/POST /api/handoff/tool-approvals；若 Alma
+  未开放该接口（返回 404），适配器观察不到审批请求，也不会自动放行任何工具调用。
+- 审批只提供单次允许或拒绝，不提供 allow_always，不写授权，也不修改 Alma 设置。
+- Lody MCP 工具不会被模型自动调用，仍需手动 /tools、/tool。
 - 真实 Alma 的线程归属依赖私有记录；不要在多个状态目录间复制记录，也不要伪造记录。
 - 标题、fork、归档、用量等行为只在对应 Alma API 与私有记录校验通过时生效。
 - 归档只改自己线程的标题标记，见第七节；不修改 Alma 状态，因此也没有级联边界问题。

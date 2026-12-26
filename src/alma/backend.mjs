@@ -17,7 +17,7 @@ const RECORD_VERSION = 1;
 const PAGE_SIZE = 50;
 const KNOWN_REASONING_EFFORTS = new Set(['off', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']);
 const OPEN_SESSION_KEYS = new Set(['action', 'sessionId', 'cwd', 'signal', 'sourceSessionId', 'turnId', 'initialConfig']);
-const PROMPT_KEYS = new Set(['text', 'blocks', 'signal', 'onUpdate', 'onNotification']);
+const PROMPT_KEYS = new Set(['text', 'blocks', 'signal', 'onUpdate', 'onNotification', 'requestPermission']);
 const CONFIG_KEYS = new Set(['configId', 'value', 'signal']);
 const TITLE_KEYS = new Set(['title', 'signal']);
 const TITLE_BACKEND_KEYS = new Set(['sessionId', 'title', 'signal']);
@@ -809,6 +809,7 @@ export function createAlmaBackend(options = {}) {
           signal: promptOptions.signal,
           onUpdate: promptOptions.onUpdate,
           onNotification: promptOptions.onNotification,
+          ...(promptOptions.requestPermission !== undefined ? { requestPermission: promptOptions.requestPermission } : {}),
         });
       },
       async cancel() {

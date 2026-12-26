@@ -77,6 +77,8 @@ export async function startFakeAlma(options = {}) {
     models: options.models ?? [],
     messagesForThread: options.messagesForThread ?? null,
     branchOverrides: options.branchOverrides ?? null,
+    approvals: options.approvals ?? [],
+    onApprovalResponse: options.onApprovalResponse ?? null,
     runStatus: new Map(),
     holds: new Map(),
   };
@@ -253,6 +255,31 @@ export async function startFakeAlma(options = {}) {
     if (req.method === 'GET' && url.pathname === '/api/health') {
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify(state.health));
+      return;
+    }
+    if (req.method === 'GET' && url.pathname === '/api/handoff/tool-approvals') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(state.approvals));
+      return;
+    }
+    if (req.method === 'POST' && url.pathname === '/api/handoff/tool-approvals') {
+      const requestId = body && typeof body.requestId === 'string' ? body.requestId : '';
+      const action = body && body.response && typeof body.response.action === 'string' ? body.response.action : '';
+      if (!requestId || !action) {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Invalid approval response' }));
+        return;
+      }
+      const index = state.approvals.findIndex((item) => item && item.requestId === requestId);
+      if (index === -1) {
+        res.writeHead(409, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: false }));
+        return;
+      }
+      const [resolved] = state.approvals.splice(index, 1);
+      if (typeof state.onApprovalResponse === 'function') state.onApprovalResponse(resolved, body.response);
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
       return;
     }
     if (req.method === 'POST' && url.pathname === '/api/workspaces/resolve-path') {

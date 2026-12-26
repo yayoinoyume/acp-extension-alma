@@ -573,7 +573,7 @@ test("rich prompt blocks follow capabilities and keep mixed content order withou
     assert.equal(payload.blocks[2].data, imageData);
     assert.equal(payload.blocks[2].mimeType, "image/png");
     assert.equal(payload.blocks[3].resource.text, "embedded body");
-    assert.deepEqual(payload.promptKeys, ["blocks", "onNotification", "onUpdate", "signal", "text"]);
+    assert.deepEqual(payload.promptKeys, ["blocks", "onNotification", "onUpdate", "requestPermission", "signal", "text"]);
     const positions = ["ECHO", "[resource_link ", "[image ", "[resource ", "FINAL-TEXT"].map((token) => payload.text.indexOf(token));
     for (const position of positions) assert.ok(position >= 0);
     for (let i = 1; i < positions.length; i++) assert.ok(positions[i] > positions[i - 1]);

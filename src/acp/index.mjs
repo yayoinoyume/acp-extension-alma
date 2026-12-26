@@ -823,6 +823,55 @@ export function serveAcp(options) {
     }
   }
 
+  function approvalToolCall(request) {
+    const metadata = isPlainObject(request.metadata) ? request.metadata : {};
+    const requestId = typeof request.requestId === "string" ? request.requestId : "";
+    const toolCallId =
+      typeof metadata.toolCallId === "string" && metadata.toolCallId
+        ? metadata.toolCallId
+        : "alma-approval-" + requestId;
+    const command = typeof metadata.command === "string" && metadata.command.trim() ? metadata.command : null;
+    const title =
+      typeof request.title === "string" && request.title.trim()
+        ? request.title
+        : command || "Tool approval";
+    const rawInput = {};
+    for (const [key, value] of Object.entries(metadata)) {
+      if (value !== undefined) rawInput[key] = value;
+    }
+    if (command && !Object.prototype.hasOwnProperty.call(rawInput, "command")) rawInput.command = command;
+    return { toolCallId, title, kind: "other", status: "pending", rawInput };
+  }
+
+  async function requestToolPermission(session, active, request, turnSignal) {
+    if (active.cancelled || active.finished || active.controller.signal.aborted) return false;
+    if (!isPlainObject(request)) return false;
+    const toolCall = approvalToolCall(request);
+    const signals = [active.controller.signal];
+    if (turnSignal && typeof turnSignal.addEventListener === "function" && turnSignal !== active.controller.signal) signals.push(turnSignal);
+    const signal = signals.length === 1 ? signals[0] : AbortSignal.any(signals);
+    try {
+      const permission = await requestClient(
+        "session/request_permission",
+        {
+          sessionId: session.id,
+          toolCall,
+          options: [
+            { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
+            { optionId: "reject_once", name: "Reject once", kind: "reject_once" },
+          ],
+        },
+        { signal, timeoutMs: timeouts.permissionMs }
+      );
+      if (active.cancelled || active.finished || active.controller.signal.aborted) return false;
+      const outcome = isPlainObject(permission) ? permission.outcome : null;
+      const decision = isPlainObject(outcome) ? outcome : {};
+      return decision.outcome === "selected" && decision.optionId === "allow_once";
+    } catch {
+      return false;
+    }
+  }
+
   async function executeToolCommand(session, active, emit, tool, args) {
     const toolCallId = "tool-" + randomUUID();
     const title = "Call tool " + tool.qualifiedName;
@@ -993,6 +1042,7 @@ export function serveAcp(options) {
                 return clean ? emit(clean) : Promise.resolve();
               },
               onNotification: (method, notifyParams) => sendLodyNotification(session, method, notifyParams),
+              requestPermission: (request, turnSignal) => requestToolPermission(session, active, request, turnSignal),
             });
           } else {
             result = await session.session.prompt({ text: parsed.text, signal: controller.signal, onUpdate });

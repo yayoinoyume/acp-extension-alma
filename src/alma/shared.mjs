@@ -120,7 +120,9 @@ export async function requestJson(baseUrl, method, apiPath, body, opts) {
         const data = await response.json();
         if (data && typeof data.error === 'string') detail = sanitizeSnippet(data.error);
       } catch {}
-      throw almaError('Alma returned HTTP ' + response.status + ' for ' + method + ' ' + apiPath + (detail ? ': ' + detail : ''), 'ALMA_HTTP_ERROR');
+      const error = almaError('Alma returned HTTP ' + response.status + ' for ' + method + ' ' + apiPath + (detail ? ': ' + detail : ''), 'ALMA_HTTP_ERROR');
+      error.status = response.status;
+      throw error;
     }
     try {
       return await response.json();

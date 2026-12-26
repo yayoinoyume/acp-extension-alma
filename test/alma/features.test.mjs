@@ -26,6 +26,27 @@ const MODELS = [
   { providerId: 'prov-1', providerName: 'Provider 1', providerType: 'openai', id: 'model-c', name: 'Model C', capabilities: { reasoning: true } },
 ];
 
+const NATIVE_TOOLS = [
+  'Task',
+  'TodoWrite',
+  'EnterPlanMode',
+  'ExitPlanMode',
+  'Skill',
+  'SlashCommand',
+  'Bash',
+  'BashOutput',
+  'KillShell',
+  'Glob',
+  'Grep',
+  'Read',
+  'Edit',
+  'Write',
+  'NotebookEdit',
+  'WebFetch',
+  'WebSearch',
+  'ToolSearch',
+];
+
 const workRoot = path.resolve(process.cwd(), '.work');
 const workRootExisted = await fs.access(workRoot).then(() => true, () => false);
 
@@ -184,7 +205,9 @@ test('new session and option probe have no side effects and selected model and r
   const generate = server.frames.find((f) => f.type === 'generate_response');
   assert.equal(generate.data.model, 'prov-1:model-a');
   assert.equal(generate.data.reasoningEffort, 'medium');
-  assert.equal(generate.data.noTools, true);
+  assert.deepEqual(generate.data.tools, NATIVE_TOOLS);
+  assert.equal('noTools' in generate.data, false);
+  assert.equal('enabledMCPServerIds' in generate.data, false);
   assert.deepEqual(generate.data.userMessage, { role: 'user', parts: [{ type: 'text', text: 'hello' }] });
   assert.equal(server.threads.length, 1);
   const files = await listFiles(dir);
@@ -669,7 +692,9 @@ test('model option failures leave standard sessions working and unsupported conf
   const generate = server.frames.find((f) => f.type === 'generate_response');
   assert.equal(generate.data.model, undefined);
   assert.equal(generate.data.reasoningEffort, undefined);
-  assert.equal(generate.data.noTools, true);
+  assert.deepEqual(generate.data.tools, NATIVE_TOOLS);
+  assert.equal('noTools' in generate.data, false);
+  assert.equal('enabledMCPServerIds' in generate.data, false);
   await assert.rejects(() => backend.openSession({ action: 'new', sessionId: 'bad-init', cwd: '/work/project-a', initialConfig: { model: 'prov-1:model-a' } }), (err) => err.code === 'ALMA_INVALID_PARAMS');
   assert.equal(server.threads.length, 1);
   assert.equal(server.requests.some((r) => r.path.includes('/settings') || r.path.includes('/providers') || r.path.includes('/mcp-servers')), false);

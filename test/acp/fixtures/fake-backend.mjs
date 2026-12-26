@@ -282,6 +282,33 @@ export function createFakeBackend(options = {}) {
         for (const update of updates) await onUpdate(update);
         return { stopReason: "end_turn" };
       }
+      if (text === "APPROVAL" || text === "APPROVAL_MIN" || text === "APPROVAL_WAIT") {
+        if (typeof args.requestPermission !== "function") throw new Error("missing requestPermission callback");
+        const request =
+          text === "APPROVAL"
+            ? {
+                requestId: "req-1",
+                threadId: "thread-1",
+                title: "Allow Bash Command?",
+                message: "Run command",
+                source: "bash",
+                metadata: { toolCallId: "call-1", command: "echo hi" },
+              }
+            : text === "APPROVAL_MIN"
+              ? { requestId: "req-2", threadId: "thread-1", source: "other", metadata: {} }
+              : { requestId: "req-3", threadId: "thread-1", title: "Wait", metadata: { command: "sleep" } };
+        const decision = await args.requestPermission(request, signal);
+        if (signal && signal.aborted) return { stopReason: "cancelled" };
+        await onUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "APPROVAL:" + String(decision) } });
+        return { stopReason: "end_turn" };
+      }
+      if (text === "TOOL_EVENTS") {
+        await onUpdate({ sessionUpdate: "tool_call", toolCallId: "call-9", title: "Bash", name: "Bash", kind: "other", status: "pending", rawInput: { command: "" } });
+        await onUpdate({ sessionUpdate: "tool_call_update", toolCallId: "call-9", rawInput: { command: "ls -la" } });
+        await onUpdate({ sessionUpdate: "tool_call_update", toolCallId: "call-9", status: "in_progress" });
+        await onUpdate({ sessionUpdate: "tool_call_update", toolCallId: "call-9", status: "completed", content: [{ type: "content", content: { type: "text", text: "{\"exitCode\":0}" } }] });
+        return { stopReason: "end_turn" };
+      }
       if (text === "ERR_BUSY") throw almaError("busy", "ALMA_BUSY");
       if (text === "ERR_ABORTED") throw almaError("aborted", "ALMA_ABORTED");
       if (text === "ERR_CLOSED") throw almaError("closed", "ALMA_SESSION_CLOSED");
