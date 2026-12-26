@@ -14,6 +14,8 @@ import {
   isToolPart,
   toolNameOf,
   makeTitle,
+  stripInjectedPrompt,
+  isSubagentToolName,
   mapAlmaGoalSnapshot,
 } from './shared.mjs';
 
@@ -58,6 +60,9 @@ const QUESTION_WS_RECONNECT_MAX = 2;
 const QUESTION_WS_RECONNECT_DELAY_MS = 100;
 const QUESTION_POLL_MS = 500;
 const QUESTION_POST_MAX_ATTEMPTS = 3;
+const STEER_CONFIRM_MS = 1500;
+const REGENERATE_TITLE_TIMEOUT_MS = 30000;
+const REGENERATE_TITLE_ATTEMPTS = 2;
 
 export async function probeAlma(options = {}) {
   const baseUrl = resolveEndpoint(options);
@@ -94,6 +99,9 @@ export function createAlmaSession(options = {}) {
   }
   if (options.getTurnOptions !== undefined && typeof options.getTurnOptions !== 'function') {
     throw almaError('getTurnOptions must be a function', 'ALMA_INVALID_ARGUMENT');
+  }
+  if (options.getPermissionMode !== undefined && typeof options.getPermissionMode !== 'function') {
+    throw almaError('getPermissionMode must be a function', 'ALMA_INVALID_ARGUMENT');
   }
   if (options.ensureRecord !== undefined && typeof options.ensureRecord !== 'function') {
     throw almaError('ensureRecord must be a function', 'ALMA_INVALID_ARGUMENT');
@@ -190,6 +198,10 @@ export function createAlmaSession(options = {}) {
       const result = eventSink.notification(method, params);
       if (result && typeof result.catch === 'function') result.catch(() => {});
     } catch {}
+  }
+
+  function activePermissionMode() {
+    return options.getPermissionMode && options.getPermissionMode() === 'auto' ? 'auto' : 'ask';
   }
 
   function hasPendingApprovals() {
@@ -399,10 +411,6 @@ export function createAlmaSession(options = {}) {
     return [{ type: 'content', content: { type: 'text', text } }];
   }
 
-  function isSubagentToolName(name) {
-    return name === 'Task' || name === 'Agent';
-  }
-
   function mapSubagentTaskStatus(status, output, errorText) {
     if (typeof status === 'string') {
       const value = status.toLowerCase();
@@ -439,6 +447,7 @@ export function createAlmaSession(options = {}) {
     else if (out && typeof out.description === 'string' && out.description) meta.description = out.description;
     if (out && typeof out.result === 'string' && out.result) meta.summary = sanitizeSnippet(out.result, 200);
     if (out && typeof out.error === 'string' && out.error) meta.error = sanitizeSnippet(out.error, 200);
+    else if (typeof errorText === 'string' && errorText) meta.error = sanitizeSnippet(errorText, 200);
     return meta;
   }
 
@@ -507,6 +516,10 @@ export function createAlmaSession(options = {}) {
     return record;
   }
 
+  function toolPartInput(part) {
+    return part.input !== undefined ? part.input : part.rawInput;
+  }
+
   function syncToolPart(turn, messageId, partIndex, part) {
     const state = messageState(turn, messageId);
     let toolCallId = typeof part.toolCallId === 'string' && part.toolCallId ? part.toolCallId : null;
@@ -516,12 +529,14 @@ export function createAlmaSession(options = {}) {
     const status = mapToolStatus(part.state);
     const record = state.toolCalls.get(toolCallId);
     if (!record) {
-      const created = createToolRecord(turn, toolCallId, name, status, part.input, part.output, part.errorText, part.input !== undefined);
+      const partInput = toolPartInput(part);
+      const created = createToolRecord(turn, toolCallId, name, status, partInput, part.output, part.errorText, partInput !== undefined);
       state.toolCalls.set(toolCallId, created);
       return;
     }
     const patch = { status };
-    if (part.input !== undefined) patch.input = part.input;
+    const partInput = toolPartInput(part);
+    if (partInput !== undefined) patch.input = partInput;
     if (Object.prototype.hasOwnProperty.call(part, 'output')) patch.output = part.output;
     if (Object.prototype.hasOwnProperty.call(part, 'errorText')) patch.errorText = part.errorText;
     applyToolRecord(turn, toolCallId, record, patch);
@@ -703,7 +718,16 @@ export function createAlmaSession(options = {}) {
 
   async function resolveApproval(turn, state) {
     let allowed = false;
-    if (!approvalAborted(turn)) {
+    if (activePermissionMode() === 'auto') {
+      allowed = true;
+      const metadata = state.item.metadata && typeof state.item.metadata === 'object' ? state.item.metadata : {};
+      const toolCallId = typeof metadata.toolCallId === 'string' && metadata.toolCallId ? metadata.toolCallId : 'alma-approval-' + state.item.requestId;
+      const command = typeof metadata.command === 'string' && metadata.command ? metadata.command : null;
+      const title = typeof state.item.title === 'string' && state.item.title.trim() ? state.item.title.trim() : command || 'Tool approval';
+      const text = '已按 auto 策略自动允许' + (command ? ': ' + command : '');
+      pushUpdate(turn, { sessionUpdate: 'tool_call', toolCallId, title, status: 'pending', rawInput: metadata });
+      pushUpdate(turn, { sessionUpdate: 'tool_call_update', toolCallId, status: 'completed', content: toolContentBlocks(text) });
+    } else if (!approvalAborted(turn)) {
       try {
         const pending = turn.requestPermission(state.item, turn.approvalAbort.signal);
         allowed = await raceApproval(pending, turn.approvalAbort.signal);
@@ -1120,7 +1144,15 @@ export function createAlmaSession(options = {}) {
       return;
     }
     if (candidate.kind === 'error') {
-      const message = candidate.data && typeof candidate.data.error === 'string' ? sanitizeSnippet(candidate.data.error, 300) : 'unknown error';
+      const rawError = candidate.data && typeof candidate.data.error === 'string' ? candidate.data.error : '';
+      const endReason = candidate.data && typeof candidate.data.turnEndReason === 'string' ? candidate.data.turnEndReason.toLowerCase() : '';
+      // Alma reports its own stop as generation_error; only a real failure may reach ACP as an error.
+      if (/generation stopped/i.test(rawError) || endReason === 'stopped') {
+        turn.confirmedEnd = true;
+        finishTurn(turn, { stopReason: 'cancelled' });
+        return;
+      }
+      const message = rawError ? sanitizeSnippet(rawError, 300) : 'unknown error';
       turn.confirmedEnd = true;
       finishTurn(turn, null, almaError('Alma turn failed: ' + message, 'ALMA_TURN_ERROR'));
       return;
@@ -1381,6 +1413,29 @@ export function createAlmaSession(options = {}) {
     emitCompactionUpdate(compactionFailedUpdate(live, reason), true);
   }
 
+  async function regenerateTitleIfTemporary(turn) {
+    const temporaryTitle = turn.temporaryTitle;
+    if (!threadId || !temporaryTitle || turn.titleAttempted || !turn.titleInjected) return;
+    if (lastTitle !== temporaryTitle) return;
+    turn.titleAttempted = true;
+    const regeneratePath = '/api/threads/' + encodeURIComponent(threadId) + '/regenerate-title';
+    let regenerated = false;
+    for (let attempt = 0; attempt < REGENERATE_TITLE_ATTEMPTS && !regenerated; attempt += 1) {
+      try {
+        await requestJson(baseUrl, 'POST', regeneratePath, {}, { timeoutMs: REGENERATE_TITLE_TIMEOUT_MS });
+        regenerated = true;
+      } catch {}
+    }
+    if (!regenerated) return;
+    try {
+      const thread = await requestJson(baseUrl, 'GET', '/api/threads/' + encodeURIComponent(threadId), undefined, { timeoutMs: timeouts.requestMs });
+      const title = thread && typeof thread.title === 'string' ? thread.title.trim() : '';
+      if (!title || title === lastTitle) return;
+      lastTitle = title;
+      pushUpdate(turn, { sessionUpdate: 'session_info_update', title, _meta: { lody: { titleSource: 'generated' } } });
+    } catch {}
+  }
+
   function finishTurn(turn, result, error) {
     if (turn.settled) return;
     turn.settled = true;
@@ -1407,6 +1462,7 @@ export function createAlmaSession(options = {}) {
     closeQuestionSocket(turn);
     declinePendingQuestions(turn);
     turn.approvals.clear();
+    if (turn.steerWait) turn.steerWait.finish(false);
     turn.cleanupSignals();
     try {
       turn.abort.abort();
@@ -1437,6 +1493,9 @@ export function createAlmaSession(options = {}) {
         turn.resolve(result || { stopReason: 'end_turn' });
       }
       turn.resolveDone();
+      if (!error && result && result.stopReason === 'end_turn' && turn.sent && !turn.goalAdopt) {
+        regenerateTitleIfTemporary(turn).catch(() => {});
+      }
     })();
   }
 
@@ -1719,6 +1778,10 @@ export function createAlmaSession(options = {}) {
     }
     if (type === 'message_added') {
       if (!data || data.threadId !== threadId) return;
+      if (data.message && data.message.role === 'user' && turn.steerWait) {
+        const echo = Array.isArray(data.message.parts) ? data.message.parts.map((part) => (part && part.type === 'text' && typeof part.text === 'string' ? part.text : '')).join('') : '';
+        if (echo.includes(turn.steerWait.text)) turn.steerWait.finish(true);
+      }
       if (data.parentToolCallId) return;
       if (!data.message || data.message.role !== 'assistant') return;
       if (typeof data.id !== 'string' || !data.id) return;
@@ -1852,7 +1915,10 @@ export function createAlmaSession(options = {}) {
     const model = turnOptions && typeof turnOptions.model === 'string' && turnOptions.model ? turnOptions.model : null;
     const reasoningEffort = turnOptions && typeof turnOptions.reasoningEffort === 'string' && turnOptions.reasoningEffort ? turnOptions.reasoningEffort : null;
     if (!threadId) {
-      const desiredTitle = pendingTitle || makeTitle(turn.titleText || '');
+      const autoTitle = !pendingTitle;
+      const rawTitleText = turn.titleText || '';
+      const strippedTitleText = stripInjectedPrompt(rawTitleText);
+      const desiredTitle = pendingTitle || makeTitle(strippedTitleText);
       const thread = await requestJson(
         baseUrl,
         'POST',
@@ -1870,6 +1936,10 @@ export function createAlmaSession(options = {}) {
       }
       threadId = thread.id;
       if (typeof thread.title === 'string') lastTitle = thread.title;
+      if (autoTitle) {
+        turn.temporaryTitle = desiredTitle;
+        turn.titleInjected = strippedTitleText !== rawTitleText.trim();
+      }
       if (pendingTitle && pendingTitle !== thread.title) {
         const updated = await requestJson(
           baseUrl,
@@ -1976,6 +2046,10 @@ export function createAlmaSession(options = {}) {
       cancelRequested: false,
       sent: false,
       confirmedEnd: false,
+      temporaryTitle: null,
+      titleInjected: false,
+      titleAttempted: false,
+      steerWait: null,
       terminalCheck: false,
       pendingTerminal: null,
       sawStart: false,
@@ -2296,12 +2370,34 @@ export function createAlmaSession(options = {}) {
     return result;
   }
 
+  function waitForSteerEcho(turn, text, timeoutMs) {
+    return new Promise((resolve) => {
+      const finish = (ok) => {
+        if (!turn.steerWait || turn.steerWait.finish !== finish) return;
+        turn.steerWait = null;
+        clearTimeout(timer);
+        resolve(ok);
+      };
+      const timer = setTimeout(() => finish(false), timeoutMs);
+      turn.steerWait = { text, finish };
+    });
+  }
+
   async function steer(args = {}) {
     if (closed) throw almaError('Alma session is closed', 'ALMA_SESSION_CLOSED');
     if (!threadId) return { outcome: 'failed' };
-    if (!activeTurn) return { outcome: 'failed' };
+    const turn = activeTurn;
+    if (!turn) return { outcome: 'failed' };
     const text = args && typeof args.text === 'string' ? args.text : '';
     if (!text.trim()) throw almaError('steer text must be non-empty', 'ALMA_INVALID_PARAMS');
+    const ws = turn.ws;
+    if (ws && ws.readyState === 1) {
+      try {
+        const echo = waitForSteerEcho(turn, text, STEER_CONFIRM_MS);
+        ws.send(JSON.stringify({ type: 'steer_generation', data: { threadId, userMessage: { role: 'user', parts: [{ type: 'text', text }] } } }));
+        if (await echo) return { outcome: 'injected' };
+      } catch {}
+    }
     try {
       const result = await requestJson(
         baseUrl,

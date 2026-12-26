@@ -184,7 +184,7 @@ test('new session and option probe have no side effects and selected model and r
   const dir = await makeStateDir(t);
   const backend = createAlmaBackend({ baseUrl: server.url, stateDir: dir });
   const probe = await backend.openSession({ action: 'new', sessionId: 'probe-1', cwd: '/work/project-a' });
-  assert.equal(probe.configOptions.length, 2);
+  assert.equal(probe.configOptions.length, 3);
   const modelOpt = probe.configOptions[0];
   assert.equal(modelOpt.id, 'model');
   assert.equal(modelOpt.type, 'select');
@@ -195,6 +195,12 @@ test('new session and option probe have no side effects and selected model and r
   assert.equal(probeEffort.id, 'reasoning_effort');
   assert.equal(probeEffort.currentValue, 'low');
   assert.deepEqual(probeEffort.options.map((o) => o.value), ['low', 'medium', 'high']);
+  const probePermission = probe.configOptions[2];
+  assert.equal(probePermission.id, 'permission_mode');
+  assert.equal(probePermission.type, 'select');
+  assert.equal(probePermission.category, 'mode');
+  assert.equal(probePermission.currentValue, 'ask');
+  assert.deepEqual(probePermission.options.map((o) => o.value), ['ask', 'auto']);
   assert.equal(probe.replay, undefined);
   await probe.close();
   assert.deepEqual(await listFiles(dir), []);

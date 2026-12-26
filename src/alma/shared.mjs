@@ -291,6 +291,18 @@ export function makeTitle(text) {
   return line ? line.slice(0, 50) : 'ACP session';
 }
 
+export function stripInjectedPrompt(text) {
+  let value = typeof text === 'string' ? text : '';
+  const marker = value.indexOf('Use the available Lody MCP tools');
+  if (marker >= 0) value = value.slice(0, marker);
+  value = value.replace(/^\[Lody\] This message was sent by another agent[^\n]*\n/, '');
+  return value.replace(/^Source Session:[^\n]*\n/, '').trim();
+}
+
+export function isSubagentToolName(name) {
+  return name === 'Task' || name === 'Agent';
+}
+
 export function toEpochSeconds(value) {
   if (typeof value === 'number' && Number.isFinite(value) && value >= 0) return Math.floor(value >= 1e11 ? value / 1000 : value);
   if (typeof value === 'string' && value.trim()) {

@@ -132,9 +132,15 @@ Lody 的自定义 ACP 命令按 POSIX 风格分词后直接启动 argv，不经�
   partIndex 或 toolCallId 关联），tool_output_set 更新状态与输出；completed/failed
   的 tool_call_update 带 output 或 errorText 文本（对象转 JSON 文本）；同一
   toolCallId 不重复发 tool_call，只按变化发 tool_call_update。
+- 子代理 Task 的 tool_call / tool_call_update 额外带 _meta.lody.task（version/taskId/kind/status）；
+  state=output-error 的 Task 最终 status=failed，并带 error 摘要（取 errorText）、
+  有 rawInput.description 时带 description。session/load 回放历史工具时同样生成
+  _meta.lody.task，失败的 Task 不会回放成 pending。
 - 取消后不再向客户端输出迟到的更新（压缩收尾帧例外，仍会发出终态）；取消后可继续发送下一轮。
   ACP session/cancel 只取消本次 prompt，不会停止 Alma 后台的目标回合；要真正停止目标请用
   _lody/session/goal 的 pause 或 clear（见第七节目标）。
+- generation_error 里只有 "Generation stopped"（或 turnEndReason=stopped）视为 Alma 内部停止：
+  按 cancelled 结束，不报 ALMA_TURN_ERROR；其余错误仍按失败上报，避免宿主自动注入 Continue。
 - 连接中断、Alma 错误帧、超时和异常退出会给出脱敏错误并清理资源，不停止 Alma。
 - stdin EOF 或 SIGINT/SIGTERM 时关闭本适配器打开的会话、WebSocket 和 MCP 子进程。
 
@@ -153,6 +159,14 @@ Lody 的自定义 ACP 命令按 POSIX 风格分词后直接启动 argv，不经�
 - session/set_title：活动会话走 session.setTitle；未打开或已关闭的列表项走
   backend.setTitle，经私有索引校验端点、记录、线程、工作区和路径归属后，
   用 PUT /api/threads/<threadId> 修改标题；无效记录不会创建隐藏工作区。
+- 临时标题与自动重命名：建线程的 title 只取用户原始文本——先剥掉
+  "[Lody] This message was sent by another agent" 前缀行，再截掉
+  "Use the available Lody MCP tools" 起的注入段，仍为空则用 "ACP session"。
+  若首条 prompt 带过这类注入，且回合正常结束（generation_completed + end_turn）后
+  标题仍是这个临时值，适配器会尝试 POST /api/threads/<id>/regenerate-title（30 秒超时，
+  最多 2 次）；成功才读回 GET /api/threads/<id> 并推 session_info_update
+  （_meta.lody.titleSource = "generated"）。失败静默，不影响回合结果；
+  Alma 该端点报 "No title came back; check the tool model in Settings" 时也只是静默跳过。
 - 归档：启用私有状态目录时同时宣告 _meta.lody.sessionArchive = { version: 1, mode: "native" }
   与 sessionCapabilities.archive，标准 ACP 的 session/archive / session/unarchive 与 Lody 的
   _lody/session/archive / unarchive 走同一实现（没有其他别名）：
@@ -208,10 +222,17 @@ Lody 的自定义 ACP 命令按 POSIX 风格分词后直接启动 argv，不经�
   会话打开后还会随活动轮询比对 Alma 的 goal 变化。
 - 引导（steering）：宣告 _meta.lody.steering = { version: 1, transport: "request",
   upstreamTurn: "same", configPolicy: "active" }。_lody/session/steer { sessionId, prompt, steerId }
-  只取 text 块按换行拼接，在本会话有活动回合时 POST /api/threads/<id>/send { text }；
-  Alma 返回 steered:true → { outcome: "injected" }，响应之后推送
-  _lody/session/steer_applied { sessionId, steerId }；其余（含 409 busy）→ { outcome: "failed" }，
-  不抛错。没有活动回合时直接 failed，不发请求。空 prompt 或非法参数返回 -32602。
+  只取 text 块按换行拼接，在本会话有活动回合时优先走 /ws/threads 发送 Alma 的
+  { type: "steer_generation", data: { threadId, userMessage: { role: "user", parts } } }；
+  Alma 会把该文本作为 user 消息回放到会话里，只有 1.5 秒内收到这条回放
+  （message_added、role=user、文本与发送内容一致）才算 { outcome: "injected" }。
+  未收到回放或 WS 不可用时回退到 POST /api/threads/<id>/send { text }，按
+  steered:true 判 injected；其余（含 409 busy）→ { outcome: "failed" }。
+  响应之后推送 _lody/session/steer_applied { sessionId, steerId }；失败不抛错，也不把回合
+  判成 error。没有活动回合时直接 failed，不发请求。空 prompt 或非法参数返回 -32602。
+  实测（2026-12-26，线程 my4g4sipc1jdh9js5e3）：只有带 userMessage 的 steer_generation
+  才被 Alma 接受并回放；只带 text 的帧 Alma 只记一行 "steer synced with Node: 0 queue(s)"，
+  模型收不到。
 - 会话活动（sessionActivity）：宣告 _meta.lody.sessionActivity = { version: 1 }，推送
   _lody/session/activity_update { version: 1, sessionId, state, backgroundTaskCount }。
   会话打开后每 1 秒轮询 GET run-status（连续 3 次失败后退避到 5 秒，成功一次立即恢复 1 秒，
@@ -277,6 +298,11 @@ Lody 的自定义 ACP 命令按 POSIX 风格分词后直接启动 argv，不经�
   session/new|load|resume|fork 返回的 configOptions 里 model.currentValue 一定是真实模型
   （providerId:modelName），不会为空（GET /api/models 不可用时整个 configOptions 为空）；该模型支持推理档位时 reasoning_effort 同时存在，
   currentValue 取默认档（该模型第一个可用档），选项列表即该模型的 reasoningLevels。
+  permission_mode 是第三个、始终存在的 configOptions 项（category=mode、type=select）：
+  ask（默认，每次审批都问 ACP 客户端）/ auto（收到 Alma 审批请求后不向客户端发
+  session/request_permission，直接回 allow_once，并推一条 status=completed 的
+  tool_call_update 说明「已按 auto 策略自动允许」）。它只改适配器行为，不写 Alma。
+  切换走 session/set_config_option，下一次审批立即生效，不发任何 Alma 请求。
   取值优先级：_meta.lody.sessionConfig.modelId → configOptionValues 的 model（configOptionValues
   里的 thinking 视为 reasoning_effort 的别名）→ 已有会话/线程状态 → GET /api/models 的第一个模型。
   modelId 或 model 不在 Alma 模型列表里时按未指定处理，回落到默认模型；thinking 档位在当前模型

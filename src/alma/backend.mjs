@@ -10,6 +10,7 @@ import {
   mapToolStatus,
   isToolPart,
   toolNameOf,
+  isSubagentToolName,
   toEpochSeconds,
   sanitizeSnippet,
 } from './shared.mjs';
@@ -351,6 +352,18 @@ function buildConfigOptions(catalog, state) {
       options: levelOptions,
     });
   }
+  options.push({
+    id: 'permission_mode',
+    name: 'Permission mode',
+    description: 'Ask every time or allow Alma tool approvals automatically',
+    category: 'mode',
+    type: 'select',
+    currentValue: state.permissionMode === 'auto' ? 'auto' : 'ask',
+    options: [
+      { value: 'ask', name: 'Ask every time' },
+      { value: 'auto', name: 'Allow automatically' },
+    ],
+  });
   return options;
 }
 
@@ -393,7 +406,7 @@ function applyInitialConfig(catalog, state, initialConfig) {
 }
 
 function buildSessionState(catalog, threadRow) {
-  const state = { model: null, reasoningEffort: null };
+  const state = { model: null, reasoningEffort: null, permissionMode: 'ask' };
   if (catalog && threadRow && typeof threadRow.model === 'string' && catalog.byValue.has(threadRow.model)) {
     state.model = threadRow.model;
     const model = catalog.byValue.get(threadRow.model);
@@ -580,8 +593,17 @@ function buildReplay(thread, messages) {
         } else if (isToolPart(part)) {
           const toolCallId = typeof part.toolCallId === 'string' && part.toolCallId ? part.toolCallId : id + ':' + index;
           const name = toolNameOf(part);
-          const update = { sessionUpdate: 'tool_call', toolCallId, title: name, name, status: mapToolStatus(part.state) };
-          if (part.input !== undefined) update.rawInput = part.input;
+          const input = part.input !== undefined ? part.input : part.rawInput;
+          const status = mapToolStatus(part.state);
+          const update = { sessionUpdate: 'tool_call', toolCallId, title: name, name, status };
+          if (input !== undefined) update.rawInput = input;
+          if (isSubagentToolName(name)) {
+            const task = { version: 1, taskId: toolCallId, kind: 'subagent', status };
+            const description = input && typeof input === 'object' ? input.description : undefined;
+            if (typeof description === 'string' && description) task.description = sanitizeSnippet(description, 200);
+            if (typeof part.errorText === 'string' && part.errorText) task.error = sanitizeSnippet(part.errorText, 200);
+            update._meta = { lody: { task } };
+          }
           updates.push(update);
         }
       }
@@ -901,6 +923,8 @@ export function createAlmaBackend(options = {}) {
           normalizeSelection(catalog, state);
         } else if (configOptions.configId === 'reasoning_effort') {
           state.reasoningEffort = configOptions.value === '' ? null : configOptions.value;
+        } else if (configOptions.configId === 'permission_mode') {
+          state.permissionMode = configOptions.value === 'auto' ? 'auto' : 'ask';
         }
         return { configOptions: buildConfigOptions(catalog, state) };
       },
@@ -950,6 +974,7 @@ export function createAlmaBackend(options = {}) {
         const selection = resolveSelection(catalog, state);
         return { model: selection.model, reasoningEffort: selection.reasoningEffort };
       },
+      getPermissionMode: () => state.permissionMode,
       ...(stateDir && action === 'new'
         ? {
             ensureRecord: async (info) => {
@@ -1272,7 +1297,7 @@ export function createAlmaBackend(options = {}) {
       return { configOptions: buildConfigOptions(catalog, state) };
     }
     const catalog = await fetchModelCatalog(baseUrl, timeouts, signal);
-    const state = { model: null, reasoningEffort: null };
+    const state = { model: null, reasoningEffort: null, permissionMode: 'ask' };
     return { configOptions: buildConfigOptions(catalog, state) };
   }
 
