@@ -85,14 +85,26 @@ test("v2 probe downgrades to v1 and probe-only session has no persistent side ef
   assert.equal(init.agentCapabilities.loadSession, true);
   assert.deepEqual(init.agentCapabilities.promptCapabilities, { image: true, audio: false, embeddedContext: true });
   assert.deepEqual(init.agentCapabilities.mcpCapabilities, { http: false, sse: false });
-  for (const key of ["close", "list", "resume", "fork", "title"]) {
+  for (const key of ["close", "list", "resume", "fork", "title", "delete", "status", "options"]) {
     assert.notEqual(init.agentCapabilities.sessionCapabilities[key], undefined, "missing session capability " + key);
   }
   assert.deepEqual(init.agentCapabilities._meta.lody.usage, { version: 1 });
   assert.deepEqual(init.agentCapabilities._meta.lody.sessionTitle, { version: 1 });
   assert.deepEqual(init.agentCapabilities._meta.lody.subagentEvents, { version: 1 });
   assert.deepEqual(init.agentCapabilities._meta.lody.forkAtTurn, { version: 1 });
-  assert.deepEqual(init.agentCapabilities._meta.lody.sessionArchive, { version: 1, mode: "title-marker" });
+  assert.deepEqual(init.agentCapabilities._meta.lody.sessionArchive, { version: 1, mode: "native" });
+  assert.deepEqual(init.agentCapabilities._meta.lody.goal, {
+    version: 1,
+    actions: ["set", "pause", "resume", "clear"],
+    controlActions: ["pause", "clear"],
+    promptActions: ["set", "resume"],
+  });
+  assert.deepEqual(init.agentCapabilities._meta.lody.steering, { version: 1, transport: "request", upstreamTurn: "same", configPolicy: "active" });
+  assert.deepEqual(init.agentCapabilities._meta.lody.subagents, { version: 1, lifecycle: true, list: true, cancel: true, output: true });
+  assert.deepEqual(init.agentCapabilities._meta.lody.compaction, { version: 1 });
+  assert.deepEqual(init.agentCapabilities._meta.lody.sessionHistory, { version: 1 });
+  assert.deepEqual(init.agentCapabilities._meta.lody.sessionActivity, { version: 1 });
+  assert.deepEqual(init.agentCapabilities._meta.lody.worktreeProject, { version: 1 });
   assert.equal(server.requests.length, 0);
   const session = await client.request("session/new", { cwd, mcpServers: [] });
   assert.equal(typeof session.sessionId, "string");
@@ -766,7 +778,7 @@ test("fork uses a proven assistant message id and rejects unknown positioning wi
   assert.equal((await fs.readdir(stateDir)).length, 3);
 });
 
-test("archive marks only the owned title, never the Alma status, and rejects active sessions", async (t) => {
+test("archive uses native gtdStatus metadata, is idempotent, and rejects active or unknown sessions", async (t) => {
   const work = await makeWorkDir(t, "int-archive-");
   const stateDir = path.join(work, "state");
   const cwd = path.join(work, "cwd");
@@ -781,7 +793,10 @@ test("archive marks only the owned title, never the Alma status, and rejects act
   const client = spawnAlmaAcp({ cwd, env: isolatedEnv(work), args: ["--port", String(server.port), "--state-dir", stateDir] });
   t.after(() => client.dispose());
   const init = await initialize(client, 2);
-  assert.deepEqual(init.agentCapabilities._meta.lody.sessionArchive, { version: 1, mode: "title-marker" });
+  assert.deepEqual(init.agentCapabilities._meta.lody.sessionArchive, { version: 1, mode: "native" });
+  assert.notEqual(init.agentCapabilities.sessionCapabilities.delete, undefined);
+  assert.notEqual(init.agentCapabilities.sessionCapabilities.status, undefined);
+  assert.notEqual(init.agentCapabilities.sessionCapabilities.options, undefined);
   const session1 = await client.request("session/new", { cwd, mcpServers: [] });
   const session2 = await client.request("session/new", { cwd, mcpServers: [] });
   await client.request("session/prompt", { sessionId: session1.sessionId, prompt: [{ type: "text", text: "seed1" }] }, { timeoutMs: 10000 });
@@ -790,12 +805,8 @@ test("archive marks only the owned title, never the Alma status, and rejects act
   const thread2 = "thread-2";
   const parent = server.threads.find((item) => item.id === thread1);
   const workspaceId = parent.workspaceId;
-  assert.equal(parent.metadata.leadParentId, undefined);
-  assert.equal(parent.metadata.gtdStatus, undefined);
   const originalTitle = parent.title;
   const child = server.seedThread({ id: "lead-child", workspaceId, title: "lead child", metadata: { leadParentId: thread1, gtdStatus: "todo" } });
-  const childBefore = JSON.stringify(child.metadata);
-  const marker = " [alma-acp:" + crypto.createHash("sha256").update(session1.sessionId).digest("hex").slice(0, 8) + "]";
   const putsFor = (id) => server.requests.filter((r) => r.method === "PUT" && r.path === "/api/threads/" + id);
 
   await assert.rejects(
@@ -812,15 +823,15 @@ test("archive marks only the owned title, never the Alma status, and rejects act
   assert.deepEqual(await client.request("_lody/session/archive", { sessionId: session1.sessionId }), {});
   const archivePuts = putsFor(thread1);
   assert.equal(archivePuts.length, 1);
-  assert.deepEqual(archivePuts[0].body, { title: originalTitle + marker });
-  assert.equal(parent.title, originalTitle + marker);
-  assert.equal(parent.metadata.gtdStatus, undefined);
-  assert.equal(JSON.stringify(child.metadata), childBefore);
-  assert.equal(server.requests.some((r) => r.method === "PUT" && r.body && typeof r.body.metadata === "object" && r.body.metadata !== null && "gtdStatus" in r.body.metadata), false);
-  assert.equal(server.requests.some((r) => r.path.includes(child.id)), false);
+  assert.deepEqual(archivePuts[0].body, { metadata: { gtdStatus: "archived" } });
+  assert.equal(parent.title, originalTitle);
+  assert.equal(parent.metadata.gtdStatus, "archived");
+  assert.equal(child.metadata.gtdStatus, "archived");
+  assert.equal(child.metadata.leadStatusCascade.to, "archived");
   assert.equal(server.requests.some((r) => r.method === "DELETE"), false);
   assert.equal(putsFor(thread2).length, 0);
   assert.equal(server.threads.find((item) => item.id === thread2).metadata.gtdStatus, undefined);
+  await client.request("session/close", { sessionId: session2.sessionId });
 
   assert.deepEqual(await client.request("_lody/session/archive", { sessionId: session1.sessionId }), {});
   assert.equal(putsFor(thread1).length, 1);
@@ -829,12 +840,14 @@ test("archive marks only the owned title, never the Alma status, and rejects act
   t.after(() => client2.dispose());
   await initialize(client2, 2);
   const listed = await client2.request("session/list", { cwd });
-  assert.equal(listed.sessions.find((item) => item.sessionId === session1.sessionId).title, originalTitle + marker);
+  assert.equal(listed.sessions.find((item) => item.sessionId === session1.sessionId).title, originalTitle);
   assert.deepEqual(await client2.request("_lody/session/unarchive", { sessionId: session1.sessionId }), {});
   assert.equal(putsFor(thread1).length, 2);
+  assert.deepEqual(putsFor(thread1)[1].body, { metadata: { gtdStatus: "inbox" } });
   assert.equal(parent.title, originalTitle);
-  assert.equal(parent.metadata.gtdStatus, undefined);
-  assert.equal(JSON.stringify(child.metadata), childBefore);
+  assert.equal(parent.metadata.gtdStatus, "inbox");
+  assert.equal(child.metadata.gtdStatus, "inbox");
+  assert.equal(child.metadata.leadStatusCascade.to, "inbox");
   assert.deepEqual(await client2.request("_lody/session/unarchive", { sessionId: session1.sessionId }), {});
   assert.equal(putsFor(thread1).length, 2);
 
@@ -843,8 +856,9 @@ test("archive marks only the owned title, never the Alma status, and rejects act
   parent.title = "User Renamed";
   parent.metadata = { ...parent.metadata, titleByUser: true };
   assert.deepEqual(await client2.request("_lody/session/unarchive", { sessionId: session1.sessionId }), {});
-  assert.equal(putsFor(thread1).length, 3);
+  assert.equal(putsFor(thread1).length, 4);
   assert.equal(parent.title, "User Renamed");
+  assert.equal(parent.metadata.gtdStatus, "inbox");
 
   const beforeUnknown = server.requests.length;
   await assert.rejects(
@@ -873,27 +887,16 @@ test("archive marks only the owned title, never the Alma status, and rejects act
   assert.equal(server.requests.length, beforeForeign);
   assert.equal(putsFor(thread2).length, 0);
 
-  const blank = server.seedThread({ id: "blank-title-thread", workspaceId, title: "   " });
+  const missingThread = server.seedThread({ id: "missing-thread", workspaceId, title: "missing" });
+  server.threads.splice(server.threads.indexOf(missingThread), 1);
   await fs.writeFile(
-    path.join(stateDir, recordName("blank-title")),
-    JSON.stringify({ version: 1, sessionId: "blank-title", endpoint: server.url, cwd, workspaceId, workspacePath: cwd, threadId: blank.id })
+    path.join(stateDir, recordName("missing-archive")),
+    JSON.stringify({ version: 1, sessionId: "missing-archive", endpoint: server.url, cwd, workspaceId, workspacePath: cwd, threadId: "missing-thread" })
   );
   await assert.rejects(
-    () => client2.request("_lody/session/archive", { sessionId: "blank-title" }),
-    (err) => err.rpcError && err.rpcError.code === -32603
+    () => client2.request("_lody/session/archive", { sessionId: "missing-archive" }),
+    (err) => err.rpcError && err.rpcError.code === -32002
   );
-  assert.equal(putsFor(blank.id).length, 0);
-
-  const longTitle = server.seedThread({ id: "long-title-thread", workspaceId, title: "z".repeat(490) });
-  await fs.writeFile(
-    path.join(stateDir, recordName("long-title")),
-    JSON.stringify({ version: 1, sessionId: "long-title", endpoint: server.url, cwd, workspaceId, workspacePath: cwd, threadId: longTitle.id })
-  );
-  await assert.rejects(
-    () => client2.request("_lody/session/archive", { sessionId: "long-title" }),
-    (err) => err.rpcError && err.rpcError.code === -32602 && /too long/i.test(err.rpcError.message)
-  );
-  assert.equal(putsFor(longTitle.id).length, 0);
 
   server.state.failures["PUT /api/threads/" + thread1] = { status: 200, error: "noop" };
   await assert.rejects(
@@ -902,8 +905,8 @@ test("archive marks only the owned title, never the Alma status, and rejects act
   );
   delete server.state.failures["PUT /api/threads/" + thread1];
   assert.equal(parent.title, "User Renamed");
-  assert.equal(parent.metadata.gtdStatus, undefined);
-  assert.equal(JSON.stringify(child.metadata), childBefore);
+  assert.equal(parent.metadata.gtdStatus, "inbox");
+
   await client.request("session/close", { sessionId: session1.sessionId });
   const resumed = await client.request("session/resume", { sessionId: session1.sessionId, cwd, mcpServers: [] }, { timeoutMs: 10000 });
   assert.equal(typeof resumed.sessionId, "undefined");

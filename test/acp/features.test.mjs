@@ -150,7 +150,7 @@ test("v2 probe negotiates v1 with intersected capabilities and no session side e
       loadSession: true,
       promptCapabilities: { image: true, audio: false, embeddedContext: true },
       mcpCapabilities: { http: false, sse: false },
-      sessionCapabilities: { close: {}, list: {}, resume: {}, fork: {}, archive: {}, title: {} },
+      sessionCapabilities: { close: {}, list: {}, resume: {}, fork: {}, archive: {}, title: {}, delete: {}, status: {}, options: {} },
       _meta: {
         lody: {
           promptSuggestions: { version: 1 },
@@ -161,6 +161,13 @@ test("v2 probe negotiates v1 with intersected capabilities and no session side e
           sessionActivity: { version: 1 },
           sessionArchive: { version: 1, mode: "native" },
           rateLimits: { version: 1 },
+          goal: { version: 1, actions: ["set", "pause", "resume", "clear"] },
+          steering: { version: 1, transport: "request", upstreamTurn: "same", configPolicy: "active" },
+          tasks: { version: 1, background: true },
+          subagents: { version: 1, lifecycle: true, list: true, cancel: true, output: true },
+          compaction: { version: 1 },
+          sessionHistory: { version: 1 },
+          worktreeProject: { version: 1 },
         },
       },
     });
@@ -199,6 +206,13 @@ test("capability degradation keeps unadvertised methods and blocks closed", asyn
       "_lody/session/unarchive",
       "session/options",
       "session/delete",
+      "session/status",
+      "_lody/session/goal",
+      "_lody/session/steer",
+      "_lody/session/history/read",
+      "_lody/subagents/list",
+      "_lody/subagents/cancel",
+      "_lody/subagents/output",
       "unknown/method",
     ]) {
       await assert.rejects(
@@ -573,7 +587,7 @@ test("rich prompt blocks follow capabilities and keep mixed content order withou
     assert.equal(payload.blocks[2].data, imageData);
     assert.equal(payload.blocks[2].mimeType, "image/png");
     assert.equal(payload.blocks[3].resource.text, "embedded body");
-    assert.deepEqual(payload.promptKeys, ["blocks", "onNotification", "onUpdate", "requestPermission", "signal", "text"]);
+    assert.deepEqual(payload.promptKeys, ["blocks", "onNotification", "onUpdate", "requestElicitation", "requestPermission", "signal", "text"]);
     const positions = ["ECHO", "[resource_link ", "[image ", "[resource ", "FINAL-TEXT"].map((token) => payload.text.indexOf(token));
     for (const position of positions) assert.ok(position >= 0);
     for (let i = 1; i < positions.length; i++) assert.ok(positions[i] > positions[i - 1]);

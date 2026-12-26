@@ -1,0 +1,474 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import {
+  startFakeAlma,
+  chatMessage,
+  messageAddedFrame,
+  messageDeltaFrame,
+  threadGenerating,
+  generationCompletedFrame,
+  subagentMessageAddedFrame,
+  subagentMessageDeltaFrame,
+  subagentMessageCompletedFrame,
+} from './fixtures/fake-alma.mjs';
+import { createAlmaBackend } from '../../src/alma/index.mjs';
+
+const MODELS = [
+  { providerId: 'prov-1', providerName: 'Provider 1', providerType: 'openai', id: 'model-a', name: 'Model A', capabilities: { reasoning: true, reasoningLevels: ['low', 'medium', 'high'] } },
+  { providerId: 'prov-1', providerName: 'Provider 1', providerType: 'openai', id: 'model-b', name: 'Model B', capabilities: { reasoning: false } },
+];
+
+const workRoot = path.resolve(process.cwd(), '.work');
+const workRootExisted = await fs.access(workRoot).then(() => true, () => false);
+
+async function removeOwnDir(dir) {
+  let entries;
+  try {
+    entries = await fs.readdir(dir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    const target = path.join(dir, entry.name);
+    if (entry.isDirectory()) await removeOwnDir(target);
+    else await fs.unlink(target).catch(() => {});
+  }
+  await fs.rmdir(dir).catch(() => {});
+}
+
+async function makeStateDir(t) {
+  await fs.mkdir(workRoot, { recursive: true });
+  const dir = await fs.mkdtemp(path.join(workRoot, 'alma-parity-'));
+  t.after(async () => {
+    await removeOwnDir(dir);
+    if (!workRootExisted) await fs.rmdir(workRoot).catch(() => {});
+  });
+  return dir;
+}
+
+function recordName(sessionId) {
+  return crypto.createHash('sha256').update(sessionId).digest('hex') + '.json';
+}
+
+function simpleCompletion(conn, threadId, messageId, text = 'ok') {
+  conn.send(threadGenerating(threadId, true));
+  conn.send(messageAddedFrame(chatMessage({ id: messageId, threadId, role: 'assistant', parts: [{ type: 'text', text }] })));
+  conn.send(generationCompletedFrame(threadId, { assistantMessageId: messageId, turnEndReason: 'stop' }));
+}
+
+function waitFor(check, timeoutMs = 3000) {
+  const started = Date.now();
+  return new Promise((resolve, reject) => {
+    const tick = () => {
+      let value = null;
+      try {
+        value = check();
+      } catch {
+        value = null;
+      }
+      if (value) return resolve(value);
+      if (Date.now() - started > timeoutMs) return reject(new Error('waitFor timed out'));
+      setTimeout(tick, 10);
+    };
+    tick();
+  });
+}
+
+test('delete, status and options follow the owned session record and Alma thread', async (t) => {
+  const server = await startFakeAlma({ models: MODELS });
+  t.after(() => server.close());
+  const dir = await makeStateDir(t);
+  server.onGenerate = (frame, conn) => simpleCompletion(conn, frame.data.threadId, frame.data.threadId + '--m');
+  const backend = createAlmaBackend({ baseUrl: server.url, stateDir: dir });
+
+  const session = await backend.openSession({ action: 'new', sessionId: 's1', cwd: '/work/project-a' });
+  await session.prompt({ text: 'seed' });
+  assert.deepEqual(await backend.getSessionStatus({ sessionId: 's1' }), { status: 'open' });
+  assert.equal(server.requests.some((r) => r.method === 'GET' && r.path === '/api/threads/thread-1/run-status'), true);
+
+  const defaults = await backend.getSessionOptions({});
+  assert.equal(defaults.configOptions[0].id, 'model');
+  assert.equal(defaults.configOptions[0].currentValue, '');
+  assert.deepEqual(defaults.configOptions[0].options.map((option) => option.value), ['', 'prov-1:model-a', 'prov-1:model-b']);
+  await session.setConfigOption({ configId: 'model', value: 'prov-1:model-a' });
+  const openOptions = await backend.getSessionOptions({ sessionId: 's1' });
+  assert.equal(openOptions.configOptions.find((option) => option.id === 'model').currentValue, 'prov-1:model-a');
+  await assert.rejects(() => backend.getSessionOptions({ cwd: 'relative' }), (err) => err.code === 'ALMA_INVALID_PARAMS');
+  await assert.rejects(() => backend.getSessionOptions({ sessionId: 'missing' }), (err) => err.code === 'ALMA_NOT_FOUND');
+
+  const recordPath = path.join(dir, recordName('s1'));
+  assert.equal((await fs.readdir(dir)).includes(recordName('s1')), true);
+  assert.deepEqual(await backend.deleteSession({ sessionId: 's1' }), {});
+  assert.equal(server.requests.some((r) => r.method === 'DELETE' && r.path === '/api/threads/thread-1'), true);
+  assert.equal(server.state.deletedThreads.includes('thread-1'), true);
+  assert.equal(server.threads.some((item) => item.id === 'thread-1'), false);
+  assert.equal((await fs.readdir(dir)).includes(recordName('s1')), false);
+  await assert.rejects(() => fs.access(recordPath), /ENOENT/);
+  await assert.rejects(() => backend.deleteSession({ sessionId: 's1' }), (err) => err.code === 'ALMA_NOT_FOUND');
+  await assert.rejects(() => backend.deleteSession({ sessionId: 'unknown' }), (err) => err.code === 'ALMA_NOT_FOUND');
+  await assert.rejects(() => backend.getSessionStatus({ sessionId: 's1' }), (err) => err.code === 'ALMA_NOT_FOUND');
+  await assert.rejects(() => backend.getSessionOptions({ sessionId: 's1' }), (err) => err.code === 'ALMA_NOT_FOUND');
+
+  const unsaved = await backend.openSession({ action: 'new', sessionId: 's2', cwd: '/work/project-a' });
+  const deletesBefore = server.requests.filter((r) => r.method === 'DELETE').length;
+  assert.deepEqual(await backend.deleteSession({ sessionId: 's2' }), {});
+  assert.equal(server.requests.filter((r) => r.method === 'DELETE').length, deletesBefore);
+  await assert.rejects(() => backend.getSessionStatus({ sessionId: 's2' }), (err) => err.code === 'ALMA_NOT_FOUND');
+
+  const saved = await backend.openSession({ action: 'new', sessionId: 's3', cwd: '/work/project-a' });
+  await saved.prompt({ text: 'seed3' });
+  await saved.close();
+  assert.deepEqual(await backend.getSessionStatus({ sessionId: 's3' }), { status: 'saved' });
+  server.threads.find((item) => item.id === 'thread-2').model = 'prov-1:model-a';
+  const savedOptions = await backend.getSessionOptions({ sessionId: 's3' });
+  assert.equal(savedOptions.configOptions.find((option) => option.id === 'model').currentValue, 'prov-1:model-a');
+  assert.deepEqual(await backend.deleteSession({ sessionId: 's3' }), {});
+  assert.equal((await fs.readdir(dir)).includes(recordName('s3')), false);
+  assert.equal(server.threads.some((item) => item.id === 'thread-2'), false);
+});
+
+test('goal control maps Alma goal API, pauses, resumes, clears and emits snapshots', async (t) => {
+  const server = await startFakeAlma({ models: MODELS });
+  t.after(() => server.close());
+  const dir = await makeStateDir(t);
+  server.onGenerate = (frame, conn) => simpleCompletion(conn, frame.data.threadId, frame.data.threadId + '--m');
+  const backend = createAlmaBackend({ baseUrl: server.url, stateDir: dir });
+  const session = await backend.openSession({ action: 'new', sessionId: 'goal-1', cwd: '/work/project-a' });
+  await session.prompt({ text: 'seed' });
+  const updates = [];
+  const notifications = [];
+  session.setEventSink({
+    update: (update) => updates.push(update),
+    notification: (method, params) => notifications.push({ method, params }),
+  });
+
+  const set = await backend.goalControl({ sessionId: 'goal-1', action: 'set', objective: 'Ship the parity work' });
+  assert.equal(set.goal.objective, 'Ship the parity work');
+  assert.equal(set.goal.status, 'active');
+  const goalPuts = () => server.requests.filter((r) => r.method === 'PUT' && r.path === '/api/threads/thread-1/goal');
+  assert.deepEqual(goalPuts()[0].body, { condition: 'Ship the parity work' });
+  await waitFor(() => updates.some((update) => update.sessionUpdate === 'session_info_update' && update._meta && update._meta.lody && update._meta.lody.goal && update._meta.lody.goal.objective === 'Ship the parity work'));
+
+  const paused = await backend.goalControl({ sessionId: 'goal-1', action: 'pause' });
+  assert.equal(paused.goal.status, 'paused');
+  assert.deepEqual(goalPuts().slice(-1)[0].body, { condition: 'Ship the parity work', paused: true });
+  await waitFor(() => updates.some((update) => update._meta && update._meta.lody && update._meta.lody.goal && update._meta.lody.goal.status === 'paused'));
+
+  const resumed = await backend.goalControl({ sessionId: 'goal-1', action: 'resume' });
+  assert.equal(resumed.goal.status, 'active');
+  assert.deepEqual(goalPuts().slice(-1)[0].body, { condition: 'Ship the parity work', paused: false });
+
+  const cleared = await backend.goalControl({ sessionId: 'goal-1', action: 'clear' });
+  assert.equal(cleared.goal, null);
+  assert.equal(server.requests.some((r) => r.method === 'DELETE' && r.path === '/api/threads/thread-1/goal'), true);
+  await waitFor(() => updates.some((update) => update._meta && update._meta.lody && update._meta.lody.goal === null));
+  assert.equal((await backend.goalControl({ sessionId: 'goal-1', action: 'pause' })).goal, null);
+
+  const thread = server.threads.find((item) => item.id === 'thread-1');
+  thread.metadata.goal = { condition: 'Done goal', setAt: 1700000000000, turnsEvaluated: 3, tokensSpent: 120, lastReason: 'met', achievedAt: 1700000100000 };
+  const achieved = await backend.goalControl({ sessionId: 'goal-1', action: 'resume' });
+  assert.deepEqual(achieved.goal, {
+    objective: 'Done goal',
+    status: 'complete',
+    iterations: 3,
+    lastReason: 'met',
+    createdAtEpochSeconds: 1700000000,
+    updatedAtEpochSeconds: 1700000100,
+    tokensUsed: 120,
+  });
+  assert.equal(goalPuts().length, 3);
+
+  await assert.rejects(() => backend.goalControl({ sessionId: 'goal-1', action: 'set', objective: '   ' }), (err) => err.code === 'ALMA_INVALID_PARAMS');
+  await assert.rejects(() => backend.goalControl({ sessionId: 'goal-1', action: 'bogus' }), (err) => err.code === 'ALMA_INVALID_PARAMS');
+  await assert.rejects(() => backend.goalControl({ sessionId: 'missing', action: 'clear' }), (err) => err.code === 'ALMA_NOT_FOUND');
+  await session.close();
+  const saved = await backend.goalControl({ sessionId: 'goal-1', action: 'clear' });
+  assert.equal(saved.goal, null);
+});
+
+test('steer injects through thread send while a turn is active and maps failures safely', async (t) => {
+  const server = await startFakeAlma({ models: MODELS });
+  t.after(() => server.close());
+  const dir = await makeStateDir(t);
+  let conn = null;
+  let threadId = null;
+  let finish = null;
+  server.onGenerate = (frame, c) => {
+    conn = c;
+    threadId = frame.data.threadId;
+    c.send(threadGenerating(threadId, true));
+    finish = () => {
+      const mid = threadId + '--steer';
+      c.send(messageAddedFrame(chatMessage({ id: mid, threadId, role: 'assistant', parts: [{ type: 'text', text: 'done' }] })));
+      c.send(generationCompletedFrame(threadId, { assistantMessageId: mid, turnEndReason: 'stop' }));
+    };
+  };
+  const backend = createAlmaBackend({ baseUrl: server.url, stateDir: dir });
+  const session = await backend.openSession({ action: 'new', sessionId: 'steer-1', cwd: '/work/project-a' });
+  const promptPromise = session.prompt({ text: 'long task' });
+  await waitFor(() => conn && threadId);
+  server.setThreadStatus(threadId, { busy: true, state: 'running' });
+  assert.deepEqual(await backend.steer({ sessionId: 'steer-1', text: 'focus on tests' }), { outcome: 'injected' });
+  const sends = server.requests.filter((r) => r.method === 'POST' && r.path === '/api/threads/' + threadId + '/send');
+  assert.equal(sends.length, 1);
+  assert.deepEqual(sends[0].body, { text: 'focus on tests' });
+
+  server.state.failures['POST /api/threads/' + threadId + '/send'] = { status: 409, error: 'Thread is busy' };
+  assert.deepEqual(await backend.steer({ sessionId: 'steer-1', text: 'too late' }), { outcome: 'failed' });
+  delete server.state.failures['POST /api/threads/' + threadId + '/send'];
+  await assert.rejects(() => backend.steer({ sessionId: 'steer-1', text: '   ' }), (err) => err.code === 'ALMA_INVALID_PARAMS');
+  await assert.rejects(() => backend.steer({ sessionId: 'missing', text: 'x' }), (err) => err.code === 'ALMA_NOT_FOUND');
+
+  finish();
+  assert.equal((await promptPromise).stopReason, 'end_turn');
+  assert.deepEqual(await backend.steer({ sessionId: 'steer-1', text: 'after turn' }), { outcome: 'failed' });
+});
+
+test('subagents list, cancel and output map Alma live and stored data', async (t) => {
+  const server = await startFakeAlma({ models: MODELS });
+  t.after(() => server.close());
+  const dir = await makeStateDir(t);
+  server.onGenerate = (frame, conn) => simpleCompletion(conn, frame.data.threadId, frame.data.threadId + '--m');
+  const backend = createAlmaBackend({ baseUrl: server.url, stateDir: dir });
+  const session = await backend.openSession({ action: 'new', sessionId: 'sub-1', cwd: '/work/project-a' });
+  await session.prompt({ text: 'seed' });
+  server.addMessage('thread-1', {
+    id: 'parent-task',
+    role: 'assistant',
+    parts: [
+      {
+        type: 'tool-Task',
+        toolCallId: 'call-task',
+        state: 'output-available',
+        input: { description: 'Run the tests' },
+        output: { taskId: 'task-done', status: 'completed', result: 'all good', createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:10.000Z' },
+      },
+    ],
+  });
+  server.addMessage('thread-1', { id: 'sub-1', role: 'assistant', parentToolCallId: 'call-task', metadata: { subagentTaskId: 'task-done', subagentModel: 'prov-1:model-a', subagentEffort: 'high' }, parts: [{ type: 'text', text: 'alpha' }] });
+  server.addMessage('thread-1', { id: 'sub-2', role: 'assistant', parentToolCallId: 'call-task', metadata: { subagentTaskId: 'task-done', subagentModel: 'prov-1:model-a' }, parts: [{ type: 'text', text: 'beta' }] });
+  server.state.subagentsLive.set('thread-1', [
+    {
+      context: { taskId: 'task-live', threadId: 'thread-1', parentToolCallId: 'call-live', subagentMessageId: 'sub-live' },
+      lastSeq: 1,
+      message: { id: 'sub-live', role: 'assistant', timestamp: '2026-01-01T00:01:00.000Z', metadata: { subagentModel: 'prov-1:model-b' }, parts: [{ type: 'text', text: 'live text' }] },
+    },
+  ]);
+
+  const listed = await backend.listSubagents({ sessionId: 'sub-1' });
+  assert.equal(listed.tasks.length, 2);
+  const done = listed.tasks.find((task) => task.taskId === 'task-done');
+  assert.equal(done.description, 'Run the tests');
+  assert.equal(done.status, 'completed');
+  assert.equal(done.modelId, 'prov-1:model-a');
+  assert.equal(done.thinkingEffort, 'high');
+  assert.equal(done.startedAtEpochSeconds, 1767225600);
+  assert.equal(done.endedAtEpochSeconds, 1767225610);
+  const live = listed.tasks.find((task) => task.taskId === 'task-live');
+  assert.equal(live.status, 'running');
+  assert.equal(live.modelId, 'prov-1:model-b');
+  assert.equal(live.endedAtEpochSeconds, null);
+  assert.equal(live.startedAtEpochSeconds, 1767225660);
+  const activeOnly = await backend.listSubagents({ sessionId: 'sub-1', activeOnly: true });
+  assert.deepEqual(activeOnly.tasks.map((task) => task.taskId), ['task-live']);
+  await assert.rejects(() => backend.listSubagents({ sessionId: 'sub-1', activeOnly: 'yes' }), (err) => err.code === 'ALMA_INVALID_PARAMS');
+
+  server.state.subagentTasks.add('task-live');
+  assert.deepEqual(await backend.cancelSubagent({ sessionId: 'sub-1', taskId: 'task-live', reason: 'stop' }), {});
+  assert.equal(server.requests.some((r) => r.method === 'POST' && r.path === '/api/subagents/task-live/stop'), true);
+  assert.deepEqual(await backend.cancelSubagent({ sessionId: 'sub-1', taskId: 'task-live' }), {});
+  server.state.subagentStopResponse = { status: 409, body: { error: 'not running' } };
+  assert.deepEqual(await backend.cancelSubagent({ sessionId: 'sub-1', taskId: 'task-done' }), {});
+  server.state.subagentStopResponse = null;
+
+  const output = await backend.readSubagentOutput({ sessionId: 'sub-1', taskId: 'task-done' });
+  assert.equal(output.output, 'alpha\nbeta');
+  const tail = await backend.readSubagentOutput({ sessionId: 'sub-1', taskId: 'task-done', tail: 5 });
+  assert.equal(tail.output, '\nbeta');
+  assert.deepEqual(await backend.readSubagentOutput({ sessionId: 'sub-1', taskId: 'unknown' }), { output: '' });
+  await assert.rejects(() => backend.readSubagentOutput({ sessionId: 'sub-1', taskId: 'task-done', tail: 0 }), (err) => err.code === 'ALMA_INVALID_PARAMS');
+  await assert.rejects(() => backend.listSubagents({ sessionId: 'missing' }), (err) => err.code === 'ALMA_NOT_FOUND');
+});
+
+test('session history read replays stored messages without opening the session', async (t) => {
+  const server = await startFakeAlma({ models: MODELS });
+  t.after(() => server.close());
+  const dir = await makeStateDir(t);
+  server.onGenerate = (frame, conn) => simpleCompletion(conn, frame.data.threadId, frame.data.threadId + '--m');
+  const backend = createAlmaBackend({ baseUrl: server.url, stateDir: dir });
+  const session = await backend.openSession({ action: 'new', sessionId: 'hist-1', cwd: '/work/project-a' });
+  await session.prompt({ text: 'seed' });
+  await session.close();
+  server.addMessage('thread-1', { id: 'u1', role: 'user', parts: [{ type: 'text', text: 'question' }] });
+  server.addMessage('thread-1', { id: 'a1', role: 'assistant', parts: [{ type: 'text', text: 'answer' }] });
+  server.threads.find((item) => item.id === 'thread-1').metadata.activePath = ['u1', 'a1'];
+  const history = await backend.readSessionHistory({ sessionId: 'hist-1' });
+  assert.deepEqual(history.updates, [
+    { sessionUpdate: 'user_message_chunk', messageId: 'u1', content: { type: 'text', text: 'question' } },
+    { sessionUpdate: 'agent_message_chunk', messageId: 'a1', content: { type: 'text', text: 'answer' } },
+  ]);
+  assert.deepEqual(await backend.getSessionStatus({ sessionId: 'hist-1' }), { status: 'saved' });
+  await assert.rejects(() => backend.readSessionHistory({ sessionId: 'unknown' }), (err) => err.code === 'ALMA_NOT_FOUND');
+});
+
+test('session monitor emits activity changes and WS goal, compaction, subagent and task metadata', async (t) => {
+  const server = await startFakeAlma({ models: MODELS });
+  t.after(() => server.close());
+  const dir = await makeStateDir(t);
+  let threadId = null;
+  let conn = null;
+  server.onGenerate = (frame, c) => {
+    conn = c;
+    threadId = frame.data.threadId;
+    const mid = threadId + '--ws';
+    c.send(threadGenerating(threadId, true));
+    c.send({ type: 'goal_updated', data: { threadId, goal: { condition: 'WS goal', setAt: 1700000000000, turnsEvaluated: 1 } } });
+    c.send({ type: 'context_compaction_started', data: { threadId, messageCount: 8 } });
+    c.send({ type: 'context_compacted', data: { threadId, originalTokens: 1000, compactedTokens: 300, compactedMessageCount: 8, success: true } });
+    c.send(messageAddedFrame(chatMessage({
+      id: mid,
+      threadId,
+      role: 'assistant',
+      parts: [
+        { type: 'tool-Task', toolCallId: 'call-task', state: 'output-available', input: { description: 'Main task' }, output: { taskId: 'task-main', status: 'completed', result: 'ok' } },
+        { type: 'text', text: 'answer' },
+      ],
+    })));
+    const context = { taskId: 'ws-task', threadId, parentToolCallId: 'call-task', subagentMessageId: 'sub-msg' };
+    c.send(subagentMessageAddedFrame(context, { id: 'sub-msg', role: 'assistant', parts: [{ type: 'text', text: 'sub' }] }));
+    c.send(subagentMessageDeltaFrame(context, [
+      { type: 'part_add', partIndex: 1, part: { type: 'tool-Read', toolCallId: 'sub-tool', state: 'input-available', input: { path: 'x' } } },
+      { type: 'text_append', partIndex: 0, partType: 'text', text: ' more' },
+    ]));
+    c.send(subagentMessageCompletedFrame(context, { id: 'sub-msg', role: 'assistant', parts: [{ type: 'text', text: 'sub more' }] }));
+    c.send(generationCompletedFrame(threadId, { assistantMessageId: mid, turnEndReason: 'stop' }));
+  };
+  const backend = createAlmaBackend({ baseUrl: server.url, stateDir: dir });
+  const session = await backend.openSession({ action: 'new', sessionId: 'mon-1', cwd: '/work/project-a' });
+  const sinkUpdates = [];
+  const sinkNotifications = [];
+  session.setEventSink({
+    update: (update) => sinkUpdates.push(update),
+    notification: (method, params) => sinkNotifications.push({ method, params }),
+  });
+  const updates = [];
+  const notifications = [];
+  const result = await session.prompt({
+    text: 'go',
+    onUpdate: (update) => updates.push(update),
+    onNotification: (method, params) => notifications.push({ method, params }),
+  });
+  assert.equal(result.stopReason, 'end_turn');
+
+  const compactionCall = updates.find((update) => update.sessionUpdate === 'tool_call' && update.name === 'context_compaction');
+  assert.ok(compactionCall);
+  assert.deepEqual(compactionCall._meta, { lody: { activity: { version: 1, kind: 'context_compaction', automatic: true } } });
+  const compactionDone = updates.find((update) => update.sessionUpdate === 'tool_call_update' && update.toolCallId === compactionCall.toolCallId);
+  assert.equal(compactionDone.status, 'completed');
+  assert.equal(compactionDone._meta.lody.activity.usedTokensBefore, 1000);
+  assert.equal(compactionDone._meta.lody.activity.usedTokensAfter, 300);
+  assert.equal(typeof compactionDone._meta.lody.activity.durationMs, 'number');
+
+  const taskCall = updates.find((update) => update.sessionUpdate === 'tool_call' && update.toolCallId === 'call-task');
+  assert.ok(taskCall);
+  assert.deepEqual(taskCall._meta.lody.task, { version: 1, taskId: 'task-main', kind: 'subagent', status: 'completed', description: 'Main task', summary: 'ok' });
+
+  const goalUpdate = sinkUpdates.find((update) => update.sessionUpdate === 'session_info_update' && update._meta && update._meta.lody && update._meta.lody.goal);
+  assert.equal(goalUpdate._meta.lody.goal.objective, 'WS goal');
+  assert.equal(goalUpdate._meta.lody.goal.status, 'active');
+  assert.equal(goalUpdate._meta.lody.goal.createdAtEpochSeconds, 1700000000);
+
+  const subEvents = notifications.filter((entry) => entry.method === '_lody/subagents/event').map((entry) => entry.params);
+  assert.ok(subEvents.some((event) => event.type === 'snapshot' && event.snapshot.state === 'running'));
+  assert.ok(subEvents.some((event) => event.type === 'progress' && event.progress.lastToolName === 'Read' && event.progress.toolCallCount === 1));
+  assert.ok(subEvents.some((event) => event.type === 'output' && event.update.sessionUpdate === 'agent_message_chunk' && event.update.content.text === ' more'));
+  assert.ok(subEvents.some((event) => event.type === 'snapshot' && event.snapshot.state === 'completed'));
+  for (const event of subEvents) {
+    assert.equal(event.version, 1);
+    assert.equal(event.sessionId, 'mon-1');
+    assert.equal(event.runId, 'ws-task');
+  }
+  assert.deepEqual(subEvents[0].snapshot.support, { stream: ['text', 'thought', 'tool'], progress: true, outputRead: 'final_tail', cancel: true });
+
+  await waitFor(() => sinkNotifications.some((entry) => entry.method === '_lody/session/activity_update' && entry.params.state === 'idle'));
+  server.setThreadStatus(threadId, { busy: true, state: 'running', backgroundShells: 2, backgroundTasks: 1 });
+  await waitFor(() => sinkNotifications.some((entry) => entry.method === '_lody/session/activity_update' && entry.params.state === 'running' && entry.params.backgroundTaskCount === 3), 4000);
+  server.setThreadStatus(threadId, { busy: false, state: 'idle' });
+  await waitFor(() => sinkNotifications.some((entry) => entry.method === '_lody/session/activity_update' && entry.params.state === 'idle' && entry.params.backgroundTaskCount === 0), 4000);
+  await session.close();
+});
+
+test('elicitation bridges user questions with thread filtering and accept, decline and cleanup', async (t) => {
+  const server = await startFakeAlma({ models: MODELS });
+  t.after(() => server.close());
+  const dir = await makeStateDir(t);
+  let conn = null;
+  let threadId = null;
+  let finish = null;
+  server.onGenerate = (frame, c) => {
+    conn = c;
+    threadId = frame.data.threadId;
+    c.send(threadGenerating(threadId, true));
+    finish = () => {
+      const mid = threadId + '--q';
+      c.send(messageAddedFrame(chatMessage({ id: mid, threadId, role: 'assistant', parts: [{ type: 'text', text: 'done' }] })));
+      c.send(generationCompletedFrame(threadId, { assistantMessageId: mid, turnEndReason: 'stop' }));
+    };
+  };
+  const responses = [];
+  server.state.onUserQuestionResponse = (request, response) => responses.push({ request, response });
+  const backend = createAlmaBackend({ baseUrl: server.url, stateDir: dir });
+  const session = await backend.openSession({ action: 'new', sessionId: 'elicit-1', cwd: '/work/project-a' });
+  const seen = [];
+  let nextResult = null;
+  let pendingResolver = null;
+  const promptPromise = session.prompt({
+    text: 'ask me',
+    requestElicitation: (request, signal) => {
+      seen.push(request);
+      if (typeof nextResult === 'function') return nextResult(request, signal);
+      return nextResult || { action: 'decline' };
+    },
+  });
+  await waitFor(() => conn && threadId && server.questionSockets.size === 1);
+  const baseQuestions = [
+    { header: 'Pick', question: 'Which one?', multiSelect: false, allowCustomAnswer: true, options: [{ label: 'A', description: 'first' }, { label: 'B' }] },
+    { header: 'Many', question: 'Which many?', multiSelect: true, allowCustomAnswer: false, options: [{ label: 'X' }, { label: 'Y' }] },
+  ];
+  server.showQuestion({ requestId: 'foreign', source: 'claude', threadId: 'thread-other', questions: baseQuestions });
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(seen.length, 0);
+
+  nextResult = { action: 'accept', content: { question_0: 'A', question_1: ['X', 'Y'] } };
+  server.showQuestion({ requestId: 'q1', source: 'claude', threadId, questions: baseQuestions });
+  await waitFor(() => responses.length === 1);
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].requestId, 'q1');
+  assert.deepEqual(responses[0].response, { action: 'accept', answers: [{ selected: ['A'] }, { selected: ['X', 'Y'] }] });
+
+  nextResult = { action: 'accept', content: { question_0: 'Custom answer' } };
+  server.showQuestion({ requestId: 'q2', source: 'claude', threadId, questions: [baseQuestions[0]] });
+  await waitFor(() => responses.length === 2);
+  assert.deepEqual(responses[1].response, { action: 'accept', answers: [{ selected: [], custom: 'Custom answer' }] });
+
+  nextResult = { action: 'decline' };
+  server.showQuestion({ requestId: 'q3', source: 'claude', threadId, questions: [baseQuestions[0]] });
+  await waitFor(() => responses.length === 3);
+  assert.deepEqual(responses[2].response, { action: 'decline' });
+
+  nextResult = (request, signal) => new Promise((resolve) => {
+    if (signal.aborted) return resolve({ action: 'accept', content: { question_0: 'A' } });
+    signal.addEventListener('abort', () => resolve({ action: 'accept', content: { question_0: 'A' } }), { once: true });
+  });
+  server.showQuestion({ requestId: 'q4', source: 'claude', threadId, questions: [baseQuestions[0]] });
+  await waitFor(() => seen.length === 4);
+  finish();
+  await promptPromise;
+  await waitFor(() => responses.length === 4);
+  assert.deepEqual(responses[3].response, { action: 'decline' });
+  await waitFor(() => server.questionSockets.size === 0);
+  await session.close();
+});

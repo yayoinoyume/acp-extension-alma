@@ -124,8 +124,16 @@ export async function requestJson(baseUrl, method, apiPath, body, opts) {
       error.status = response.status;
       throw error;
     }
+    if (response.status === 204 || response.status === 205) return null;
+    let text;
     try {
-      return await response.json();
+      text = await response.text();
+    } catch (err) {
+      throw almaError('Alma returned an invalid JSON response for ' + method + ' ' + apiPath, 'ALMA_BAD_RESPONSE', err);
+    }
+    if (text.length === 0) return null;
+    try {
+      return JSON.parse(text);
     } catch (err) {
       throw almaError('Alma returned an invalid JSON response for ' + method + ' ' + apiPath, 'ALMA_BAD_RESPONSE', err);
     }
@@ -278,4 +286,32 @@ export function toolNameOf(part) {
 export function makeTitle(text) {
   const line = String(text).replace(/\s+/g, ' ').trim();
   return line ? line.slice(0, 50) : 'ACP session';
+}
+
+export function toEpochSeconds(value) {
+  if (typeof value === 'number' && Number.isFinite(value) && value >= 0) return Math.floor(value >= 1e11 ? value / 1000 : value);
+  if (typeof value === 'string' && value.trim()) {
+    const ms = Date.parse(value);
+    if (Number.isFinite(ms) && ms >= 0) return Math.floor(ms / 1000);
+  }
+  return null;
+}
+
+export function mapAlmaGoalSnapshot(goal) {
+  if (!goal || typeof goal !== 'object' || typeof goal.condition !== 'string') return null;
+  const created = toEpochSeconds(goal.setAt);
+  const achieved = toEpochSeconds(goal.achievedAt);
+  const paused = toEpochSeconds(goal.pausedAt);
+  const updatedCandidates = [created, achieved, paused].filter((value) => value !== null);
+  const updated = updatedCandidates.length > 0 ? Math.max(...updatedCandidates) : null;
+  let status = 'active';
+  if (goal.achievedAt !== undefined && goal.achievedAt !== null) status = 'complete';
+  else if (goal.pausedAt !== undefined && goal.pausedAt !== null) status = 'paused';
+  const out = { objective: goal.condition, status };
+  if (typeof goal.turnsEvaluated === 'number' && Number.isFinite(goal.turnsEvaluated) && goal.turnsEvaluated >= 0) out.iterations = Math.floor(goal.turnsEvaluated);
+  if (typeof goal.lastReason === 'string' || goal.lastReason === null) out.lastReason = goal.lastReason;
+  if (created !== null) out.createdAtEpochSeconds = created;
+  if (updated !== null) out.updatedAtEpochSeconds = updated;
+  if (typeof goal.tokensSpent === 'number' && Number.isFinite(goal.tokensSpent) && goal.tokensSpent >= 0) out.tokensUsed = Math.floor(goal.tokensSpent);
+  return out;
 }

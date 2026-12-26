@@ -10,20 +10,29 @@ import {
   mapToolStatus,
   isToolPart,
   toolNameOf,
+  toEpochSeconds,
+  sanitizeSnippet,
 } from './shared.mjs';
-import { createAlmaSession } from './session.mjs';
+import { createAlmaSession, almaGoalControl } from './session.mjs';
 
 const RECORD_VERSION = 1;
 const PAGE_SIZE = 50;
 const KNOWN_REASONING_EFFORTS = new Set(['off', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']);
 const OPEN_SESSION_KEYS = new Set(['action', 'sessionId', 'cwd', 'signal', 'sourceSessionId', 'turnId', 'initialConfig']);
-const PROMPT_KEYS = new Set(['text', 'blocks', 'signal', 'onUpdate', 'onNotification', 'requestPermission']);
+const PROMPT_KEYS = new Set(['text', 'blocks', 'signal', 'onUpdate', 'onNotification', 'requestPermission', 'requestElicitation']);
 const CONFIG_KEYS = new Set(['configId', 'value', 'signal']);
 const TITLE_KEYS = new Set(['title', 'signal']);
 const TITLE_BACKEND_KEYS = new Set(['sessionId', 'title', 'signal']);
 const LIST_KEYS = new Set(['cwd', 'cursor', 'signal']);
 const ARCHIVE_KEYS = new Set(['sessionId', 'archived', 'signal']);
-const ARCHIVE_TITLE_MAX = 500;
+const SESSION_KEYS = new Set(['sessionId', 'signal']);
+const OPTIONS_KEYS = new Set(['cwd', 'sessionId', 'signal']);
+const GOAL_KEYS = new Set(['sessionId', 'action', 'objective', 'signal']);
+const STEER_KEYS = new Set(['sessionId', 'text', 'signal']);
+const SUBAGENTS_LIST_KEYS = new Set(['sessionId', 'activeOnly', 'signal']);
+const SUBAGENTS_CANCEL_KEYS = new Set(['sessionId', 'taskId', 'reason', 'signal']);
+const SUBAGENTS_OUTPUT_KEYS = new Set(['sessionId', 'taskId', 'tail', 'signal']);
+const HISTORY_KEYS = new Set(['sessionId', 'signal']);
 const USAGE_COUNTERS = [
   'inputTokens',
   'outputTokens',
@@ -177,6 +186,21 @@ function saveRecord(stateDir, record, chains) {
     } catch (err) {
       await fsp.unlink(tempPath).catch(() => {});
       throw almaError('Could not persist Alma session record', 'ALMA_STATE_ERROR', err);
+    }
+  });
+  chains.set(key, next.catch(() => {}));
+  return next;
+}
+
+function deleteRecord(stateDir, sessionId, chains) {
+  if (!stateDir) return Promise.resolve();
+  const key = stateDir + '\n' + sessionId;
+  const previous = chains.get(key) || Promise.resolve();
+  const next = previous.catch(() => {}).then(async () => {
+    try {
+      await fsp.unlink(recordPath(stateDir, sessionId));
+    } catch (err) {
+      if (!err || err.code !== 'ENOENT') throw almaError('Could not remove Alma session record', 'ALMA_STATE_ERROR', err);
     }
   });
   chains.set(key, next.catch(() => {}));
@@ -557,10 +581,6 @@ function buildReplay(thread, messages) {
   return updates;
 }
 
-function archiveMarker(sessionId) {
-  return ' [alma-acp:' + createHash('sha256').update(sessionId, 'utf8').digest('hex').slice(0, 8) + ']';
-}
-
 async function verifyOwnership({ record, cwd, endpoint, baseUrl, timeouts, signal, needMessages, rejectBusy }) {
   checkAbort(signal);
   if (!record || record.endpoint !== endpoint) throw almaError('Alma session was not found', 'ALMA_NOT_FOUND');
@@ -613,6 +633,8 @@ function buildCapabilities(hasStateDir) {
     mcpCapabilities: { http: false, sse: false },
     sessionCapabilities: {
       close: {},
+      delete: {},
+      status: {},
       options: {},
       title: {},
       ...(hasStateDir ? { resume: {}, list: {}, fork: {} } : {}),
@@ -622,10 +644,42 @@ function buildCapabilities(hasStateDir) {
         usage: { version: 1 },
         sessionTitle: { version: 1 },
         subagentEvents: { version: 1 },
-        ...(hasStateDir ? { forkAtTurn: { version: 1 }, sessionArchive: { version: 1, mode: 'title-marker' } } : {}),
+        goal: { version: 1, actions: ['set', 'pause', 'resume', 'clear'], controlActions: ['pause', 'clear'], promptActions: ['set', 'resume'] },
+        steering: { version: 1, transport: 'request', upstreamTurn: 'same', configPolicy: 'active' },
+        subagents: { version: 1, lifecycle: true, list: true, cancel: true, output: true },
+        compaction: { version: 1 },
+        sessionHistory: { version: 1 },
+        sessionActivity: { version: 1 },
+        worktreeProject: { version: 1 },
+        ...(hasStateDir ? { forkAtTurn: { version: 1 }, sessionArchive: { version: 1, mode: 'native' } } : {}),
       },
     },
   };
+}
+
+function describeSubagent(row, meta) {
+  if (meta && typeof meta.description === 'string' && meta.description.trim()) return sanitizeSnippet(meta.description, 200);
+  const parts = row && row.message && Array.isArray(row.message.parts) ? row.message.parts : [];
+  for (const part of parts) {
+    if (part && part.type === 'text' && typeof part.text === 'string' && part.text.trim()) return sanitizeSnippet(part.text, 200);
+  }
+  return '';
+}
+
+function mapSubagentStatus(rawStatus, output, partState) {
+  if (typeof rawStatus === 'string') {
+    const value = rawStatus.toLowerCase();
+    if (value === 'running' || value === 'in_progress' || value === 'in-progress' || value === 'pending' || value === 'active') return 'running';
+    if (value === 'completed' || value === 'complete' || value === 'success' || value === 'succeeded' || value === 'done') return 'completed';
+    if (value === 'failed' || value === 'error' || value === 'errored') return 'failed';
+    if (value === 'killed' || value === 'cancelled' || value === 'canceled' || value === 'stopped') return 'killed';
+    if (value === 'timed_out' || value === 'timed-out' || value === 'timeout') return 'timed_out';
+    if (value === 'lost') return 'lost';
+  }
+  if (output && typeof output.error === 'string' && output.error) return 'failed';
+  if (partState === 'output-error' || partState === 'output-denied') return 'failed';
+  if (partState === 'output-available') return 'completed';
+  return null;
 }
 
 export function createAlmaBackend(options = {}) {
@@ -810,6 +864,7 @@ export function createAlmaBackend(options = {}) {
           onUpdate: promptOptions.onUpdate,
           onNotification: promptOptions.onNotification,
           ...(promptOptions.requestPermission !== undefined ? { requestPermission: promptOptions.requestPermission } : {}),
+          ...(promptOptions.requestElicitation !== undefined ? { requestElicitation: promptOptions.requestElicitation } : {}),
         });
       },
       async cancel() {
@@ -849,6 +904,23 @@ export function createAlmaBackend(options = {}) {
         assertAllowedKeys(titleOptions, TITLE_KEYS, 'setTitle');
         if (closed) throw almaError('Alma session is closed', 'ALMA_SESSION_CLOSED');
         return internalSession.setTitle({ title: titleOptions.title, signal: titleOptions.signal });
+      },
+      getThreadInfo() {
+        return internalSession.getThreadInfo();
+      },
+      setEventSink(sink) {
+        if (closed) return;
+        internalSession.setEventSink(sink);
+      },
+      async goalControl(goalArgs) {
+        const options = goalArgs === undefined ? {} : goalArgs;
+        if (closed) throw almaError('Alma session is closed', 'ALMA_SESSION_CLOSED');
+        return internalSession.goalControl(options);
+      },
+      async steer(steerArgs) {
+        const options = steerArgs === undefined ? {} : steerArgs;
+        if (closed) throw almaError('Alma session is closed', 'ALMA_SESSION_CLOSED');
+        return internalSession.steer(options);
       },
     };
     internalSession = createAlmaSession({
@@ -1036,24 +1108,388 @@ export function createAlmaBackend(options = {}) {
     if (!record) throw almaError('Alma session was not found', 'ALMA_NOT_FOUND');
     if (record.endpoint !== endpointKey) throw almaError('Alma session was not found', 'ALMA_NOT_FOUND');
     if (!workspacePathMatches(record.workspacePath, record.cwd)) throw almaError('Alma session was not found', 'ALMA_NOT_FOUND');
-    const marker = archiveMarker(args.sessionId);
     const thread = await readOwnedThread(record, signal);
-    const title = typeof thread.title === 'string' ? thread.title : '';
-    if (!title.trim()) throw almaError('Alma thread has no title to mark', 'ALMA_BAD_RESPONSE');
-    const marked = title.endsWith(marker);
-    if (args.archived === marked) return {};
-    if (args.archived && title.length + marker.length > ARCHIVE_TITLE_MAX) {
-      throw almaError('Alma thread title is too long to mark safely', 'ALMA_INVALID_PARAMS');
-    }
-    const next = args.archived ? title + marker : title.slice(0, -marker.length);
+    const currentStatus = thread.metadata && typeof thread.metadata.gtdStatus === 'string' ? thread.metadata.gtdStatus : 'inbox';
+    const targetStatus = args.archived ? 'archived' : 'inbox';
+    if (currentStatus === targetStatus) return {};
     checkAbort(signal);
-    await requestJson(baseUrl, 'PUT', '/api/threads/' + encodeURIComponent(record.threadId), { title: next }, { timeoutMs: timeouts.requestMs, signal });
+    const updated = await requestJson(
+      baseUrl,
+      'PUT',
+      '/api/threads/' + encodeURIComponent(record.threadId),
+      { metadata: { gtdStatus: targetStatus } },
+      { timeoutMs: timeouts.requestMs, signal }
+    );
     checkAbort(signal);
-    const confirmed = await readOwnedThread(record, signal);
-    if (typeof confirmed.title !== 'string' || confirmed.title !== next) {
-      throw almaError('Alma did not apply the title marker change', 'ALMA_THREAD_STATE');
+    if (!isPlainObject(updated) || updated.id !== record.threadId || !isPlainObject(updated.metadata) || updated.metadata.gtdStatus !== targetStatus) {
+      throw almaError('Alma did not apply the archive status', 'ALMA_THREAD_STATE');
     }
     return {};
+  }
+
+  async function resolveSessionThread({ sessionId, signal, allowUnsaved = false }) {
+    const open = openSessions.get(sessionId);
+    if (open) {
+      const info = typeof open.getThreadInfo === 'function' ? open.getThreadInfo() : null;
+      if (info && typeof info.threadId === 'string' && info.threadId) {
+        return { threadId: info.threadId, workspaceId: info.workspaceId, workspacePath: info.workspacePath, open: true };
+      }
+      if (allowUnsaved) return { threadId: null, workspaceId: null, workspacePath: null, open: true };
+      throw almaError('Alma session was not found', 'ALMA_NOT_FOUND');
+    }
+    if (!stateDir) throw almaError('Alma session was not found', 'ALMA_NOT_FOUND');
+    const record = await readRecord(stateDir, sessionId);
+    if (!record || record.endpoint !== endpointKey || !workspacePathMatches(record.workspacePath, record.cwd)) {
+      throw almaError('Alma session was not found', 'ALMA_NOT_FOUND');
+    }
+    await readOwnedThread(record, signal);
+    return { threadId: record.threadId, workspaceId: record.workspaceId, workspacePath: record.workspacePath, open: false };
+  }
+
+  async function deleteSession(rawArgs) {
+    const args = rawArgs === undefined ? {} : rawArgs;
+    assertAllowedKeys(args, SESSION_KEYS, 'deleteSession');
+    if (typeof args.sessionId !== 'string' || !args.sessionId) throw almaError('deleteSession requires sessionId', 'ALMA_INVALID_PARAMS');
+    const signal = args.signal;
+    checkAbort(signal);
+    const open = openSessions.get(args.sessionId);
+    let hasOpen = false;
+    let threadId = null;
+    if (open) {
+      hasOpen = true;
+      const info = typeof open.getThreadInfo === 'function' ? open.getThreadInfo() : null;
+      if (info && typeof info.threadId === 'string' && info.threadId) threadId = info.threadId;
+      try {
+        await open.close();
+      } catch {}
+      if (openSessions.get(args.sessionId) === open) openSessions.delete(args.sessionId);
+    }
+    if (!threadId && stateDir) {
+      const record = await readRecord(stateDir, args.sessionId);
+      if (record && record.endpoint === endpointKey && workspacePathMatches(record.workspacePath, record.cwd)) threadId = record.threadId;
+    }
+    if (!threadId) {
+      if (hasOpen) return {};
+      throw almaError('Alma session was not found', 'ALMA_NOT_FOUND');
+    }
+    checkAbort(signal);
+    try {
+      await requestJson(baseUrl, 'DELETE', '/api/threads/' + encodeURIComponent(threadId), undefined, { timeoutMs: timeouts.requestMs, signal });
+    } catch (err) {
+      if (!err || err.status !== 404) throw err;
+    }
+    checkAbort(signal);
+    if (stateDir) await deleteRecord(stateDir, args.sessionId, recordChains);
+    return {};
+  }
+
+  async function getSessionStatus(rawArgs) {
+    const args = rawArgs === undefined ? {} : rawArgs;
+    assertAllowedKeys(args, SESSION_KEYS, 'getSessionStatus');
+    if (typeof args.sessionId !== 'string' || !args.sessionId) throw almaError('getSessionStatus requires sessionId', 'ALMA_INVALID_PARAMS');
+    const signal = args.signal;
+    checkAbort(signal);
+    const open = openSessions.get(args.sessionId);
+    if (open) {
+      const info = typeof open.getThreadInfo === 'function' ? open.getThreadInfo() : null;
+      if (info && typeof info.threadId === 'string' && info.threadId) {
+        try {
+          await requestJson(baseUrl, 'GET', '/api/threads/' + encodeURIComponent(info.threadId) + '/run-status', undefined, { timeoutMs: timeouts.requestMs, signal });
+        } catch (err) {
+          if (err && err.status === 404) throw almaError('Alma session was not found', 'ALMA_NOT_FOUND');
+          throw err;
+        }
+      }
+      return { status: 'open' };
+    }
+    if (!stateDir) throw almaError('Alma session was not found', 'ALMA_NOT_FOUND');
+    const record = await readRecord(stateDir, args.sessionId);
+    if (!record || record.endpoint !== endpointKey || !workspacePathMatches(record.workspacePath, record.cwd)) {
+      throw almaError('Alma session was not found', 'ALMA_NOT_FOUND');
+    }
+    await readOwnedThread(record, signal);
+    try {
+      await requestJson(baseUrl, 'GET', '/api/threads/' + encodeURIComponent(record.threadId) + '/run-status', undefined, { timeoutMs: timeouts.requestMs, signal });
+    } catch (err) {
+      if (err && err.status === 404) throw almaError('Alma session was not found', 'ALMA_NOT_FOUND');
+      throw err;
+    }
+    return { status: 'saved' };
+  }
+
+  async function getSessionOptions(rawArgs) {
+    const args = rawArgs === undefined ? {} : rawArgs;
+    assertAllowedKeys(args, OPTIONS_KEYS, 'getSessionOptions');
+    const signal = args.signal;
+    checkAbort(signal);
+    if (args.cwd !== undefined && args.cwd !== null && (typeof args.cwd !== 'string' || !path.isAbsolute(args.cwd))) {
+      throw almaError('getSessionOptions cwd must be an absolute path', 'ALMA_INVALID_PARAMS');
+    }
+    if (args.sessionId !== undefined && args.sessionId !== null && (typeof args.sessionId !== 'string' || !args.sessionId)) {
+      throw almaError('getSessionOptions sessionId must be a non-empty string', 'ALMA_INVALID_PARAMS');
+    }
+    if (typeof args.sessionId === 'string') {
+      const open = openSessions.get(args.sessionId);
+      if (open) return { configOptions: open.configOptions };
+      if (!stateDir) throw almaError('Alma session was not found', 'ALMA_NOT_FOUND');
+      const record = await readRecord(stateDir, args.sessionId);
+      if (!record || record.endpoint !== endpointKey) throw almaError('Alma session was not found', 'ALMA_NOT_FOUND');
+      const cwd = typeof args.cwd === 'string' ? path.resolve(args.cwd) : record.cwd;
+      if (record.cwd !== cwd) throw almaError('Alma session was not found', 'ALMA_NOT_FOUND');
+      const verified = await verifyOwnership({
+        record,
+        cwd,
+        endpoint: endpointKey,
+        baseUrl,
+        timeouts,
+        signal,
+        needMessages: false,
+        rejectBusy: false,
+      });
+      const catalog = await fetchModelCatalog(baseUrl, timeouts, signal);
+      const state = buildSessionState(catalog, verified.thread);
+      return { configOptions: buildConfigOptions(catalog, state) };
+    }
+    const catalog = await fetchModelCatalog(baseUrl, timeouts, signal);
+    const state = { model: null, reasoningEffort: null };
+    return { configOptions: buildConfigOptions(catalog, state) };
+  }
+
+  async function goalControl(rawArgs) {
+    const args = rawArgs === undefined ? {} : rawArgs;
+    assertAllowedKeys(args, GOAL_KEYS, 'goalControl');
+    if (typeof args.sessionId !== 'string' || !args.sessionId) throw almaError('goalControl requires sessionId', 'ALMA_INVALID_PARAMS');
+    const action = args.action;
+    if (action !== 'set' && action !== 'pause' && action !== 'resume' && action !== 'clear') {
+      throw almaError('Unsupported goal action', 'ALMA_INVALID_PARAMS');
+    }
+    if (args.objective !== undefined && typeof args.objective !== 'string') throw almaError('goal objective must be a string', 'ALMA_INVALID_PARAMS');
+    if (action === 'set' && (typeof args.objective !== 'string' || !args.objective.trim())) {
+      throw almaError('goal objective must be a non-empty string', 'ALMA_INVALID_PARAMS');
+    }
+    const signal = args.signal;
+    checkAbort(signal);
+    const open = openSessions.get(args.sessionId);
+    if (open) {
+      if (typeof open.goalControl !== 'function') throw almaError('Alma session was not found', 'ALMA_NOT_FOUND');
+      return open.goalControl({ action, objective: args.objective, signal });
+    }
+    if (!stateDir) throw almaError('Alma session was not found', 'ALMA_NOT_FOUND');
+    const record = await readRecord(stateDir, args.sessionId);
+    if (!record || record.endpoint !== endpointKey || !workspacePathMatches(record.workspacePath, record.cwd)) {
+      throw almaError('Alma session was not found', 'ALMA_NOT_FOUND');
+    }
+    await readOwnedThread(record, signal);
+    return almaGoalControl({ baseUrl, timeouts, threadId: record.threadId, action, objective: args.objective, signal });
+  }
+
+  async function steer(rawArgs) {
+    const args = rawArgs === undefined ? {} : rawArgs;
+    assertAllowedKeys(args, STEER_KEYS, 'steer');
+    if (typeof args.sessionId !== 'string' || !args.sessionId) throw almaError('steer requires sessionId', 'ALMA_INVALID_PARAMS');
+    if (typeof args.text !== 'string' || !args.text.trim()) throw almaError('steer text must be non-empty', 'ALMA_INVALID_PARAMS');
+    const signal = args.signal;
+    checkAbort(signal);
+    const open = openSessions.get(args.sessionId);
+    if (!open || typeof open.steer !== 'function') throw almaError('Alma session was not found', 'ALMA_NOT_FOUND');
+    return open.steer({ text: args.text, signal });
+  }
+
+  async function listSubagents(rawArgs) {
+    const args = rawArgs === undefined ? {} : rawArgs;
+    assertAllowedKeys(args, SUBAGENTS_LIST_KEYS, 'listSubagents');
+    if (typeof args.sessionId !== 'string' || !args.sessionId) throw almaError('listSubagents requires sessionId', 'ALMA_INVALID_PARAMS');
+    if (args.activeOnly !== undefined && typeof args.activeOnly !== 'boolean') throw almaError('listSubagents activeOnly must be a boolean', 'ALMA_INVALID_PARAMS');
+    const signal = args.signal;
+    checkAbort(signal);
+    const info = await resolveSessionThread({ sessionId: args.sessionId, signal, allowUnsaved: true });
+    if (!info.threadId) return { tasks: [] };
+    const basePath = '/api/threads/' + encodeURIComponent(info.threadId);
+    const fetchList = async (suffix) => {
+      try {
+        const value = await requestJson(baseUrl, 'GET', basePath + suffix, undefined, { timeoutMs: timeouts.requestMs, signal });
+        return Array.isArray(value) ? value : [];
+      } catch (err) {
+        if (err && err.status === 404) return [];
+        throw err;
+      }
+    };
+    const live = await fetchList('/subagents/live');
+    const stored = await fetchList('/subagent-messages');
+    const messages = await fetchList('/messages');
+    const tasks = new Map();
+    const ensureTask = (taskId) => {
+      let task = tasks.get(taskId);
+      if (!task) {
+        task = { taskId, description: '', status: null, startedAtEpochSeconds: 0, endedAtEpochSeconds: null, lastTs: 0, hasMessages: false, live: false };
+        tasks.set(taskId, task);
+      }
+      return task;
+    };
+    for (const row of messages) {
+      if (!isPlainObject(row) || row.parentToolCallId) continue;
+      const parts = row.message && Array.isArray(row.message.parts) ? row.message.parts : [];
+      for (const part of parts) {
+        if (!isToolPart(part)) continue;
+        const name = toolNameOf(part);
+        if (name !== 'Task' && name !== 'Agent') continue;
+        const output = isPlainObject(part.output) ? part.output : null;
+        const input = isPlainObject(part.input) ? part.input : {};
+        const taskId = output && typeof output.taskId === 'string' && output.taskId ? output.taskId : null;
+        if (!taskId) continue;
+        const task = ensureTask(taskId);
+        if (!task.subagentType) task.subagentType = name;
+        if (!task.description) {
+          if (typeof input.description === 'string' && input.description.trim()) task.description = sanitizeSnippet(input.description, 200);
+          else if (output && typeof output.description === 'string' && output.description.trim()) task.description = sanitizeSnippet(output.description, 200);
+        }
+        const mapped = mapSubagentStatus(output ? output.status : undefined, output, part.state);
+        if (mapped) task.status = mapped;
+        const created = output ? toEpochSeconds(output.createdAt) : null;
+        const updated = output ? toEpochSeconds(output.updatedAt) : null;
+        if (created !== null) task.startedAtEpochSeconds = created;
+        if (updated !== null && task.status && task.status !== 'running') task.endedAtEpochSeconds = updated;
+        if (output && typeof output.error === 'string' && output.error && !task.stopReason) task.stopReason = sanitizeSnippet(output.error, 200);
+        else if (output && typeof output.stopReason === 'string' && output.stopReason && !task.stopReason) task.stopReason = sanitizeSnippet(output.stopReason, 200);
+      }
+    }
+    for (const row of stored) {
+      if (!isPlainObject(row)) continue;
+      const meta = isPlainObject(row.metadata) ? row.metadata : {};
+      const taskId = typeof meta.subagentTaskId === 'string' && meta.subagentTaskId ? meta.subagentTaskId : null;
+      if (!taskId) continue;
+      const task = ensureTask(taskId);
+      task.hasMessages = true;
+      if (!task.description) {
+        const desc = describeSubagent(row, meta);
+        if (desc) task.description = desc;
+      }
+      if (!task.modelId && typeof meta.subagentModel === 'string' && meta.subagentModel) task.modelId = meta.subagentModel;
+      if (!task.thinkingEffort && typeof meta.subagentEffort === 'string' && meta.subagentEffort) task.thinkingEffort = meta.subagentEffort;
+      if (!task.agentId && typeof meta.subagentAgentId === 'string' && meta.subagentAgentId) task.agentId = meta.subagentAgentId;
+      if (!task.subagentType && typeof meta.subagentType === 'string' && meta.subagentType) task.subagentType = meta.subagentType;
+      const ts = toEpochSeconds(row.timestamp || row.createdAt);
+      if (ts !== null) {
+        if (!task.startedAtEpochSeconds || ts < task.startedAtEpochSeconds) task.startedAtEpochSeconds = ts;
+        if (ts > task.lastTs) task.lastTs = ts;
+      }
+    }
+    for (const entry of live) {
+      if (!isPlainObject(entry)) continue;
+      const ctx = isPlainObject(entry.context) ? entry.context : {};
+      const taskId = (typeof ctx.taskId === 'string' && ctx.taskId) || (typeof ctx.parentToolCallId === 'string' && ctx.parentToolCallId) || null;
+      if (!taskId) continue;
+      const task = ensureTask(taskId);
+      task.live = true;
+      task.status = 'running';
+      task.endedAtEpochSeconds = null;
+      const msg = isPlainObject(entry.message) ? entry.message : null;
+      const meta = msg && isPlainObject(msg.metadata) ? msg.metadata : {};
+      if (!task.description) {
+        const desc = describeSubagent({ message: msg }, meta);
+        if (desc) task.description = desc;
+      }
+      if (!task.modelId && typeof meta.subagentModel === 'string' && meta.subagentModel) task.modelId = meta.subagentModel;
+      if (!task.thinkingEffort && typeof meta.subagentEffort === 'string' && meta.subagentEffort) task.thinkingEffort = meta.subagentEffort;
+      const ts = msg ? toEpochSeconds(msg.timestamp || msg.createdAt) : null;
+      if (ts !== null) {
+        if (!task.startedAtEpochSeconds || ts < task.startedAtEpochSeconds) task.startedAtEpochSeconds = ts;
+        if (ts > task.lastTs) task.lastTs = ts;
+      }
+    }
+    const out = [];
+    for (const task of tasks.values()) {
+      let status = task.status;
+      if (task.live) status = 'running';
+      else if (!status) status = task.hasMessages ? 'completed' : 'running';
+      const started = task.startedAtEpochSeconds || task.lastTs || 0;
+      const ended = status === 'running' ? null : task.endedAtEpochSeconds ?? task.lastTs ?? started;
+      const item = {
+        taskId: task.taskId,
+        description: task.description || task.taskId,
+        status,
+        startedAtEpochSeconds: started,
+        endedAtEpochSeconds: ended,
+      };
+      if (task.agentId) item.agentId = task.agentId;
+      if (task.subagentType) item.subagentType = task.subagentType;
+      if (task.modelId) item.modelId = task.modelId;
+      if (task.thinkingEffort) item.thinkingEffort = task.thinkingEffort;
+      if (task.stopReason) item.stopReason = task.stopReason;
+      if (args.activeOnly === true && status !== 'running') continue;
+      out.push(item);
+    }
+    out.sort((a, b) => a.startedAtEpochSeconds - b.startedAtEpochSeconds || (a.taskId < b.taskId ? -1 : a.taskId > b.taskId ? 1 : 0));
+    return { tasks: out };
+  }
+
+  async function cancelSubagent(rawArgs) {
+    const args = rawArgs === undefined ? {} : rawArgs;
+    assertAllowedKeys(args, SUBAGENTS_CANCEL_KEYS, 'cancelSubagent');
+    if (typeof args.sessionId !== 'string' || !args.sessionId) throw almaError('cancelSubagent requires sessionId', 'ALMA_INVALID_PARAMS');
+    if (typeof args.taskId !== 'string' || !args.taskId) throw almaError('cancelSubagent requires taskId', 'ALMA_INVALID_PARAMS');
+    if (args.reason !== undefined && typeof args.reason !== 'string') throw almaError('cancelSubagent reason must be a string', 'ALMA_INVALID_PARAMS');
+    const signal = args.signal;
+    checkAbort(signal);
+    const info = await resolveSessionThread({ sessionId: args.sessionId, signal, allowUnsaved: true });
+    if (!info.threadId) return {};
+    try {
+      await requestJson(baseUrl, 'POST', '/api/subagents/' + encodeURIComponent(args.taskId) + '/stop', undefined, { timeoutMs: timeouts.requestMs, signal });
+      return {};
+    } catch (err) {
+      if (err && (err.status === 404 || err.status === 409)) return {};
+      throw err;
+    }
+  }
+
+  async function readSubagentOutput(rawArgs) {
+    const args = rawArgs === undefined ? {} : rawArgs;
+    assertAllowedKeys(args, SUBAGENTS_OUTPUT_KEYS, 'readSubagentOutput');
+    if (typeof args.sessionId !== 'string' || !args.sessionId) throw almaError('readSubagentOutput requires sessionId', 'ALMA_INVALID_PARAMS');
+    if (typeof args.taskId !== 'string' || !args.taskId) throw almaError('readSubagentOutput requires taskId', 'ALMA_INVALID_PARAMS');
+    if (args.tail !== undefined && (typeof args.tail !== 'number' || !Number.isSafeInteger(args.tail) || args.tail <= 0)) {
+      throw almaError('readSubagentOutput tail must be a positive integer', 'ALMA_INVALID_PARAMS');
+    }
+    const signal = args.signal;
+    checkAbort(signal);
+    const info = await resolveSessionThread({ sessionId: args.sessionId, signal, allowUnsaved: true });
+    if (!info.threadId) return { output: '' };
+    const stored = await requestJson(baseUrl, 'GET', '/api/threads/' + encodeURIComponent(info.threadId) + '/subagent-messages', undefined, { timeoutMs: timeouts.requestMs, signal });
+    if (!Array.isArray(stored)) throw almaError('Alma returned an invalid subagent message list', 'ALMA_BAD_RESPONSE');
+    const pieces = [];
+    for (const row of stored) {
+      if (!isPlainObject(row)) continue;
+      const meta = isPlainObject(row.metadata) ? row.metadata : {};
+      if (meta.subagentTaskId !== args.taskId) continue;
+      const parts = row.message && Array.isArray(row.message.parts) ? row.message.parts : [];
+      const text = parts.filter((part) => part && part.type === 'text' && typeof part.text === 'string').map((part) => part.text).join('');
+      if (text) pieces.push(text);
+    }
+    let output = pieces.join('\n');
+    if (args.tail !== undefined) output = output.slice(-args.tail);
+    return { output };
+  }
+
+  async function readSessionHistory(rawArgs) {
+    const args = rawArgs === undefined ? {} : rawArgs;
+    assertAllowedKeys(args, HISTORY_KEYS, 'readSessionHistory');
+    if (typeof args.sessionId !== 'string' || !args.sessionId) throw almaError('readSessionHistory requires sessionId', 'ALMA_INVALID_PARAMS');
+    const signal = args.signal;
+    checkAbort(signal);
+    if (!stateDir) throw almaError('Alma session was not found', 'ALMA_NOT_FOUND');
+    const record = await readRecord(stateDir, args.sessionId);
+    if (!record || record.endpoint !== endpointKey) throw almaError('Alma session was not found', 'ALMA_NOT_FOUND');
+    const verified = await verifyOwnership({
+      record,
+      cwd: record.cwd,
+      endpoint: endpointKey,
+      baseUrl,
+      timeouts,
+      signal,
+      needMessages: true,
+      rejectBusy: false,
+    });
+    return { updates: buildReplay(verified.thread, verified.messages) };
   }
 
   return {
@@ -1062,5 +1498,14 @@ export function createAlmaBackend(options = {}) {
     listSessions,
     setTitle,
     setArchived,
+    deleteSession,
+    getSessionStatus,
+    getSessionOptions,
+    goalControl,
+    steer,
+    listSubagents,
+    cancelSubagent,
+    readSubagentOutput,
+    readSessionHistory,
   };
 }

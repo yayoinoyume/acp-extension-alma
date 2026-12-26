@@ -131,7 +131,125 @@ function normalizeLocations(list) {
 const TITLE_SOURCES = new Set(["explicit", "generated", "fallback", "unset"]);
 const MAX_TURN_ID_CHARS = 512;
 const CHUNK_META_KEYS = new Set(["turnId"]);
-const TITLE_META_KEYS = new Set(["titleSource"]);
+const TITLE_META_KEYS = new Set(["titleSource", "goal"]);
+const GOAL_STATUSES = new Set(["active", "paused", "blocked", "limited", "complete"]);
+const TASK_KINDS = new Set(["subagent", "background", "scheduled"]);
+const TASK_STATUSES = new Set(["pending", "in_progress", "completed", "failed"]);
+const ACTIVITY_KINDS = new Set(["context_compaction", "retry"]);
+
+function nonNegativeNumber(value) {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
+export function normalizeGoalSnapshot(raw) {
+  if (raw === null) return null;
+  if (!isPlainObject(raw)) return undefined;
+  if (typeof raw.objective !== "string" || !GOAL_STATUSES.has(raw.status)) return undefined;
+  const out = { objective: raw.objective, status: raw.status };
+  if (raw.iterations !== undefined) {
+    if (!nonNegativeNumber(raw.iterations)) return undefined;
+    out.iterations = raw.iterations;
+  }
+  if (raw.lastReason !== undefined) {
+    if (raw.lastReason !== null && typeof raw.lastReason !== "string") return undefined;
+    out.lastReason = raw.lastReason;
+  }
+  if (raw.createdAtEpochSeconds !== undefined) {
+    if (!nonNegativeNumber(raw.createdAtEpochSeconds)) return undefined;
+    out.createdAtEpochSeconds = raw.createdAtEpochSeconds;
+  }
+  if (raw.updatedAtEpochSeconds !== undefined) {
+    if (!nonNegativeNumber(raw.updatedAtEpochSeconds)) return undefined;
+    out.updatedAtEpochSeconds = raw.updatedAtEpochSeconds;
+  }
+  if (raw.tokenBudget !== undefined) {
+    if (raw.tokenBudget !== null && !nonNegativeNumber(raw.tokenBudget)) return undefined;
+    out.tokenBudget = raw.tokenBudget;
+  }
+  if (raw.tokensUsed !== undefined) {
+    if (!nonNegativeNumber(raw.tokensUsed)) return undefined;
+    out.tokensUsed = raw.tokensUsed;
+  }
+  if (raw.timeUsedSeconds !== undefined) {
+    if (!nonNegativeNumber(raw.timeUsedSeconds)) return undefined;
+    out.timeUsedSeconds = raw.timeUsedSeconds;
+  }
+  return out;
+}
+
+function normalizeTaskMeta(raw) {
+  if (!isPlainObject(raw) || raw.version !== 1) return undefined;
+  if (typeof raw.taskId !== "string" || !raw.taskId) return undefined;
+  if (!TASK_KINDS.has(raw.kind) || !TASK_STATUSES.has(raw.status)) return undefined;
+  const out = { version: 1, taskId: raw.taskId, kind: raw.kind, status: raw.status };
+  for (const field of ["description", "actor", "parentTaskId", "parentToolCallId", "modelId", "summary", "error", "lastToolName"]) {
+    if (raw[field] !== undefined) {
+      if (typeof raw[field] !== "string") return undefined;
+      out[field] = raw[field];
+    }
+  }
+  for (const field of ["startedAtEpochSeconds", "endedAtEpochSeconds"]) {
+    if (raw[field] !== undefined) {
+      if (!nonNegativeNumber(raw[field])) return undefined;
+      out[field] = raw[field];
+    }
+  }
+  if (raw.skipTranscript !== undefined) {
+    if (raw.skipTranscript !== true) return undefined;
+    out.skipTranscript = true;
+  }
+  if (raw.usage !== undefined) {
+    if (!isPlainObject(raw.usage)) return undefined;
+    const usage = {};
+    for (const field of ["totalTokens", "toolUses", "durationMs"]) {
+      if (raw.usage[field] !== undefined) {
+        if (!nonNegativeNumber(raw.usage[field])) return undefined;
+        usage[field] = raw.usage[field];
+      }
+    }
+    out.usage = usage;
+  }
+  return out;
+}
+
+function normalizeActivityMeta(raw) {
+  if (!isPlainObject(raw) || raw.version !== 1 || !ACTIVITY_KINDS.has(raw.kind)) return undefined;
+  const out = { version: 1, kind: raw.kind };
+  if (raw.automatic !== undefined) {
+    if (typeof raw.automatic !== "boolean") return undefined;
+    out.automatic = raw.automatic;
+  }
+  for (const field of ["usedTokensBefore", "usedTokensAfter", "durationMs"]) {
+    if (raw[field] !== undefined) {
+      if (!nonNegativeNumber(raw[field])) return undefined;
+      out[field] = raw[field];
+    }
+  }
+  if (raw.failureReason !== undefined) {
+    if (typeof raw.failureReason !== "string") return undefined;
+    out.failureReason = raw.failureReason;
+  }
+  return out;
+}
+
+function normalizeToolMeta(meta) {
+  if (meta === undefined || meta === null || !isPlainObject(meta)) return undefined;
+  const keys = Object.keys(meta);
+  if (keys.length !== 1 || keys[0] !== "lody") return undefined;
+  const lody = meta.lody;
+  if (!isPlainObject(lody)) return undefined;
+  const out = {};
+  if (lody.task !== undefined) {
+    const task = normalizeTaskMeta(lody.task);
+    if (task) out.task = task;
+  }
+  if (lody.activity !== undefined) {
+    const activity = normalizeActivityMeta(lody.activity);
+    if (activity) out.activity = activity;
+  }
+  if (typeof lody.toolName === "string" && lody.toolName.length > 0) out.toolName = lody.toolName;
+  return Object.keys(out).length > 0 ? { lody: out } : undefined;
+}
 
 function normalizeMeta(meta, allowed) {
   if (meta === undefined || meta === null) return undefined;
@@ -143,6 +261,10 @@ function normalizeMeta(meta, allowed) {
   const out = {};
   if (allowed.has("titleSource") && typeof lody.titleSource === "string" && TITLE_SOURCES.has(lody.titleSource)) out.titleSource = lody.titleSource;
   if (allowed.has("turnId") && typeof lody.turnId === "string" && lody.turnId.length > 0 && lody.turnId.length <= MAX_TURN_ID_CHARS) out.turnId = lody.turnId;
+  if (allowed.has("goal") && lody.goal !== undefined) {
+    const goal = normalizeGoalSnapshot(lody.goal);
+    if (goal !== undefined) out.goal = goal;
+  }
   return Object.keys(out).length > 0 ? { lody: out } : undefined;
 }
 
@@ -175,6 +297,8 @@ export function createUpdateFilter(options) {
     if (locations) out.locations = locations;
     if (update.rawInput !== undefined) out.rawInput = update.rawInput;
     if (update.rawOutput !== undefined) out.rawOutput = update.rawOutput;
+    const meta = normalizeToolMeta(update._meta);
+    if (meta) out._meta = meta;
     return out;
   }
 
@@ -191,6 +315,8 @@ export function createUpdateFilter(options) {
     if (locations) out.locations = locations;
     if (update.rawInput !== undefined) out.rawInput = update.rawInput;
     if (update.rawOutput !== undefined) out.rawOutput = update.rawOutput;
+    const meta = normalizeToolMeta(update._meta);
+    if (meta) out._meta = meta;
     return out;
   }
 
@@ -372,5 +498,7 @@ export function readClientCapabilities(raw) {
     booleanConfigOptions: isPlainObject(configOptions.boolean),
     promptSuggestions: versionOne(lody.promptSuggestions),
     subagentEvents: versionOne(lody.subagentEvents),
+    elicitationForm: isPlainObject(caps.elicitation) && isPlainObject(caps.elicitation.form),
+    lodyElicitation: versionOne(lody.elicitation),
   };
 }

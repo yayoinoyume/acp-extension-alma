@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
+import { statSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { connectMcpServers, McpError } from "./mcp.mjs";
 import { parsePromptBlocks } from "./blocks.mjs";
-import { createUpdateFilter, normalizeConfigOptions, readClientCapabilities } from "./updates.mjs";
+import { createUpdateFilter, normalizeConfigOptions, normalizeGoalSnapshot, readClientCapabilities } from "./updates.mjs";
 
 const PROTOCOL_VERSION = 1;
 const DEFAULT_TIMEOUTS = { toolMs: 30000, permissionMs: 60000, mcpMs: 10000, closeMs: 1000 };
@@ -161,12 +162,22 @@ const KNOWN_REQUEST_METHODS = new Set([
   "session/resume",
   "session/fork",
   "session/list",
+  "session/delete",
+  "session/status",
+  "session/options",
   "session/set_config_option",
   "session/set_title",
+  "session/set_model",
   "session/archive",
   "session/unarchive",
   "_lody/session/archive",
   "_lody/session/unarchive",
+  "_lody/session/goal",
+  "_lody/session/steer",
+  "_lody/session/history/read",
+  "_lody/subagents/list",
+  "_lody/subagents/cancel",
+  "_lody/subagents/output",
   "session/prompt",
   "session/close",
 ]);
@@ -253,6 +264,10 @@ function versionOne(value) {
   return isPlainObject(value) && value.version === 1;
 }
 
+function validGoalActions(list) {
+  return Array.isArray(list) && list.every((action) => action === "set" || action === "pause" || action === "resume" || action === "clear");
+}
+
 function backendLodyCapabilities(backend, client) {
   const meta = isPlainObject(backend.agentCapabilities._meta) ? backend.agentCapabilities._meta : {};
   const declared = isPlainObject(meta.lody) ? meta.lody : {};
@@ -267,6 +282,37 @@ function backendLodyCapabilities(backend, client) {
     out.sessionArchive = { version: 1, mode: declared.sessionArchive.mode };
   }
   if (versionOne(declared.rateLimits)) out.rateLimits = { version: 1 };
+  if (versionOne(declared.goal) && validGoalActions(declared.goal.actions) && typeof backend.goalControl === "function") {
+    const goal = { version: 1, actions: [...declared.goal.actions] };
+    if (validGoalActions(declared.goal.controlActions)) goal.controlActions = [...declared.goal.controlActions];
+    if (validGoalActions(declared.goal.promptActions)) goal.promptActions = [...declared.goal.promptActions];
+    out.goal = goal;
+  }
+  if (
+    versionOne(declared.steering) &&
+    (declared.steering.transport === "request" || declared.steering.transport === "prompt") &&
+    (declared.steering.upstreamTurn === "same" || declared.steering.upstreamTurn === "handoff") &&
+    (declared.steering.configPolicy === "active" || declared.steering.configPolicy === "apply") &&
+    typeof backend.steer === "function"
+  ) {
+    out.steering = {
+      version: 1,
+      transport: declared.steering.transport,
+      upstreamTurn: declared.steering.upstreamTurn,
+      configPolicy: declared.steering.configPolicy,
+    };
+  }
+  if (versionOne(declared.tasks) && declared.tasks.background === true) out.tasks = { version: 1, background: true };
+  if (versionOne(declared.subagents) && declared.subagents.lifecycle === true) {
+    const subagents = { version: 1, lifecycle: true };
+    if (declared.subagents.list === true && typeof backend.listSubagents === "function") subagents.list = true;
+    if (declared.subagents.cancel === true && typeof backend.cancelSubagent === "function") subagents.cancel = true;
+    if (declared.subagents.output === true && typeof backend.readSubagentOutput === "function") subagents.output = true;
+    out.subagents = subagents;
+  }
+  if (versionOne(declared.compaction)) out.compaction = { version: 1 };
+  if (versionOne(declared.sessionHistory) && typeof backend.readSessionHistory === "function") out.sessionHistory = { version: 1 };
+  if (versionOne(declared.worktreeProject)) out.worktreeProject = { version: 1 };
   return out;
 }
 
@@ -280,6 +326,9 @@ function backendCapabilities(backend, client) {
   if (session.fork) sessionCapabilities.fork = {};
   if (session.archive && typeof backend.setArchived === "function") sessionCapabilities.archive = {};
   if (session.title && typeof backend.setTitle === "function") sessionCapabilities.title = {};
+  if (session.delete && typeof backend.deleteSession === "function") sessionCapabilities.delete = {};
+  if (session.status && typeof backend.getSessionStatus === "function") sessionCapabilities.status = {};
+  if (session.options && typeof backend.getSessionOptions === "function") sessionCapabilities.options = {};
   const capabilities = {
     loadSession: declared.loadSession === true,
     promptCapabilities: { image: prompt.image === true, audio: false, embeddedContext: prompt.embeddedContext === true },
@@ -335,6 +384,125 @@ function normalizeLodyForkAtTurn(raw) {
     throw new RpcError(ERROR_CODES.invalidParams, "Invalid params: _meta.lody.forkAtTurn.turnId");
   }
   return typeof raw.turnId === "string" ? raw.turnId : null;
+}
+
+function normalizeLodyWorktreeProject(raw) {
+  if (raw === undefined || raw === null) return null;
+  if (!isPlainObject(raw) || raw.version !== 1) throw new RpcError(ERROR_CODES.invalidParams, "Invalid params: _meta.lody.worktreeProject");
+  if (typeof raw.originProjectPath !== "string" || !raw.originProjectPath || !isAbsolute(raw.originProjectPath)) {
+    throw new RpcError(ERROR_CODES.invalidParams, "Invalid params: _meta.lody.worktreeProject.originProjectPath");
+  }
+  return { version: 1, originProjectPath: raw.originProjectPath };
+}
+
+function validateWorktreeProjectPath(project) {
+  if (!project) return;
+  try {
+    const stat = statSync(project.originProjectPath);
+    if (!stat.isDirectory()) throw new Error("not a directory");
+  } catch {
+    throw new RpcError(ERROR_CODES.invalidParams, "Invalid params: _meta.lody.worktreeProject.originProjectPath");
+  }
+}
+
+function parseGoalPromptMeta(meta) {
+  if (meta === undefined || meta === null || !isPlainObject(meta)) return null;
+  const lody = isPlainObject(meta.lody) ? meta.lody : null;
+  if (!lody || lody.goalControl === undefined) return null;
+  const raw = lody.goalControl;
+  if (!isPlainObject(raw) || raw.version !== 1) throw new RpcError(ERROR_CODES.invalidParams, "Invalid params: _meta.lody.goalControl");
+  if (raw.action !== "set" && raw.action !== "pause" && raw.action !== "resume" && raw.action !== "clear") {
+    throw new RpcError(ERROR_CODES.invalidParams, "Invalid params: _meta.lody.goalControl.action");
+  }
+  if (raw.action === "set") {
+    if (typeof raw.objective !== "string" || !raw.objective.trim()) {
+      throw new RpcError(ERROR_CODES.invalidParams, "Invalid params: _meta.lody.goalControl.objective");
+    }
+    return { action: "set", objective: raw.objective };
+  }
+  return { action: raw.action };
+}
+
+function buildElicitationParams(sessionId, request) {
+  if (!isPlainObject(request)) return null;
+  if (typeof request.threadId !== "string" || !request.threadId) return null;
+  if (typeof request.requestId !== "string" || !request.requestId) return null;
+  if (!Array.isArray(request.questions) || request.questions.length === 0) return null;
+  const properties = {};
+  const required = [];
+  const lodyQuestions = [];
+  for (let index = 0; index < request.questions.length; index++) {
+    const q = request.questions[index];
+    if (!isPlainObject(q) || typeof q.question !== "string" || !q.question.trim()) return null;
+    const options = Array.isArray(q.options)
+      ? q.options
+          .filter((option) => isPlainObject(option) && typeof option.label === "string" && option.label)
+          .map((option) => ({ label: option.label, ...(typeof option.description === "string" && option.description ? { description: option.description } : {}) }))
+      : [];
+    const header = typeof q.header === "string" && q.header.trim() ? q.header.trim() : "Question " + (index + 1);
+    const multiSelect = q.multiSelect === true;
+    const allowCustom = q.allowCustomAnswer === true;
+    const key = "question_" + index;
+    const optionEntries = options.map((option) => ({ const: option.label, title: option.label, ...(option.description ? { description: option.description } : {}) }));
+    if (multiSelect) {
+      properties[key] = {
+        type: "array",
+        title: header,
+        description: q.question,
+        ...(optionEntries.length > 0 ? { items: { anyOf: optionEntries } } : { items: { type: "string" } }),
+      };
+    } else if (optionEntries.length > 0) {
+      properties[key] = { type: "string", title: header, description: q.question, oneOf: optionEntries };
+    } else {
+      properties[key] = { type: "string", title: header, description: q.question };
+    }
+    required.push(key);
+    if (allowCustom && optionEntries.length > 0) {
+      properties[key + "__custom"] = {
+        type: "string",
+        title: header + " (custom)",
+        description: "Custom answer",
+        _meta: { lody: { elicitation: { version: 1, customAnswerFor: key } } },
+      };
+    }
+    lodyQuestions.push({ id: key, header, question: q.question, multiSelect, options, allowCustomAnswer: allowCustom });
+  }
+  const message = request.questions.length === 1 ? request.questions[0].question : "Alma needs your answers to continue.";
+  const params = {
+    mode: "form",
+    sessionId,
+    message,
+    requestedSchema: { type: "object", properties, required },
+    _meta: { lody: { elicitation: { version: 1, questions: lodyQuestions } } },
+  };
+  if (isPlainObject(request.metadata) && typeof request.metadata.toolCallId === "string" && request.metadata.toolCallId) {
+    params.toolCallId = request.metadata.toolCallId;
+  }
+  return params;
+}
+
+function normalizeSubagentTask(raw) {
+  if (!isPlainObject(raw)) return null;
+  if (typeof raw.taskId !== "string" || !raw.taskId) return null;
+  if (typeof raw.description !== "string") return null;
+  if (!["running", "completed", "failed", "timed_out", "killed", "lost"].includes(raw.status)) return null;
+  if (typeof raw.startedAtEpochSeconds !== "number" || !Number.isFinite(raw.startedAtEpochSeconds) || raw.startedAtEpochSeconds < 0) return null;
+  const ended = raw.endedAtEpochSeconds === undefined ? null : raw.endedAtEpochSeconds;
+  if (ended !== null && (typeof ended !== "number" || !Number.isFinite(ended) || ended < 0)) return null;
+  const out = {
+    taskId: raw.taskId,
+    description: raw.description,
+    status: raw.status,
+    startedAtEpochSeconds: raw.startedAtEpochSeconds,
+    endedAtEpochSeconds: ended,
+  };
+  for (const field of ["agentId", "subagentType", "modelId", "thinkingEffort", "stopReason"]) {
+    if (raw[field] !== undefined) {
+      if (typeof raw[field] !== "string") return null;
+      out[field] = raw[field];
+    }
+  }
+  return out;
 }
 
 export function serveAcp(options) {
@@ -872,6 +1040,31 @@ export function serveAcp(options) {
     }
   }
 
+  async function requestClientElicitation(session, active, request, turnSignal) {
+    if (active.cancelled || active.finished || active.controller.signal.aborted) return { action: "cancel" };
+    const params = buildElicitationParams(session.id, request);
+    if (!params) return { action: "decline" };
+    const signals = [active.controller.signal];
+    if (turnSignal && typeof turnSignal.addEventListener === "function" && turnSignal !== active.controller.signal) signals.push(turnSignal);
+    const signal = signals.length === 1 ? signals[0] : AbortSignal.any(signals);
+    try {
+      const result = await requestClient("elicitation/create", params, { signal, timeoutMs: timeouts.permissionMs });
+      if (active.cancelled || active.finished || active.controller.signal.aborted) return { action: "cancel" };
+      if (!isPlainObject(result) || typeof result.action !== "string") return { action: "decline" };
+      if (result.action === "accept") {
+        let content = null;
+        if (isPlainObject(result.content)) content = result.content;
+        else if (isPlainObject(result.answers)) content = result.answers;
+        else if (isPlainObject(result._meta) && isPlainObject(result._meta.lody) && isPlainObject(result._meta.lody.answers)) content = result._meta.lody.answers;
+        return { action: "accept", ...(content ? { content } : {}) };
+      }
+      if (result.action === "decline" || result.action === "cancel") return { action: result.action };
+      return { action: "decline" };
+    } catch {
+      return { action: "decline" };
+    }
+  }
+
   async function executeToolCommand(session, active, emit, tool, args) {
     const toolCallId = "tool-" + randomUUID();
     const title = "Call tool " + tool.qualifiedName;
@@ -990,6 +1183,26 @@ export function serveAcp(options) {
     const session = sessions.get(params.sessionId);
     if (!session || session.closed) throw new RpcError(ERROR_CODES.notFound, "Session not found", { sessionId: params.sessionId });
     if (session.activePrompt) throw new RpcError(ERROR_CODES.invalidRequest, "Session already has an active prompt");
+    const goalControl = parseGoalPromptMeta(params._meta);
+    if (goalControl) {
+      if (typeof session.session.goalControl !== "function") {
+        throw new RpcError(ERROR_CODES.methodNotFound, "Method not found: _lody/session/goal");
+      }
+      try {
+        await session.session.goalControl({
+          action: goalControl.action,
+          ...(goalControl.objective !== undefined ? { objective: goalControl.objective } : {}),
+          signal: op ? op.abort.signal : undefined,
+        });
+      } catch (err) {
+        const mapped = backendErrorOf(err);
+        if (mapped instanceof RpcError && mapped.code === ERROR_CODES.notFound) {
+          throw new RpcError(mapped.code, mapped.message, { sessionId: params.sessionId });
+        }
+        throw mapped;
+      }
+      return { stopReason: "end_turn" };
+    }
     if (op) op.cancel = () => cancelActivePrompt(session);
     let parsed;
     try {
@@ -1021,6 +1234,9 @@ export function serveAcp(options) {
       return active.updateChain;
     };
     const onUpdate = (update) => emit(update);
+    const requestElicitation = clientCapabilities.elicitationForm
+      ? (request, turnSignal) => requestClientElicitation(session, active, request, turnSignal)
+      : undefined;
     let stopReason = "end_turn";
     let failure = null;
     try {
@@ -1043,6 +1259,7 @@ export function serveAcp(options) {
               },
               onNotification: (method, notifyParams) => sendLodyNotification(session, method, notifyParams),
               requestPermission: (request, turnSignal) => requestToolPermission(session, active, request, turnSignal),
+              ...(requestElicitation ? { requestElicitation } : {}),
             });
           } else {
             result = await session.session.prompt({ text: parsed.text, signal: controller.signal, onUpdate });
@@ -1099,10 +1316,31 @@ export function serveAcp(options) {
     } else if (method === "_lody/subagents/event") {
       if (params.version !== 1 || typeof params.runId !== "string" || !params.runId) return Promise.resolve();
       if (params.type !== "snapshot" && params.type !== "progress" && params.type !== "output") return Promise.resolve();
-      const key = params.type === "output" ? "update" : params.type;
-      if (!isPlainObject(params[key])) return Promise.resolve();
-      sanitized = { version: 1, sessionId: session.id, runId: params.runId, type: params.type };
-      sanitized[key] = params[key];
+      if (params.type === "snapshot") {
+        const snapshot = params.snapshot;
+        if (!isPlainObject(snapshot)) return Promise.resolve();
+        if (!["pending", "running", "completed", "failed", "cancelled", "unknown"].includes(snapshot.state)) return Promise.resolve();
+        const support = snapshot.support;
+        if (
+          !isPlainObject(support) ||
+          !Array.isArray(support.stream) ||
+          !support.stream.every((item) => item === "text" || item === "thought" || item === "tool" || item === "plan") ||
+          typeof support.progress !== "boolean" ||
+          typeof support.cancel !== "boolean" ||
+          (support.outputRead !== "none" && support.outputRead !== "live_tail" && support.outputRead !== "final_tail")
+        ) {
+          return Promise.resolve();
+        }
+        sanitized = { version: 1, sessionId: session.id, runId: params.runId, type: "snapshot", snapshot };
+      } else if (params.type === "progress") {
+        if (!isPlainObject(params.progress)) return Promise.resolve();
+        sanitized = { version: 1, sessionId: session.id, runId: params.runId, type: "progress", progress: params.progress };
+      } else {
+        if (!isPlainObject(params.update) || typeof params.update.sessionUpdate !== "string") return Promise.resolve();
+        sanitized = { version: 1, sessionId: session.id, runId: params.runId, type: "output", update: params.update };
+        if (typeof params.nativeTurnId === "string") sanitized.nativeTurnId = params.nativeTurnId;
+        if (typeof params.messageId === "string") sanitized.messageId = params.messageId;
+      }
     } else if (method === "_lody/session/usage_update") {
       const usage = normalizeModelUsage(params.usage);
       if (!usage) return Promise.resolve();
@@ -1131,6 +1369,27 @@ export function serveAcp(options) {
       sanitized = { sessionId: session.id, rateLimits: params.rateLimits };
     }
     return sendFrame({ jsonrpc: "2.0", method, params: sanitized }).catch(() => {});
+  }
+
+  function attachSessionSink(session) {
+    if (!session || session.closed || session.sinkAttached) return;
+    if (typeof session.session.setEventSink !== "function") return;
+    session.sinkAttached = true;
+    try {
+      session.session.setEventSink({
+        update: (update) => {
+          if (session.closed || sessions.get(session.id) !== session) return;
+          if (!isPlainObject(update) || typeof update.sessionUpdate !== "string") return;
+          const clean = session.updateFilter(update);
+          if (!clean) return;
+          sendSessionUpdate(session, clean).catch(() => {});
+        },
+        notification: (method, notifyParams) => {
+          if (session.closed || sessions.get(session.id) !== session) return;
+          sendLodyNotification(session, method, notifyParams);
+        },
+      });
+    } catch {}
   }
 
   async function handleOpenSession(action, params, requestId, op) {
@@ -1162,6 +1421,8 @@ export function serveAcp(options) {
     const lodyMeta = isPlainObject(params._meta) && isPlainObject(params._meta.lody) ? params._meta.lody : {};
     const initialConfig = normalizeLodySessionConfig(lodyMeta.sessionConfig);
     const requestedTurnId = action === "fork" ? normalizeLodyForkAtTurn(lodyMeta.forkAtTurn) : null;
+    const worktreeProject = normalizeLodyWorktreeProject(lodyMeta.worktreeProject);
+    validateWorktreeProjectPath(worktreeProject);
     const turnId = requestedTurnId && negotiated.lody && negotiated.lody.forkAtTurn ? requestedTurnId : null;
     if (closing || inputEnded) throw new RpcError(ERROR_CODES.cancelled, "Server is closing");
     if (action === "load" || action === "resume") {
@@ -1456,6 +1717,335 @@ export function serveAcp(options) {
     return {};
   }
 
+  async function handleDeleteSession(params, requestId, op) {
+    requireInitialized();
+    if (!isPlainObject(params) || typeof params.sessionId !== "string" || !params.sessionId) {
+      throw new RpcError(ERROR_CODES.invalidParams, "Invalid params: sessionId");
+    }
+    if (typeof backend.deleteSession !== "function") {
+      throw new RpcError(ERROR_CODES.methodNotFound, "Method not found: session/delete");
+    }
+    const record = sessions.get(params.sessionId);
+    try {
+      await backend.deleteSession({ sessionId: params.sessionId, signal: op ? op.abort.signal : undefined });
+    } catch (err) {
+      const mapped = backendErrorOf(err);
+      if (mapped instanceof RpcError && mapped.code === ERROR_CODES.notFound) {
+        throw new RpcError(mapped.code, mapped.message, { sessionId: params.sessionId });
+      }
+      throw mapped;
+    }
+    if (record) {
+      if (sessions.get(params.sessionId) === record) sessions.delete(params.sessionId);
+      await closeSession(record).catch(() => {});
+    }
+    return {};
+  }
+
+  async function handleSessionStatus(params, requestId, op) {
+    requireInitialized();
+    if (!isPlainObject(params) || typeof params.sessionId !== "string" || !params.sessionId) {
+      throw new RpcError(ERROR_CODES.invalidParams, "Invalid params: sessionId");
+    }
+    if (typeof backend.getSessionStatus !== "function") {
+      throw new RpcError(ERROR_CODES.methodNotFound, "Method not found: session/status");
+    }
+    let result;
+    try {
+      result = await backend.getSessionStatus({ sessionId: params.sessionId, signal: op ? op.abort.signal : undefined });
+    } catch (err) {
+      const mapped = backendErrorOf(err);
+      if (mapped instanceof RpcError && mapped.code === ERROR_CODES.notFound) {
+        throw new RpcError(mapped.code, mapped.message, { sessionId: params.sessionId });
+      }
+      throw mapped;
+    }
+    if (!isPlainObject(result) || typeof result.status !== "string" || !result.status) {
+      throw new RpcError(ERROR_CODES.internal, "Invalid session status from backend");
+    }
+    return { status: result.status };
+  }
+
+  async function handleSessionOptions(params, requestId, op) {
+    requireInitialized();
+    if (params !== undefined && params !== null && !isPlainObject(params)) {
+      throw new RpcError(ERROR_CODES.invalidParams, "Invalid params");
+    }
+    const input = isPlainObject(params) ? params : {};
+    if (input.cwd !== undefined && input.cwd !== null && (typeof input.cwd !== "string" || !isAbsolute(input.cwd))) {
+      throw new RpcError(ERROR_CODES.invalidParams, "Invalid params: cwd must be an absolute path");
+    }
+    if (input.additionalDirectories !== undefined && input.additionalDirectories !== null && (!Array.isArray(input.additionalDirectories) || input.additionalDirectories.length > 0)) {
+      throw new RpcError(ERROR_CODES.invalidParams, "Unsupported session parameter: additionalDirectories");
+    }
+    if (input.sessionId !== undefined && input.sessionId !== null && (typeof input.sessionId !== "string" || !input.sessionId)) {
+      throw new RpcError(ERROR_CODES.invalidParams, "Invalid params: sessionId");
+    }
+    if (typeof backend.getSessionOptions !== "function") {
+      throw new RpcError(ERROR_CODES.methodNotFound, "Method not found: session/options");
+    }
+    let result;
+    try {
+      result = await backend.getSessionOptions({
+        ...(typeof input.cwd === "string" ? { cwd: input.cwd } : {}),
+        ...(typeof input.sessionId === "string" ? { sessionId: input.sessionId } : {}),
+        signal: op ? op.abort.signal : undefined,
+      });
+    } catch (err) {
+      const mapped = backendErrorOf(err);
+      if (mapped instanceof RpcError && mapped.code === ERROR_CODES.notFound) {
+        throw new RpcError(mapped.code, mapped.message, typeof input.sessionId === "string" ? { sessionId: input.sessionId } : undefined);
+      }
+      throw mapped;
+    }
+    if (!isPlainObject(result) || !Array.isArray(result.configOptions)) {
+      throw new RpcError(ERROR_CODES.internal, "Invalid session options from backend");
+    }
+    return { configOptions: normalizeConfigOptions(result.configOptions, clientCapabilities.booleanConfigOptions) };
+  }
+
+  async function handleSetModel(params, requestId, op) {
+    requireInitialized();
+    if (!isPlainObject(params) || typeof params.sessionId !== "string" || !params.sessionId) {
+      throw new RpcError(ERROR_CODES.invalidParams, "Invalid params: sessionId");
+    }
+    if (typeof params.modelId !== "string" || !params.modelId) {
+      throw new RpcError(ERROR_CODES.invalidParams, "Invalid params: modelId");
+    }
+    const record = sessions.get(params.sessionId);
+    if (!record || record.closed) throw new RpcError(ERROR_CODES.notFound, "Session not found", { sessionId: params.sessionId });
+    if (typeof record.session.setConfigOption !== "function") {
+      throw new RpcError(ERROR_CODES.methodNotFound, "Method not found: session/set_model");
+    }
+    try {
+      await record.session.setConfigOption({ configId: "model", value: params.modelId, signal: op ? op.abort.signal : undefined });
+    } catch (err) {
+      const mapped = backendErrorOf(err);
+      if (mapped instanceof RpcError && mapped.code === ERROR_CODES.notFound) {
+        throw new RpcError(mapped.code, mapped.message, { sessionId: params.sessionId });
+      }
+      throw mapped;
+    }
+    return {};
+  }
+
+  async function handleGoal(params, requestId, op) {
+    requireInitialized();
+    if (!isPlainObject(params) || typeof params.sessionId !== "string" || !params.sessionId) {
+      throw new RpcError(ERROR_CODES.invalidParams, "Invalid params: sessionId");
+    }
+    const action = params.action;
+    if (action !== "set" && action !== "pause" && action !== "resume" && action !== "clear") {
+      throw new RpcError(ERROR_CODES.invalidParams, "Invalid params: action");
+    }
+    if (params.objective !== undefined && typeof params.objective !== "string") {
+      throw new RpcError(ERROR_CODES.invalidParams, "Invalid params: objective");
+    }
+    if (action === "set" && (typeof params.objective !== "string" || !params.objective.trim())) {
+      throw new RpcError(ERROR_CODES.invalidParams, "Invalid params: objective");
+    }
+    if (typeof backend.goalControl !== "function") {
+      throw new RpcError(ERROR_CODES.methodNotFound, "Method not found: _lody/session/goal");
+    }
+    let result;
+    try {
+      result = await backend.goalControl({
+        sessionId: params.sessionId,
+        action,
+        ...(params.objective !== undefined ? { objective: params.objective } : {}),
+        signal: op ? op.abort.signal : undefined,
+      });
+    } catch (err) {
+      const mapped = backendErrorOf(err);
+      if (mapped instanceof RpcError && mapped.code === ERROR_CODES.notFound) {
+        throw new RpcError(mapped.code, mapped.message, { sessionId: params.sessionId });
+      }
+      throw mapped;
+    }
+    if (!isPlainObject(result)) throw new RpcError(ERROR_CODES.internal, "Invalid goal result from backend");
+    let goal = null;
+    if (result.goal !== null && result.goal !== undefined) {
+      goal = normalizeGoalSnapshot(result.goal);
+      if (goal === undefined) throw new RpcError(ERROR_CODES.internal, "Invalid goal snapshot from backend");
+    }
+    return { goal };
+  }
+
+  async function handleSteer(params, requestId, op) {
+    requireInitialized();
+    if (!isPlainObject(params) || typeof params.sessionId !== "string" || !params.sessionId) {
+      throw new RpcError(ERROR_CODES.invalidParams, "Invalid params: sessionId");
+    }
+    if (typeof params.steerId !== "string" || !params.steerId) {
+      throw new RpcError(ERROR_CODES.invalidParams, "Invalid params: steerId");
+    }
+    if (!Array.isArray(params.prompt) || params.prompt.length === 0) {
+      throw new RpcError(ERROR_CODES.invalidParams, "Invalid params: prompt");
+    }
+    const texts = [];
+    for (const block of params.prompt) {
+      if (!isPlainObject(block) || typeof block.type !== "string") {
+        throw new RpcError(ERROR_CODES.invalidParams, "Invalid params: content block");
+      }
+      if (block.type !== "text" || typeof block.text !== "string") {
+        throw new RpcError(ERROR_CODES.invalidParams, "Invalid params: text block");
+      }
+      texts.push(block.text);
+    }
+    const text = texts.join("\n");
+    if (!text.trim()) throw new RpcError(ERROR_CODES.invalidParams, "Invalid params: prompt");
+    if (typeof backend.steer !== "function") {
+      throw new RpcError(ERROR_CODES.methodNotFound, "Method not found: _lody/session/steer");
+    }
+    let result;
+    try {
+      result = await backend.steer({ sessionId: params.sessionId, text, signal: op ? op.abort.signal : undefined });
+    } catch (err) {
+      const mapped = backendErrorOf(err);
+      if (mapped instanceof RpcError && mapped.code === ERROR_CODES.notFound) {
+        throw new RpcError(mapped.code, mapped.message, { sessionId: params.sessionId });
+      }
+      throw mapped;
+    }
+    if (!isPlainObject(result) || (result.outcome !== "injected" && result.outcome !== "failed")) {
+      throw new RpcError(ERROR_CODES.internal, "Invalid steer result from backend");
+    }
+    return { outcome: result.outcome };
+  }
+
+  async function handleHistoryRead(params, requestId, op) {
+    requireInitialized();
+    if (!isPlainObject(params) || typeof params.sessionId !== "string" || !params.sessionId) {
+      throw new RpcError(ERROR_CODES.invalidParams, "Invalid params: sessionId");
+    }
+    if (typeof backend.readSessionHistory !== "function") {
+      throw new RpcError(ERROR_CODES.methodNotFound, "Method not found: _lody/session/history/read");
+    }
+    let history;
+    try {
+      history = await backend.readSessionHistory({ sessionId: params.sessionId, signal: op ? op.abort.signal : undefined });
+    } catch (err) {
+      const mapped = backendErrorOf(err);
+      if (mapped instanceof RpcError && mapped.code === ERROR_CODES.notFound) {
+        throw new RpcError(mapped.code, mapped.message, { sessionId: params.sessionId });
+      }
+      throw mapped;
+    }
+    if (!isPlainObject(history) || !Array.isArray(history.updates)) {
+      throw new RpcError(ERROR_CODES.internal, "Invalid session history from backend");
+    }
+    const filter = createUpdateFilter({ clientCapabilities });
+    for (const raw of history.updates) {
+      if (op && op.abort.signal.aborted) throw new RpcError(ERROR_CODES.cancelled, "Request cancelled");
+      const clean = filter(raw);
+      if (!clean) continue;
+      await sendFrame({ jsonrpc: "2.0", method: "session/update", params: { sessionId: params.sessionId, update: clean } });
+    }
+    return {};
+  }
+
+  async function handleSubagentsList(params, requestId, op) {
+    requireInitialized();
+    if (!isPlainObject(params) || typeof params.sessionId !== "string" || !params.sessionId) {
+      throw new RpcError(ERROR_CODES.invalidParams, "Invalid params: sessionId");
+    }
+    if (params.activeOnly !== undefined && typeof params.activeOnly !== "boolean") {
+      throw new RpcError(ERROR_CODES.invalidParams, "Invalid params: activeOnly");
+    }
+    if (typeof backend.listSubagents !== "function") {
+      throw new RpcError(ERROR_CODES.methodNotFound, "Method not found: _lody/subagents/list");
+    }
+    let result;
+    try {
+      result = await backend.listSubagents({
+        sessionId: params.sessionId,
+        ...(params.activeOnly !== undefined ? { activeOnly: params.activeOnly } : {}),
+        signal: op ? op.abort.signal : undefined,
+      });
+    } catch (err) {
+      const mapped = backendErrorOf(err);
+      if (mapped instanceof RpcError && mapped.code === ERROR_CODES.notFound) {
+        throw new RpcError(mapped.code, mapped.message, { sessionId: params.sessionId });
+      }
+      throw mapped;
+    }
+    if (!isPlainObject(result) || !Array.isArray(result.tasks)) {
+      throw new RpcError(ERROR_CODES.internal, "Invalid subagent list from backend");
+    }
+    const tasks = [];
+    for (const raw of result.tasks) {
+      const task = normalizeSubagentTask(raw);
+      if (task) tasks.push(task);
+    }
+    return { tasks };
+  }
+
+  async function handleSubagentsCancel(params, requestId, op) {
+    requireInitialized();
+    if (!isPlainObject(params) || typeof params.sessionId !== "string" || !params.sessionId) {
+      throw new RpcError(ERROR_CODES.invalidParams, "Invalid params: sessionId");
+    }
+    if (typeof params.taskId !== "string" || !params.taskId) {
+      throw new RpcError(ERROR_CODES.invalidParams, "Invalid params: taskId");
+    }
+    if (params.reason !== undefined && typeof params.reason !== "string") {
+      throw new RpcError(ERROR_CODES.invalidParams, "Invalid params: reason");
+    }
+    if (typeof backend.cancelSubagent !== "function") {
+      throw new RpcError(ERROR_CODES.methodNotFound, "Method not found: _lody/subagents/cancel");
+    }
+    try {
+      await backend.cancelSubagent({
+        sessionId: params.sessionId,
+        taskId: params.taskId,
+        ...(params.reason !== undefined ? { reason: params.reason } : {}),
+        signal: op ? op.abort.signal : undefined,
+      });
+    } catch (err) {
+      const mapped = backendErrorOf(err);
+      if (mapped instanceof RpcError && mapped.code === ERROR_CODES.notFound) {
+        throw new RpcError(mapped.code, mapped.message, { sessionId: params.sessionId });
+      }
+      throw mapped;
+    }
+    return {};
+  }
+
+  async function handleSubagentsOutput(params, requestId, op) {
+    requireInitialized();
+    if (!isPlainObject(params) || typeof params.sessionId !== "string" || !params.sessionId) {
+      throw new RpcError(ERROR_CODES.invalidParams, "Invalid params: sessionId");
+    }
+    if (typeof params.taskId !== "string" || !params.taskId) {
+      throw new RpcError(ERROR_CODES.invalidParams, "Invalid params: taskId");
+    }
+    if (params.tail !== undefined && (typeof params.tail !== "number" || !Number.isSafeInteger(params.tail) || params.tail <= 0)) {
+      throw new RpcError(ERROR_CODES.invalidParams, "Invalid params: tail");
+    }
+    if (typeof backend.readSubagentOutput !== "function") {
+      throw new RpcError(ERROR_CODES.methodNotFound, "Method not found: _lody/subagents/output");
+    }
+    let result;
+    try {
+      result = await backend.readSubagentOutput({
+        sessionId: params.sessionId,
+        taskId: params.taskId,
+        ...(params.tail !== undefined ? { tail: params.tail } : {}),
+        signal: op ? op.abort.signal : undefined,
+      });
+    } catch (err) {
+      const mapped = backendErrorOf(err);
+      if (mapped instanceof RpcError && mapped.code === ERROR_CODES.notFound) {
+        throw new RpcError(mapped.code, mapped.message, { sessionId: params.sessionId });
+      }
+      throw mapped;
+    }
+    if (!isPlainObject(result) || typeof result.output !== "string") {
+      throw new RpcError(ERROR_CODES.internal, "Invalid subagent output from backend");
+    }
+    return { output: result.output };
+  }
+
   function requireCapability(enabled, method) {
     if (!enabled) throw new RpcError(ERROR_CODES.methodNotFound, "Method not found: " + method);
   }
@@ -1485,9 +2075,21 @@ export function serveAcp(options) {
       case "session/list":
         requireCapability(useBackend && Boolean(capabilities.sessionCapabilities && capabilities.sessionCapabilities.list), method);
         return handleListSessions(params, id, op);
+      case "session/delete":
+        requireCapability(useBackend && Boolean(capabilities.sessionCapabilities && capabilities.sessionCapabilities.delete), method);
+        return handleDeleteSession(params, id, op);
+      case "session/status":
+        requireCapability(useBackend && Boolean(capabilities.sessionCapabilities && capabilities.sessionCapabilities.status), method);
+        return handleSessionStatus(params, id, op);
+      case "session/options":
+        requireCapability(useBackend && Boolean(capabilities.sessionCapabilities && capabilities.sessionCapabilities.options), method);
+        return handleSessionOptions(params, id, op);
       case "session/set_config_option":
         requireCapability(useBackend, method);
         return handleSetConfigOption(params, id, op);
+      case "session/set_model":
+        requireCapability(useBackend, method);
+        return handleSetModel(params, id, op);
       case "session/set_title":
         requireCapability(useBackend && Boolean(capabilities.sessionCapabilities && capabilities.sessionCapabilities.title), method);
         return handleSetTitle(params, id, op);
@@ -1505,6 +2107,24 @@ export function serveAcp(options) {
         requireCapability(useBackend && Boolean(state.lody && state.lody.sessionArchive), method);
         requireClosedForArchive(params, "restoring");
         return handleArchive(params, false, id, op);
+      case "_lody/session/goal":
+        requireCapability(useBackend && Boolean(state.lody && state.lody.goal), method);
+        return handleGoal(params, id, op);
+      case "_lody/session/steer":
+        requireCapability(useBackend && Boolean(state.lody && state.lody.steering && state.lody.steering.transport === "request"), method);
+        return handleSteer(params, id, op);
+      case "_lody/session/history/read":
+        requireCapability(useBackend && Boolean(state.lody && state.lody.sessionHistory), method);
+        return handleHistoryRead(params, id, op);
+      case "_lody/subagents/list":
+        requireCapability(useBackend && Boolean(state.lody && state.lody.subagents && state.lody.subagents.list), method);
+        return handleSubagentsList(params, id, op);
+      case "_lody/subagents/cancel":
+        requireCapability(useBackend && Boolean(state.lody && state.lody.subagents && state.lody.subagents.cancel), method);
+        return handleSubagentsCancel(params, id, op);
+      case "_lody/subagents/output":
+        requireCapability(useBackend && Boolean(state.lody && state.lody.subagents && state.lody.subagents.output), method);
+        return handleSubagentsOutput(params, id, op);
       case "session/prompt":
         return handlePrompt(params, op);
       case "session/close":
@@ -1541,6 +2161,20 @@ export function serveAcp(options) {
       }
       await sendResult(id, result);
       finish();
+      if (
+        method === "_lody/session/steer" &&
+        isPlainObject(result) &&
+        result.outcome === "injected" &&
+        isPlainObject(params) &&
+        typeof params.sessionId === "string" &&
+        typeof params.steerId === "string"
+      ) {
+        await sendFrame({
+          jsonrpc: "2.0",
+          method: "_lody/session/steer_applied",
+          params: { sessionId: params.sessionId, steerId: params.steerId },
+        }).catch(() => {});
+      }
       const opensSession = method === "session/new" || method === "session/load" || method === "session/resume" || method === "session/fork";
       let sessionId = result && typeof result.sessionId === "string" ? result.sessionId : null;
       if (!sessionId && opensSession && isPlainObject(params) && typeof params.sessionId === "string") sessionId = params.sessionId;
@@ -1551,6 +2185,7 @@ export function serveAcp(options) {
             sessionUpdate: "available_commands_update",
             availableCommands: AVAILABLE_COMMANDS,
           }).catch(() => {});
+          attachSessionSink(session);
         }
       }
     }, (err) => {

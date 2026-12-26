@@ -151,19 +151,83 @@ Lody 的自定义 ACP 命令按 POSIX 风格分词后直接启动 argv，不经�
 - session/set_title：活动会话走 session.setTitle；未打开或已关闭的列表项走
   backend.setTitle，经私有索引校验端点、记录、线程、工作区和路径归属后，
   用 PUT /api/threads/<threadId> 修改标题；无效记录不会创建隐藏工作区。
-- 归档：只宣告 Lody 扩展方法 _lody/session/archive 与 _lody/session/unarchive，
-  _meta.lody.sessionArchive = { version: 1, mode: "title-marker" }。
-  标准 ACP 的 session/archive 与 session/unarchive 本连接器不宣告（后端未声明
-  sessionCapabilities.archive），调用会因缺少能力被拒；请使用上面的 _lody/ 全名。
-  这两个方法只改自己线程的标题：在标题末尾追加 ' [alma-acp:<会话 ID 的 sha256 前 8 位>]'，
-  撤销时精确剥掉同一标记、原标题逐字还原；不写 metadata、不改 gtdStatus，
-  因此不会触发 Alma 的 Lead 状态级联。
-  同一连接上仍活动的会话必须先 session/close 关闭，否则返回 -32600 拒绝；
-  未知 ID、错误工作区、空标题同样拒绝且零写入。
-  幂等：已带标记再归档、未带标记再撤销都不写入；标题未带本会话标记（例如用户手动改过）时，
-  撤销视为无操作，不覆盖用户标题。写入后用 GET /api/threads?ids= 复核标题，未生效即报错。
-  限制：title-marker 只标记标题，线程仍会出现在 Alma 自己的列表里，不是隐藏也不是删除；
-  标题加标记后超过 500 字符时明确拒绝，不截断。
+- 归档：宣告 _meta.lody.sessionArchive = { version: 1, mode: "native" }，标准 ACP 的
+  session/archive / session/unarchive 与 Lody 的 _lody/session/archive / unarchive 走同一实现：
+  PUT /api/threads/<threadId> { metadata: { gtdStatus: "archived" } } 归档，取消归档把
+  gtdStatus 置回 "inbox"（Alma 默认值）。Alma 的 metadata 是浅合并，因此只改这一个键，
+  不再改写标题、不再追加标题标记。
+  成功返回严格空对象 {}（Lody 宿主用 EmptyStrictObjectSchema 严格校验，多一个键就会失败）。
+  幂等：目标状态已经一致时不写任何请求；未知会话返回 -32002；写入后用返回的线程复核
+  metadata.gtdStatus，未生效即报 -32603。
+  同一连接上仍活动的会话：_lody/ 方法先返回 -32600 要求 session/close；标准
+  session/archive 会先关闭该会话再归档（ACP 语义）。
+  注意：Alma 在 gtdStatus 变化时会按 leadParentId 级联子线程状态，这是 Alma 自身行为，
+  本适配器不额外写任何子线程。
+- session/delete：宣告 sessionCapabilities.delete。实现为 DELETE /api/threads/<threadId>
+  （不传 permanent，Alma 走回收站，保留 30 天），同时取消活动回合、关闭 handoff WebSocket、
+  清理待审批/待回答问题、停止活动轮询，并删除私有会话记录；Alma 对运行中的回合会先 abort
+  当前生成。未知会话返回 -32002；重复 delete 也返回 -32002（严格语义，已测试）。
+- session/status：宣告 sessionCapabilities.status。实现为无副作用的探活：会话在内存中返回
+  { status: "open" }，私有记录存在但未打开（用 GET run-status 确认线程仍在）返回
+  { status: "saved" }；未知会话返回 -32002。不加载、不恢复、不改状态。
+- session/options：宣告 sessionCapabilities.options。返回 { configOptions }，与 session/new
+  同源：有 sessionId 时按该会话的模型状态生成（未打开时校验私有记录并按线程 model 推导），
+  没有 sessionId 时返回基于 GET /api/models 的默认选项；不创建或恢复会话，也不连 MCP。
+- session/set_model（旧式 raw 方法）：转调 model config option，成功返回 {}。
+- 目标（goal）：宣告 _meta.lody.goal = { version: 1, actions: ["set", "pause", "resume", "clear"],
+  controlActions: ["pause", "clear"], promptActions: ["set", "resume"] }。
+  _lody/session/goal：set → PUT /api/threads/<id>/goal { condition: objective }；
+  pause/resume → 先 GET goal 取 condition，再 PUT { condition, paused: true/false }
+  （已达成 achievedAt 的目标只返回快照，不再写）；clear → DELETE .../goal。
+  返回 { goal: LodyGoalSnapshot | null }：condition→objective，setAt/achievedAt/pausedAt
+  → createdAtEpochSeconds/updatedAtEpochSeconds，turnsEvaluated→iterations，tokensSpent→tokensUsed，
+  achievedAt→status "complete"，pausedAt→status "paused"，否则 "active"。
+  也接受 session/prompt 的 _meta.lody.goalControl（version 1；set 需 objective）：应用后
+  立即返回 end_turn，不把 prompt 文本发给 Alma。目标变更会通过 session_info_update 的
+  _meta.lody.goal 推快照（清除时推 null），会话打开后还会随活动轮询比对 Alma 的 goal 变化。
+- 引导（steering）：宣告 _meta.lody.steering = { version: 1, transport: "request",
+  upstreamTurn: "same", configPolicy: "active" }。_lody/session/steer { sessionId, prompt, steerId }
+  只取 text 块按换行拼接，在本会话有活动回合时 POST /api/threads/<id>/send { text }；
+  Alma 返回 steered:true → { outcome: "injected" }，响应之后推送
+  _lody/session/steer_applied { sessionId, steerId }；其余（含 409 busy）→ { outcome: "failed" }，
+  不抛错。没有活动回合时直接 failed，不发请求。空 prompt 或非法参数返回 -32602。
+- 会话活动（sessionActivity）：宣告 _meta.lody.sessionActivity = { version: 1 }，推送
+  _lody/session/activity_update { version: 1, sessionId, state, backgroundTaskCount }。
+  会话打开后每 1 秒轮询 GET run-status，并额外在 WS 事件（thread_generating、
+  generation_completed/error/stopped、thread_updated）与审批/问题变化时立即刷新；
+  存在待审批或待回答问题时 state = "requires_action"，线程 busy 时 "running"，否则 "idle"；
+  backgroundTaskCount = run-status.activity.backgroundShells + backgroundTasks。只在值变化时推送。
+- 会话历史（sessionHistory）：宣告 _meta.lody.sessionHistory = { version: 1 }。
+  _lody/session/history/read { sessionId } 立即返回 {}，并按 session/load 的回放逻辑逐条推送
+  session/update（user_message_chunk、agent_message_chunk、agent_thought_chunk、tool_call 等，
+  按当前客户端能力过滤）。不打开会话、不创建线程、不重计用量。
+- 子代理：宣告 _meta.lody.subagents = { version: 1, lifecycle: true, list: true, cancel: true,
+  output: true } 与 _meta.lody.subagentEvents = { version: 1 }（后者需要客户端也声明才推送）。
+  _lody/subagents/list 合并 GET /api/threads/<id>/subagents/live（running）、
+  /subagent-messages（已存的子代理消息）与 /messages 里的 Task 工具 part，派生 taskId、描述、
+  状态、模型/推理档与起止时间（秒）；activeOnly 只保留 running。
+  _lody/subagents/cancel → POST /api/subagents/<taskId>/stop；404/409 视为已结束，安全返回 {}。
+  _lody/subagents/output 把该 taskId 的文本 part 拼接，tail 取末尾字符数。
+  WS 的 subagent_message_added/delta/completed 转成 _lody/subagents/event 的 snapshot /
+  progress / output（version 1，runId 用 Alma taskId，缺失时退回 parentToolCallId）；
+  Task/Agent 工具 part 的 tool_call / tool_call_update 带 _meta.lody.task { kind: "subagent", ... }。
+- 压缩（compaction）：宣告 _meta.lody.compaction = { version: 1 }。WS 的
+  context_compaction_started 生成一条合成 tool_call（toolCallId "compaction:<threadId>:<毫秒>"，
+  _meta.lody.activity { kind: "context_compaction", automatic: true }）；context_compacted
+  补一条 tool_call_update，状态 completed 或 failed，并带上 usedTokensBefore/After、durationMs、
+  failureReason。
+- 提问桥（elicitation）：仅当客户端声明 elicitation.form 时启用。活动回合开始前连接
+  ws://<host>:<port>/ws/handoff/user-questions（有界超时、失败不崩、最多重连 2 次），
+  并轮询 GET /api/handoff/user-questions 兜底；只处理 threadId 与本会话线程完全相等的请求。
+  收到 show 帧后向客户端发 elicitation/create：mode "form"、sessionId、toolCallId（取
+  metadata.toolCallId）、requestedSchema 由 questions 生成（options→oneOf/enum，multiSelect→array），
+  _meta.lody.elicitation = { version: 1, questions } 保留 header/question/multiSelect/options/
+  allowCustomAnswer。accept 时把 content 映射回 answers [{ selected, custom? }] 并 POST；
+  decline/cancel/超时/取消一律 POST decline；404/409 忽略。回合结束、取消或关闭时对未答问题
+  发 decline 并关闭该 WebSocket。Alma 在没有任何监听者时会立即 decline，所以必须事前连上。
+- worktreeProject：宣告 _meta.lody.worktreeProject = { version: 1 }。session/new|load|resume|fork
+  接受 _meta.lody.worktreeProject { version: 1, originProjectPath }，校验其为绝对路径且目录存在
+  （否则 -32602）；不改变 cwd，也不传给 Alma（Alma 线程没有该字段）。
 - 模型与推理档位：从 GET /api/models 读取，经 configOptions 和
   session/set_config_option 切换，下一轮 generate_response 携带 model / reasoningEffort。
 - Lody 扩展：_lody/session/usage_update（多模型累计 modelUsage、delta、
@@ -217,33 +281,51 @@ Lody 的自定义 ACP 命令按 POSIX 风格分词后直接启动 argv，不经�
 - 提示内容：text、resource_link、内嵌 resource（文本或图片）、image（PNG/JPEG/GIF/WebP
   base64）按顺序映射；音频明确拒绝。大于 64 KiB 的合法单帧和图片已通过集成测试。
 
-八、暂不支持或未宣告的功能
+八、明确不做（附证据理由）
 --------------------------
-- 不支持非回环 Alma、HTTPS、带用户名密码或重定向的端点；不支持远程连接 Alma。
-- 不支持音频输入、MCP http/sse 传输、session/delete、additionalDirectories、
-  systemPrompt，以及 session/new 中的 configOptions 参数。
-- 不宣告 Lody 的 promptSuggestions、steering、compaction、tasks、goal、
-  sessionActivity、rateLimits、worktreeProject、sessionHistory、mcpApps 等扩展能力。
-- 不修改 Alma 全局配置（不调用 settings、providers、mcp-servers 等接口），
-  不把全局工具注册当作会话隔离。
-- 不把 Lody MCP 工具注册进 Alma：Alma 没有单会话 MCP 注册入口，注册 MCP server
-  只能写全局配置，因此 Lody MCP 工具仍只能由显式 /tools、/tool 命令手动调用，
-  模型不能自动调用它们。
-- 模型可以使用 Alma 原生工具（如 Bash、Read、Write），但需要审批的调用会逐次经
-  ACP session/request_permission 确认；未获得 allow_once 的调用不会执行。
+以下能力经查 Alma 0.4.3076 的 HTTP/WS API 后确认无法真实映射，因此不宣告、不实现；
+写明理由以免宿主以为已支持。
+
+- rateLimits：Alma 没有 rate limit 接口，只有 GET /api/usage/stats（用量统计）与
+  /api/threads/<id>/context-usage（上下文占用）；用量已由 usage 能力单独上报。
+- promptSuggestions：Alma 没有 prompt 建议的端点，WS 事件表里也没有任何 suggest 事件；
+  只有与本功能无关的 /api/project-suggestions 与 /api/activity-recorder/suggestions。
+- mcpApps：Alma 没有 MCP Apps 概念（无 ui:// 资源与 _lody/mcp_apps/* 语义）。
+- MCP http/sse 传输：Alma 没有按会话注册 MCP server 的入口，MCP server 只能全局注册，
+  再在每回合通过 WS generate_response 的 enabledMCPServerIds 选择；适配器只支持会话级
+  stdio MCP（仅用于本地 /tools 手动调用），不伪造 http/sse 能力。
+- additionalDirectories、systemPrompt：Alma 线程没有这些字段。附加目录是 workspace 级
+  （workspace.additionalPaths），system prompt 没有线程级覆盖，所以 session/new 里收到它们
+  会按 -32602 拒绝，而不是静默忽略。
+- session/set_mode：Alma 没有线程级 mode 或权限档；readOnly 只在 WS 每回合生效，
+  plan-mode 是全局开关，都不是 ACP 的 session mode。
+- _session/*：那是 Codex / Claude 适配器给 JetBrains Air 的私有扩展（被 AIR 的 sessionIndex
+  门控），Lody 宿主代码里没有调用，本适配器也不实现。
+- tasks（background/scheduled）：不宣告。Alma 只暴露 run-status 的计数
+  （activity.backgroundShells / backgroundTasks），Bash 工具 part 没有 shell_id，
+  没有稳定的 task id、状态与生命周期事件，无法按 LodyTaskMeta 的 kind:"background"
+  绑定到具体 tool_call；强行宣告只会让客户端显示无法操作的控制项。scheduled 同样不做
+  （Alma 有 loop / scheduled-send，但没有对应的 Lody task 事件契约）。
+- 音频输入：Alma 发送接口与前端都不接受音频块。
+- session/new 的 configOptions 参数：模型选择走 config option / _meta.lody.sessionConfig，
+  Alma 不需要每次新建会话都传一整组 configOptions。
+- 非回环 Alma、HTTPS、带凭据或重定向的端点：适配器只连本机回环 HTTP。
+- 不修改 Alma 全局配置（settings、providers、mcp-servers），不把全局工具注册当作会话隔离。
+- 不把 Lody MCP 工具注册进 Alma：Alma 没有单会话 MCP 注册入口，模型不能自动调用这些工具，
+  只能由显式 /tools、/tool <工具名> [JSON 参数] 手动调用（每次仍逐次审批）。
 - 不读取或修改非本连接器创建的线程；不直接访问 Alma 数据库或迁移。
-- 不支持原生（真正隐藏的）归档：只宣告 title-marker，不修改 gtdStatus，也不级联任何线程；
-  代价是已归档线程在 Alma 自己的列表里仍可能可见。
 - 不发布 npm 包、不部署、不合并生产分支。
-- 已验证：真实 Alma 0.4.3076（Go 前端）+ 适配器 0c39915，在 ALMA_HEADLESS=1 与
-  ALMA_TOOL_APPROVAL=ask 下 allow_once / reject_once 两条审批路径已实测通过，均无
-  <｜｜DSML｜｜ 文本；allow 路径收到 ACP session/request_permission
-  （toolCall rawInput 含 rm 命令）并实际执行；reject 路径工具 failed
-  （[Bash Permission] Command denied by user.），目标文件保留、标记未生成、回合正常
-  结束；pending 审批请求被适配器 POST 正确清理。
-- 未验证：真实 Lody 界面点击联调、Node-only 模式、不同模型与不同风险命令的全量覆盖。
-  已做的是真实命令入口 + 协议层 + Alma 后端 + 受控回环 HTTP/WebSocket 服务，以及
-  一次对默认回环地址的 --check 探测。
+
+验证状态：
+- 已验证（受控 fake Alma + 协议层 + 集成测试）：session/delete、session/status、
+  session/options、session/set_model、goal、steering、sessionActivity、sessionHistory、
+  subagents list/cancel/output 与事件、compaction 工具生命周期、elicitation 桥、
+  worktreeProject 参数校验、native 归档（metadata.gtdStatus）。
+- 未验证：以上新能力都还没有在真实 Alma 0.4.3076 上逐个跑通（本轮只做协议/单测/集成测试，
+  按任务限制没有发真实模型请求、没有改 Alma 配置），也没有在真实 Lody 界面点击联调。
+- 已验证（真实 Alma，历史轮次）：ALMA_HEADLESS=1 + ALMA_TOOL_APPROVAL=ask 下的
+  allow_once / reject_once 两条审批路径，均无 <｜｜DSML｜｜ 文本；allow 路径实际执行 rm，
+  reject 路径工具 failed 且目标文件保留；pending 审批被正确清理。
 
 九、常见错误
 ------------
@@ -286,7 +368,7 @@ npm run verify 会串行运行 ACP、Alma、集成测试，并执行 scripts/ver
 - 审批只提供单次允许或拒绝，不提供 allow_always，不写授权，也不修改 Alma 设置。
 - Lody MCP 工具不会被模型自动调用，仍需手动 /tools、/tool。
 - 真实 Alma 的线程归属依赖私有记录；不要在多个状态目录间复制记录，也不要伪造记录。
-- 标题、fork、归档、用量等行为只在对应 Alma API 与私有记录校验通过时生效。
-- 归档只改自己线程的标题标记，见第七节；不修改 Alma 状态，因此也没有级联边界问题。
+- 标题、fork、归档、delete、goal、用量等行为只在对应 Alma API 与私有记录校验通过时生效。
+- 归档只写自己线程的 metadata.gtdStatus（Alma 会按 leadParentId 自行级联子线程），见第七节。
 - 默认状态目录只用于正常运行；自动化测试、验证和排查请始终显式传入隔离的 --state-dir。
 - 不要用本适配器修改 Alma 全局设置、登录凭据或计费配置。

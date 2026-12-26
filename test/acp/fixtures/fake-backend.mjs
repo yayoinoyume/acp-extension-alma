@@ -52,7 +52,7 @@ function capabilitiesFor(profile) {
     sessionArchive: { version: 1, mode: "native" },
     rateLimits: { version: 1, query: true },
     worktreeProject: { version: 1 },
-    subagents: { version: 1, lifecycle: true },
+    subagents: { version: 1, lifecycle: true, list: true, cancel: true, output: true },
     goal: { version: 1, actions: ["set", "pause", "resume", "clear"] },
     steering: { version: 1, transport: "request", upstreamTurn: "same", configPolicy: "active" },
     tasks: { version: 1, background: true },
@@ -71,6 +71,7 @@ function capabilitiesFor(profile) {
     additionalDirectories: {},
     systemPrompt: {},
     delete: {},
+    status: {},
   };
   if (profile === "no-archive") {
     delete lody.sessionArchive;
@@ -119,6 +120,7 @@ export function createFakeBackend(options = {}) {
   const env = options.env || {};
   let usageTurn = 0;
   const hangOnce = new Set();
+  const deletedSessions = new Set();
 
   function record(event) {
     if (!env.ACP_BACKEND_RECORD_FILE) return;
@@ -369,6 +371,25 @@ export function createFakeBackend(options = {}) {
       },
     };
     if (!minimal) {
+      session.goalControl = async (goalArgs = {}) => {
+        record({ event: "goalControlSession", sessionId: sid, action: goalArgs.action, objective: goalArgs.objective ?? null });
+        if (closed) throw almaError("Session is closed", "ALMA_NOT_FOUND");
+        if (goalArgs.action === "clear") return { goal: null };
+        if (goalArgs.action === "set" && (typeof goalArgs.objective !== "string" || !goalArgs.objective.trim())) {
+          throw almaError("goal objective must be non-empty", "ALMA_INVALID_PARAMS");
+        }
+        return {
+          goal: {
+            objective: typeof goalArgs.objective === "string" && goalArgs.objective ? goalArgs.objective : "existing goal",
+            status: goalArgs.action === "pause" ? "paused" : "active",
+          },
+        };
+      };
+      session.steer = async (steerArgs = {}) => {
+        record({ event: "steerSession", sessionId: sid, text: steerArgs.text ?? "" });
+        if (closed) throw almaError("Session is closed", "ALMA_NOT_FOUND");
+        return { outcome: steerArgs.text === "FAIL" ? "failed" : "injected" };
+      };
       session.setConfigOption = async ({ configId, value }) => {
         record({ event: "setConfigOption", sessionId: sid, configId, value });
         if (closed) throw almaError("Session is closed", "ALMA_NOT_FOUND");
@@ -464,5 +485,84 @@ export function createFakeBackend(options = {}) {
       return { title: title.trim().replace(/\s+/g, " ").slice(0, 80) };
     };
   }
+  backend.deleteSession = async ({ sessionId, signal } = {}) => {
+    record({ event: "deleteSession", sessionId });
+    if (signal && signal.aborted) throw almaError("Request cancelled", "ALMA_ABORTED");
+    if (isMissing(sessionId) || deletedSessions.has(sessionId)) throw almaError("Session not found", "ALMA_NOT_FOUND");
+    if (typeof sessionId === "string") deletedSessions.add(sessionId);
+    return {};
+  };
+  backend.getSessionStatus = async ({ sessionId, signal } = {}) => {
+    record({ event: "getSessionStatus", sessionId });
+    if (signal && signal.aborted) throw almaError("Request cancelled", "ALMA_ABORTED");
+    if (isMissing(sessionId)) throw almaError("Session not found", "ALMA_NOT_FOUND");
+    return { status: typeof sessionId === "string" && sessionId.startsWith("saved") ? "saved" : "open" };
+  };
+  backend.getSessionOptions = async ({ cwd, sessionId, signal } = {}) => {
+    record({ event: "getSessionOptions", cwd: cwd ?? null, sessionId: sessionId ?? null });
+    if (signal && signal.aborted) throw almaError("Request cancelled", "ALMA_ABORTED");
+    if (typeof sessionId === "string" && isMissing(sessionId)) throw almaError("Session not found", "ALMA_NOT_FOUND");
+    return {
+      configOptions: [
+        { id: "model", name: "Model", description: "Model selector", category: "model", type: "select", currentValue: "model-1", options: MODEL_OPTIONS },
+      ],
+    };
+  };
+  backend.goalControl = async ({ sessionId, action, objective, signal } = {}) => {
+    record({ event: "goalControl", sessionId, action, objective: objective ?? null });
+    if (signal && signal.aborted) throw almaError("Request cancelled", "ALMA_ABORTED");
+    if (isMissing(sessionId)) throw almaError("Session not found", "ALMA_NOT_FOUND");
+    if (action === "set" && (typeof objective !== "string" || !objective.trim())) throw almaError("goal objective must be non-empty", "ALMA_INVALID_PARAMS");
+    if (action === "clear") return { goal: null };
+    return {
+      goal: {
+        objective: typeof objective === "string" && objective ? objective : "existing goal",
+        status: action === "pause" ? "paused" : "active",
+        iterations: 1,
+      },
+    };
+  };
+  backend.steer = async ({ sessionId, text, signal } = {}) => {
+    record({ event: "steer", sessionId, text });
+    if (signal && signal.aborted) throw almaError("Request cancelled", "ALMA_ABORTED");
+    if (isMissing(sessionId)) throw almaError("Session not found", "ALMA_NOT_FOUND");
+    return { outcome: text === "FAIL" ? "failed" : "injected" };
+  };
+  backend.listSubagents = async ({ sessionId, activeOnly, signal } = {}) => {
+    record({ event: "listSubagents", sessionId, activeOnly: activeOnly ?? null });
+    if (signal && signal.aborted) throw almaError("Request cancelled", "ALMA_ABORTED");
+    if (isMissing(sessionId)) throw almaError("Session not found", "ALMA_NOT_FOUND");
+    const tasks = [
+      { taskId: "task-run", description: "running subagent", status: "running", startedAtEpochSeconds: 100, endedAtEpochSeconds: null },
+      { taskId: "task-done", description: "finished subagent", status: "completed", startedAtEpochSeconds: 90, endedAtEpochSeconds: 95 },
+    ];
+    return { tasks: activeOnly === true ? tasks.filter((task) => task.status === "running") : tasks };
+  };
+  backend.cancelSubagent = async ({ sessionId, taskId, reason, signal } = {}) => {
+    record({ event: "cancelSubagent", sessionId, taskId, reason: reason ?? null });
+    if (signal && signal.aborted) throw almaError("Request cancelled", "ALMA_ABORTED");
+    if (isMissing(sessionId)) throw almaError("Session not found", "ALMA_NOT_FOUND");
+    return {};
+  };
+  backend.readSubagentOutput = async ({ sessionId, taskId, tail, signal } = {}) => {
+    record({ event: "readSubagentOutput", sessionId, taskId, tail: tail ?? null });
+    if (signal && signal.aborted) throw almaError("Request cancelled", "ALMA_ABORTED");
+    if (isMissing(sessionId)) throw almaError("Session not found", "ALMA_NOT_FOUND");
+    let output = "output for " + taskId;
+    if (typeof tail === "number") output = output.slice(-tail);
+    return { output };
+  };
+  backend.readSessionHistory = async ({ sessionId, signal } = {}) => {
+    record({ event: "readSessionHistory", sessionId });
+    if (signal && signal.aborted) throw almaError("Request cancelled", "ALMA_ABORTED");
+    if (isMissing(sessionId)) throw almaError("Session not found", "ALMA_NOT_FOUND");
+    return {
+      updates: [
+        { sessionUpdate: "user_message_chunk", content: { type: "text", text: "history user " + sessionId } },
+        { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "history agent " + sessionId } },
+      ],
+    };
+  };
+
   return backend;
 }

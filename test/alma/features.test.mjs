@@ -136,7 +136,8 @@ test('backend capabilities depend on stateDir and unsupported persistent feature
   assert.equal(without.agentCapabilities.sessionCapabilities.resume, undefined);
   assert.equal(without.agentCapabilities.sessionCapabilities.list, undefined);
   assert.equal(without.agentCapabilities.sessionCapabilities.fork, undefined);
-  assert.equal(without.agentCapabilities.sessionCapabilities.delete, undefined);
+  assert.notEqual(without.agentCapabilities.sessionCapabilities.delete, undefined);
+  assert.notEqual(without.agentCapabilities.sessionCapabilities.status, undefined);
   assert.equal(without.agentCapabilities.sessionCapabilities.additionalDirectories, undefined);
   assert.equal(without.agentCapabilities.sessionCapabilities.systemPrompt, undefined);
   assert.equal(without.agentCapabilities._meta.lody.usage.version, 1);
@@ -144,8 +145,19 @@ test('backend capabilities depend on stateDir and unsupported persistent feature
   assert.equal(without.agentCapabilities._meta.lody.subagentEvents.version, 1);
   assert.equal(without.agentCapabilities._meta.lody.forkAtTurn, undefined);
   assert.equal(without.agentCapabilities._meta.lody.sessionArchive, undefined);
-  assert.equal(without.agentCapabilities._meta.lody.steering, undefined);
-  assert.equal(without.agentCapabilities._meta.lody.compaction, undefined);
+  assert.deepEqual(without.agentCapabilities._meta.lody.steering, { version: 1, transport: 'request', upstreamTurn: 'same', configPolicy: 'active' });
+  assert.deepEqual(without.agentCapabilities._meta.lody.goal, {
+    version: 1,
+    actions: ['set', 'pause', 'resume', 'clear'],
+    controlActions: ['pause', 'clear'],
+    promptActions: ['set', 'resume'],
+  });
+  assert.deepEqual(without.agentCapabilities._meta.lody.subagents, { version: 1, lifecycle: true, list: true, cancel: true, output: true });
+  assert.deepEqual(without.agentCapabilities._meta.lody.compaction, { version: 1 });
+  assert.deepEqual(without.agentCapabilities._meta.lody.sessionHistory, { version: 1 });
+  assert.deepEqual(without.agentCapabilities._meta.lody.sessionActivity, { version: 1 });
+  assert.deepEqual(without.agentCapabilities._meta.lody.worktreeProject, { version: 1 });
+  assert.equal(without.agentCapabilities._meta.lody.tasks, undefined);
   await assert.rejects(() => without.listSessions({}), (err) => err.code === 'ALMA_UNSUPPORTED');
   await assert.rejects(() => without.setArchived({ sessionId: 's', archived: true }), (err) => err.code === 'ALMA_UNSUPPORTED');
   await assert.rejects(() => without.openSession({ action: 'load', sessionId: 's', cwd: '/work/project' }), (err) => err.code === 'ALMA_NOT_FOUND');
@@ -156,7 +168,9 @@ test('backend capabilities depend on stateDir and unsupported persistent feature
   assert.notEqual(withDir.agentCapabilities.sessionCapabilities.list, undefined);
   assert.notEqual(withDir.agentCapabilities.sessionCapabilities.fork, undefined);
   assert.equal(withDir.agentCapabilities._meta.lody.forkAtTurn.version, 1);
-  assert.deepEqual(withDir.agentCapabilities._meta.lody.sessionArchive, { version: 1, mode: 'title-marker' });
+  assert.deepEqual(withDir.agentCapabilities._meta.lody.sessionArchive, { version: 1, mode: 'native' });
+  assert.notEqual(withDir.agentCapabilities.sessionCapabilities.delete, undefined);
+  assert.notEqual(withDir.agentCapabilities.sessionCapabilities.status, undefined);
   assert.deepEqual(await listFiles(dir), []);
 });
 
@@ -416,33 +430,31 @@ test('titles, title frames, fork positioning and reversible single-thread archiv
   const parentThread = server.threads.find((x) => x.id === thread1);
   const titleBeforeArchive = parentThread.title;
   const leadChild = server.seedThread({ id: 'lead-child', workspaceId: parentThread.workspaceId, title: 'lead child', metadata: { leadParentId: thread1, gtdStatus: 'todo' } });
-  const leadChildBefore = JSON.stringify(leadChild.metadata);
   const archivePuts = () => server.requests.filter((r) => r.method === 'PUT' && r.path === '/api/threads/' + thread1);
   const putsBeforeArchive = archivePuts().length;
   assert.deepEqual(await backend.setArchived({ sessionId: 's1', archived: true }), {});
   assert.equal(archivePuts().length, putsBeforeArchive + 1);
-  const marker = archivePuts().slice(-1)[0].body.title.slice(titleBeforeArchive.length);
-  assert.match(marker, /^ \[alma-acp:[0-9a-f]{8}\]$/);
-  assert.deepEqual(archivePuts().slice(-1)[0].body, { title: titleBeforeArchive + marker });
-  assert.equal(parentThread.metadata.gtdStatus, undefined);
-  assert.equal(JSON.stringify(leadChild.metadata), leadChildBefore);
-  assert.equal(server.requests.some((r) => r.method === 'PUT' && r.body && typeof r.body.metadata === 'object' && r.body.metadata !== null && 'gtdStatus' in r.body.metadata), false);
-  assert.equal(server.requests.some((r) => r.path.includes(leadChild.id)), false);
+  assert.deepEqual(archivePuts().slice(-1)[0].body, { metadata: { gtdStatus: 'archived' } });
+  assert.equal(parentThread.title, titleBeforeArchive);
+  assert.equal(parentThread.metadata.gtdStatus, 'archived');
+  assert.equal(leadChild.metadata.gtdStatus, 'archived');
+  assert.equal(leadChild.metadata.leadStatusCascade.to, 'archived');
   assert.deepEqual(await backend.setArchived({ sessionId: 's1', archived: true }), {});
   assert.equal(archivePuts().length, putsBeforeArchive + 1);
   assert.deepEqual(await backend.setArchived({ sessionId: 's1', archived: false }), {});
   assert.equal(archivePuts().length, putsBeforeArchive + 2);
-  assert.deepEqual(archivePuts().slice(-1)[0].body, { title: titleBeforeArchive });
-  assert.equal(parentThread.title, titleBeforeArchive);
-  assert.equal(parentThread.metadata.gtdStatus, undefined);
-  assert.equal(JSON.stringify(leadChild.metadata), leadChildBefore);
+  assert.deepEqual(archivePuts().slice(-1)[0].body, { metadata: { gtdStatus: 'inbox' } });
+  assert.equal(parentThread.metadata.gtdStatus, 'inbox');
+  assert.equal(leadChild.metadata.gtdStatus, 'inbox');
+  assert.equal(leadChild.metadata.leadStatusCascade.to, 'inbox');
   assert.deepEqual(await backend.setArchived({ sessionId: 's1', archived: false }), {});
   assert.equal(archivePuts().length, putsBeforeArchive + 2);
   await backend.setArchived({ sessionId: 's1', archived: true });
   parentThread.title = 'User Renamed';
   assert.deepEqual(await backend.setArchived({ sessionId: 's1', archived: false }), {});
   assert.equal(parentThread.title, 'User Renamed');
-  assert.equal(archivePuts().length, putsBeforeArchive + 3);
+  assert.equal(parentThread.metadata.gtdStatus, 'inbox');
+  assert.equal(archivePuts().length, putsBeforeArchive + 4);
   await assert.rejects(() => backend.setArchived({ sessionId: 'unknown', archived: true }), (err) => err.code === 'ALMA_NOT_FOUND');
   await assert.rejects(() => backend.setArchived({ sessionId: 's1', archived: 'yes' }), (err) => err.code === 'ALMA_INVALID_PARAMS');
   assert.equal(server.requests.some((r) => r.method === 'DELETE'), false);
@@ -610,7 +622,7 @@ test('prompt maps reasoning, plan, title, subagent events and cumulative usage w
   assert.equal(snapshots[0].params.snapshot.parentToolCallId, 'call-1');
   assert.equal(snapshots[0].params.snapshot.modelId, 'prov-1:model-a');
   assert.equal(snapshots[0].params.snapshot.reasoningEffort, 'high');
-  assert.deepEqual(snapshots[0].params.snapshot.support, { stream: ['text', 'thought', 'tool', 'plan'], progress: false, outputRead: 'final_tail', cancel: false });
+  assert.deepEqual(snapshots[0].params.snapshot.support, { stream: ['text', 'thought', 'tool'], progress: true, outputRead: 'final_tail', cancel: true });
   assert.equal(snapshots[snapshots.length - 1].params.snapshot.state, 'completed');
   const subagentOutputs = subagentEvents.filter((e) => e.params.type === 'output');
   assert.equal(subagentOutputs.map((e) => e.params.update.content.text).join(''), 'sub agent');

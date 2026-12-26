@@ -14,6 +14,7 @@ import {
   isToolPart,
   toolNameOf,
   makeTitle,
+  mapAlmaGoalSnapshot,
 } from './shared.mjs';
 
 export const ALMA_NATIVE_TOOLS = [
@@ -41,6 +42,12 @@ const APPROVAL_POST_MAX_ATTEMPTS = 5;
 const HANDOFF_WS_CONNECT_MS = 2000;
 const HANDOFF_WS_RECONNECT_MAX = 2;
 const HANDOFF_WS_RECONNECT_DELAY_MS = 100;
+const ACTIVITY_POLL_MS = 1000;
+const GOAL_POLL_EVERY = 5;
+const QUESTION_WS_CONNECT_MS = 2000;
+const QUESTION_WS_RECONNECT_MAX = 2;
+const QUESTION_WS_RECONNECT_DELAY_MS = 100;
+const QUESTION_POLL_MS = 500;
 
 export async function probeAlma(options = {}) {
   const baseUrl = resolveEndpoint(options);
@@ -88,6 +95,7 @@ export function createAlmaSession(options = {}) {
   const timeouts = resolveTimeouts(options.timeouts);
   const wsUrl = toWebSocketUrl(baseUrl);
   const handoffWsUrl = toWebSocketUrl(baseUrl, '/ws/handoff/tool-approvals');
+  const questionWsUrl = toWebSocketUrl(baseUrl, '/ws/handoff/user-questions');
 
   let workspaceId = hasInitialThread ? options.workspaceId : null;
   let workspacePath = hasInitialThread && typeof options.workspacePath === 'string' ? path.resolve(options.workspacePath) : null;
@@ -102,6 +110,14 @@ export function createAlmaSession(options = {}) {
   let turnSequence = 0;
   const subagentState = new Map();
   let lastTurn = null;
+  let eventSink = null;
+  let monitorTimer = null;
+  let monitorRunning = false;
+  let monitorKicked = false;
+  let monitorTicks = 0;
+  let monitorAbort = null;
+  let lastActivity = null;
+  let lastGoalSnapshot;
 
   function messageState(turn, messageId) {
     let state = turn.messages.get(messageId);
@@ -134,6 +150,156 @@ export function createAlmaSession(options = {}) {
         turn.updateError = err instanceof Error ? err : almaError(String(err), 'ALMA_UPDATE_FAILED');
       }
     });
+  }
+
+  function emitSinkUpdate(update) {
+    if (!eventSink || typeof eventSink.update !== 'function') return;
+    try {
+      const result = eventSink.update(update);
+      if (result && typeof result.catch === 'function') result.catch(() => {});
+    } catch {}
+  }
+
+  function emitSinkNotification(method, params) {
+    if (!eventSink || typeof eventSink.notification !== 'function') return;
+    try {
+      const result = eventSink.notification(method, params);
+      if (result && typeof result.catch === 'function') result.catch(() => {});
+    } catch {}
+  }
+
+  function hasPendingApprovals() {
+    if (!activeTurn || !activeTurn.approvals) return false;
+    for (const state of activeTurn.approvals.values()) {
+      if (state && !state.done) return true;
+    }
+    return false;
+  }
+
+  function hasPendingQuestions() {
+    if (!activeTurn || !activeTurn.questions) return false;
+    for (const state of activeTurn.questions.values()) {
+      if (state && !state.done) return true;
+    }
+    return false;
+  }
+
+  function emitActivityState(state, backgroundTaskCount) {
+    if (!eventSink) return;
+    const count = Number.isSafeInteger(backgroundTaskCount) && backgroundTaskCount >= 0 ? backgroundTaskCount : 0;
+    const nextState = state === 'running' || state === 'requires_action' ? state : 'idle';
+    if (lastActivity && lastActivity.state === nextState && lastActivity.backgroundTaskCount === count) return;
+    lastActivity = { state: nextState, backgroundTaskCount: count };
+    emitSinkNotification('_lody/session/activity_update', { version: 1, sessionId, state: nextState, backgroundTaskCount: count });
+  }
+
+  function emitGoalSnapshot(snapshot) {
+    if (!eventSink) return;
+    const next = snapshot === null || snapshot === undefined ? null : snapshot;
+    if (lastGoalSnapshot !== undefined && JSON.stringify(lastGoalSnapshot) === JSON.stringify(next)) return;
+    if (lastGoalSnapshot === undefined && next === null) {
+      lastGoalSnapshot = null;
+      return;
+    }
+    lastGoalSnapshot = next;
+    emitSinkUpdate({ sessionUpdate: 'session_info_update', _meta: { lody: { goal: next } } });
+  }
+
+  function emitGoalFromAlma(goal) {
+    emitGoalSnapshot(mapAlmaGoalSnapshot(goal));
+  }
+
+  async function refreshMonitor() {
+    if (closed || !eventSink) return;
+    const signal = monitorAbort ? monitorAbort.signal : undefined;
+    if (threadId) {
+      try {
+        const status = await requestJson(baseUrl, 'GET', '/api/threads/' + encodeURIComponent(threadId) + '/run-status', undefined, { timeoutMs: timeouts.requestMs, signal });
+        if (closed || !eventSink) return;
+        const activity = status && typeof status.activity === 'object' && status.activity ? status.activity : {};
+        const shells = typeof activity.backgroundShells === 'number' && Number.isFinite(activity.backgroundShells) && activity.backgroundShells > 0 ? Math.floor(activity.backgroundShells) : 0;
+        const tasks = typeof activity.backgroundTasks === 'number' && Number.isFinite(activity.backgroundTasks) && activity.backgroundTasks > 0 ? Math.floor(activity.backgroundTasks) : 0;
+        const busy = status && status.busy === true;
+        let state = busy ? 'running' : 'idle';
+        if (hasPendingApprovals() || hasPendingQuestions()) state = 'requires_action';
+        emitActivityState(state, shells + tasks);
+      } catch {}
+      if (monitorTicks % GOAL_POLL_EVERY === 0 && !closed && eventSink) {
+        try {
+          const payload = await requestJson(baseUrl, 'GET', '/api/threads/' + encodeURIComponent(threadId) + '/goal', undefined, { timeoutMs: timeouts.requestMs, signal });
+          if (!closed && eventSink) emitGoalFromAlma(payload && typeof payload === 'object' ? payload.goal : null);
+        } catch {}
+      }
+    }
+    monitorTicks += 1;
+  }
+
+  function scheduleMonitor(delay) {
+    if (closed || !eventSink || monitorTimer) return;
+    monitorTimer = setTimeout(() => {
+      monitorTimer = null;
+      runMonitor();
+    }, delay);
+  }
+
+  async function runMonitor() {
+    if (closed || !eventSink) return;
+    if (monitorRunning) {
+      monitorKicked = true;
+      return;
+    }
+    monitorRunning = true;
+    try {
+      await refreshMonitor();
+    } catch {}
+    monitorRunning = false;
+    if (closed || !eventSink) return;
+    if (monitorKicked) {
+      monitorKicked = false;
+      scheduleMonitor(0);
+    } else {
+      scheduleMonitor(ACTIVITY_POLL_MS);
+    }
+  }
+
+  function kickMonitor() {
+    if (closed || !eventSink) return;
+    if (monitorRunning) {
+      monitorKicked = true;
+      return;
+    }
+    if (monitorTimer) {
+      clearTimeout(monitorTimer);
+      monitorTimer = null;
+    }
+    scheduleMonitor(0);
+  }
+
+  function startMonitor() {
+    if (monitorTimer || monitorRunning) return;
+    monitorAbort = new AbortController();
+    if (threadId) kickMonitor();
+    else scheduleMonitor(ACTIVITY_POLL_MS);
+  }
+
+  function stopMonitor() {
+    if (monitorTimer) {
+      clearTimeout(monitorTimer);
+      monitorTimer = null;
+    }
+    if (monitorAbort) {
+      try {
+        monitorAbort.abort();
+      } catch {}
+      monitorAbort = null;
+    }
+    monitorKicked = false;
+  }
+
+  function setEventSink(sink) {
+    eventSink = sink && typeof sink === 'object' ? sink : null;
+    if (eventSink) startMonitor();
+    else stopMonitor();
   }
 
   function emitChunk(turn, messageId, kind, text) {
@@ -204,6 +370,49 @@ export function createAlmaSession(options = {}) {
     return [{ type: 'content', content: { type: 'text', text } }];
   }
 
+  function isSubagentToolName(name) {
+    return name === 'Task' || name === 'Agent';
+  }
+
+  function mapSubagentTaskStatus(status, output, errorText) {
+    if (typeof status === 'string') {
+      const value = status.toLowerCase();
+      if (value === 'running' || value === 'in_progress' || value === 'pending' || value === 'active') return 'in_progress';
+      if (value === 'completed' || value === 'complete' || value === 'success' || value === 'succeeded' || value === 'done') return 'completed';
+      if (value === 'failed' || value === 'error' || value === 'errored' || value === 'killed' || value === 'cancelled' || value === 'canceled' || value === 'stopped' || value === 'timed_out' || value === 'timeout') return 'failed';
+    }
+    if (output && typeof output === 'object') {
+      if (typeof output.status === 'string') {
+        const mapped = mapSubagentTaskStatus(output.status, null, errorText);
+        if (mapped) return mapped;
+      }
+      if (typeof output.error === 'string' && output.error) return 'failed';
+    }
+    if (typeof errorText === 'string' && errorText) return 'failed';
+    if (status === 'completed') return 'completed';
+    if (status === 'failed') return 'failed';
+    if (status === 'in_progress') return 'in_progress';
+    return 'pending';
+  }
+
+  function buildTaskMeta(toolCallId, name, input, output, errorText, status) {
+    if (!isSubagentToolName(name)) return null;
+    const out = output && typeof output === 'object' && !Array.isArray(output) ? output : null;
+    const inp = input && typeof input === 'object' && !Array.isArray(input) ? input : {};
+    const taskId = out && typeof out.taskId === 'string' && out.taskId ? out.taskId : toolCallId;
+    const meta = {
+      version: 1,
+      taskId,
+      kind: 'subagent',
+      status: mapSubagentTaskStatus(out && out.status, out, errorText) || status || 'pending',
+    };
+    if (typeof inp.description === 'string' && inp.description) meta.description = inp.description;
+    else if (out && typeof out.description === 'string' && out.description) meta.description = out.description;
+    if (out && typeof out.result === 'string' && out.result) meta.summary = sanitizeSnippet(out.result, 200);
+    if (out && typeof out.error === 'string' && out.error) meta.error = sanitizeSnippet(out.error, 200);
+    return meta;
+  }
+
   function resolveDeltaToolCallId(state, delta) {
     if (typeof delta.toolCallId === 'string' && delta.toolCallId) {
       if (Number.isInteger(delta.partIndex) && delta.partIndex >= 0) state.partTools.set(delta.partIndex, delta.toolCallId);
@@ -241,13 +450,23 @@ export function createAlmaSession(options = {}) {
         }
       }
     }
+    const nextTaskMeta = buildTaskMeta(toolCallId, record.name, record.input, record.output, record.errorText, record.status);
+    if (nextTaskMeta && JSON.stringify(nextTaskMeta) !== JSON.stringify(record.taskMeta)) {
+      record.taskMeta = nextTaskMeta;
+      update._meta = { lody: { task: nextTaskMeta } };
+      changed = true;
+    } else if (!nextTaskMeta && record.taskMeta) {
+      record.taskMeta = null;
+    }
     if (changed) pushUpdate(turn, update);
   }
 
   function createToolRecord(turn, toolCallId, name, status, input, output, errorText, emitRawInput) {
-    const record = { name, status, input: input !== undefined ? cloneToolInput(input) : undefined, output, errorText, contentText: '' };
+    const taskMeta = buildTaskMeta(toolCallId, name, input, output, errorText, status);
+    const record = { name, status, input: input !== undefined ? cloneToolInput(input) : undefined, output, errorText, contentText: '', taskMeta };
     const update = { sessionUpdate: 'tool_call', toolCallId, title: name, name, status };
     if (emitRawInput) update.rawInput = input;
+    if (taskMeta) update._meta = { lody: { task: taskMeta } };
     pushUpdate(turn, update);
     if (status === 'completed' || status === 'failed') {
       const text = toolContentText(output, errorText);
@@ -424,6 +643,7 @@ export function createAlmaSession(options = {}) {
     }
     const state = { item, action: null, resolving: true, posting: false, postAttempts: 0, done: false };
     turn.approvals.set(item.requestId, state);
+    kickMonitor();
     const task = resolveApproval(turn, state)
       .catch(() => {})
       .finally(() => {
@@ -479,6 +699,7 @@ export function createAlmaSession(options = {}) {
       else if (state.postAttempts >= APPROVAL_POST_MAX_ATTEMPTS) state.done = true;
     } finally {
       state.posting = false;
+      kickMonitor();
     }
   }
 
@@ -552,6 +773,234 @@ export function createAlmaSession(options = {}) {
     }
     attachHandoffSocket(turn, ws);
     return true;
+  }
+
+  function questionAborted(turn) {
+    return turn.settled || turn.cancelRequested || closed || activeTurn !== turn || turn.questionAbort.signal.aborted;
+  }
+
+  function stopQuestionPolling(turn) {
+    if (turn.questionPollTimer) {
+      clearTimeout(turn.questionPollTimer);
+      turn.questionPollTimer = null;
+    }
+    try {
+      turn.questionAbort.abort();
+    } catch {}
+  }
+
+  function closeQuestionSocket(turn) {
+    if (turn.questionTimer) {
+      clearTimeout(turn.questionTimer);
+      turn.questionTimer = null;
+    }
+    const ws = turn.questionWs;
+    turn.questionWs = null;
+    if (!ws) return;
+    try {
+      if (turn.questionCloseListener) ws.removeEventListener('close', turn.questionCloseListener);
+      if (turn.questionErrorListener) ws.removeEventListener('error', turn.questionErrorListener);
+      if (turn.questionMessageListener) ws.removeEventListener('message', turn.questionMessageListener);
+    } catch {}
+    turn.questionCloseListener = null;
+    turn.questionErrorListener = null;
+    turn.questionMessageListener = null;
+    try {
+      if (ws.readyState === 0 || ws.readyState === 1) ws.close();
+    } catch {}
+  }
+
+  function handleQuestionRequest(turn, request) {
+    if (!turn.requestElicitation) return;
+    if (questionAborted(turn)) return;
+    if (!request || typeof request !== 'object' || Array.isArray(request)) return;
+    if (typeof threadId !== 'string' || !threadId) return;
+    if (typeof request.threadId !== 'string' || request.threadId !== threadId) return;
+    if (typeof request.requestId !== 'string' || !request.requestId) return;
+    if (!Array.isArray(request.questions) || request.questions.length === 0) return;
+    if (turn.questions.has(request.requestId)) return;
+    const state = { request, response: null, resolving: true, posting: false, done: false };
+    turn.questions.set(request.requestId, state);
+    kickMonitor();
+    const task = resolveQuestion(turn, state)
+      .catch(() => {})
+      .finally(() => {
+        state.resolving = false;
+        turn.questionTasks.delete(task);
+      });
+    turn.questionTasks.add(task);
+  }
+
+  function attachQuestionSocket(turn, ws) {
+    const onClose = () => {
+      try {
+        ws.removeEventListener('close', onClose);
+        ws.removeEventListener('error', onError);
+        ws.removeEventListener('message', onMessage);
+      } catch {}
+      if (turn.questionCloseListener === onClose) {
+        turn.questionCloseListener = null;
+        turn.questionErrorListener = null;
+        turn.questionMessageListener = null;
+      }
+      if (turn.questionWs !== ws) return;
+      turn.questionWs = null;
+      scheduleQuestionReconnect(turn);
+    };
+    const onError = () => {};
+    const onMessage = (event) => {
+      if (questionAborted(turn)) return;
+      let frame;
+      try {
+        const raw = typeof event.data === 'string' ? event.data : Buffer.from(event.data).toString('utf8');
+        frame = JSON.parse(raw);
+      } catch {
+        return;
+      }
+      if (frame && frame.type === 'show' && frame.request && typeof frame.request === 'object') handleQuestionRequest(turn, frame.request);
+    };
+    turn.questionWs = ws;
+    turn.questionCloseListener = onClose;
+    turn.questionErrorListener = onError;
+    turn.questionMessageListener = onMessage;
+    ws.addEventListener('close', onClose);
+    ws.addEventListener('error', onError);
+    ws.addEventListener('message', onMessage);
+    if (ws.readyState === 2 || ws.readyState === 3) onClose();
+  }
+
+  function scheduleQuestionReconnect(turn) {
+    if (questionAborted(turn) || turn.questionWs || turn.questionTimer) return;
+    if (turn.questionReconnects >= QUESTION_WS_RECONNECT_MAX) return;
+    turn.questionReconnects += 1;
+    turn.questionTimer = setTimeout(() => {
+      turn.questionTimer = null;
+      if (questionAborted(turn) || turn.questionWs) return;
+      openQuestionSocket(turn).catch(() => {
+        scheduleQuestionReconnect(turn);
+      });
+    }, QUESTION_WS_RECONNECT_DELAY_MS);
+  }
+
+  async function openQuestionSocket(turn) {
+    if (questionAborted(turn)) return false;
+    const ws = await connectWebSocket(questionWsUrl, Math.min(timeouts.connectMs, QUESTION_WS_CONNECT_MS), turn.abort.signal);
+    if (questionAborted(turn)) {
+      try {
+        ws.close();
+      } catch {}
+      return false;
+    }
+    attachQuestionSocket(turn, ws);
+    return true;
+  }
+
+  function scheduleQuestionPoll(turn) {
+    if (!turn.requestElicitation || questionAborted(turn) || turn.questionPollTimer) return;
+    turn.questionPollTimer = setTimeout(() => {
+      turn.questionPollTimer = null;
+      pollQuestions(turn).catch(() => {});
+    }, QUESTION_POLL_MS);
+  }
+
+  async function pollQuestions(turn) {
+    if (!turn.requestElicitation || questionAborted(turn)) return;
+    try {
+      const list = await requestJson(baseUrl, 'GET', '/api/handoff/user-questions', undefined, {
+        timeoutMs: timeouts.requestMs,
+        signal: turn.questionAbort.signal,
+      });
+      if (!questionAborted(turn) && Array.isArray(list)) {
+        for (const item of list) {
+          if (item && typeof item === 'object' && !Array.isArray(item)) handleQuestionRequest(turn, item);
+        }
+      }
+    } catch {}
+    scheduleQuestionPoll(turn);
+  }
+
+  function mapQuestionAnswers(questions, result) {
+    let content = null;
+    if (result && typeof result === 'object') {
+      if (result.content && typeof result.content === 'object' && !Array.isArray(result.content)) content = result.content;
+      else if (result.answers && typeof result.answers === 'object' && !Array.isArray(result.answers)) content = result.answers;
+      else if (result._meta && typeof result._meta === 'object' && result._meta.lody && typeof result._meta.lody === 'object' && result._meta.lody.answers && typeof result._meta.lody.answers === 'object' && !Array.isArray(result._meta.lody.answers)) content = result._meta.lody.answers;
+    }
+    if (!content) content = {};
+    const answers = [];
+    for (let index = 0; index < questions.length; index++) {
+      const q = questions[index] && typeof questions[index] === 'object' ? questions[index] : {};
+      const options = Array.isArray(q.options) ? q.options.map((option) => (option && typeof option.label === 'string' ? option.label : null)).filter(Boolean) : [];
+      const allowCustom = q.allowCustomAnswer === true || options.length === 0;
+      const key = 'question_' + index;
+      const raw = content[key];
+      const rawCustom = content[key + '__custom'];
+      const selected = [];
+      let custom = typeof rawCustom === 'string' ? rawCustom.trim() : '';
+      const values = Array.isArray(raw) ? raw : typeof raw === 'string' ? [raw] : [];
+      for (const value of values) {
+        if (typeof value !== 'string') continue;
+        if (options.includes(value)) selected.push(value);
+        else if (allowCustom && !custom) custom = value.trim();
+      }
+      if (!allowCustom && options.length > 0) custom = '';
+      const answer = { selected };
+      if (custom) answer.custom = custom;
+      answers.push(answer);
+    }
+    return answers;
+  }
+
+  async function postQuestionResponse(state) {
+    if (state.done || state.posting || !state.response) return;
+    state.posting = true;
+    try {
+      await requestJson(baseUrl, 'POST', '/api/handoff/user-questions', { requestId: state.request.requestId, response: state.response }, { timeoutMs: timeouts.requestMs });
+      state.done = true;
+    } catch (err) {
+      if (err && (err.status === 404 || err.status === 409)) state.done = true;
+      else state.done = true;
+    } finally {
+      state.posting = false;
+      kickMonitor();
+    }
+  }
+
+  async function resolveQuestion(turn, state) {
+    let result = null;
+    if (!questionAborted(turn)) {
+      try {
+        result = await turn.requestElicitation(state.request, turn.questionAbort.signal);
+      } catch {
+        result = null;
+      }
+    }
+    let response;
+    if (questionAborted(turn) || !result || typeof result !== 'object') {
+      response = { action: 'decline' };
+    } else if (result.action === 'accept') {
+      response = { action: 'accept', answers: mapQuestionAnswers(state.request.questions, result) };
+    } else if (result.action === 'decline' || result.action === 'cancel') {
+      response = { action: result.action };
+    } else {
+      response = { action: 'decline' };
+    }
+    state.response = response;
+    await postQuestionResponse(state);
+  }
+
+  function declinePendingQuestions(turn) {
+    if (!turn.questions) return;
+    for (const state of turn.questions.values()) {
+      if (!state || state.done || state.response) continue;
+      state.response = { action: 'decline' };
+      const task = postQuestionResponse(state)
+        .catch(() => {})
+        .finally(() => {
+          turn.questionTasks.delete(task);
+        });
+      turn.questionTasks.add(task);
+    }
   }
 
   function sendStopGeneration(turn) {
@@ -711,6 +1160,9 @@ export function createAlmaSession(options = {}) {
     }
     stopApprovalPolling(turn);
     closeHandoffSocket(turn);
+    stopQuestionPolling(turn);
+    closeQuestionSocket(turn);
+    declinePendingQuestions(turn);
     turn.approvals.clear();
     turn.cleanupSignals();
     try {
@@ -728,6 +1180,7 @@ export function createAlmaSession(options = {}) {
       } catch {}
     }
     if (activeTurn === turn) activeTurn = null;
+    kickMonitor();
     if (turn.sent) threadUncertain = !turn.confirmedEnd;
     (async () => {
       try {
@@ -755,6 +1208,10 @@ export function createAlmaSession(options = {}) {
     }
     stopApprovalPolling(turn);
     closeHandoffSocket(turn);
+    stopQuestionPolling(turn);
+    closeQuestionSocket(turn);
+    declinePendingQuestions(turn);
+    kickMonitor();
     if (turn.sent) {
       const sentStop = sendStopGeneration(turn);
       if (sentStop) {
@@ -775,6 +1232,18 @@ export function createAlmaSession(options = {}) {
       return;
     }
     finishTurn(turn, null, almaError('Alma connection closed before the turn completed', 'ALMA_DISCONNECTED'));
+  }
+
+  function emitSubagentProgress(turn, runId, state, toolName) {
+    if (!turn.onNotification) return;
+    state.toolCallCount = (state.toolCallCount || 0) + 1;
+    pushNotification(turn, '_lody/subagents/event', {
+      version: 1,
+      sessionId: options.sessionId,
+      runId,
+      type: 'progress',
+      progress: { lastToolName: toolName, toolCallCount: state.toolCallCount },
+    });
   }
 
   function emitSubagentParts(turn, runId, subagentMessageId, parts, state) {
@@ -805,6 +1274,7 @@ export function createAlmaSession(options = {}) {
         const update = { sessionUpdate: 'tool_call', toolCallId, title: name, name, status: mapToolStatus(part.state) };
         if (part.input !== undefined) update.rawInput = part.input;
         pushNotification(turn, '_lody/subagents/event', { version: 1, sessionId: options.sessionId, runId, type: 'output', update });
+        emitSubagentProgress(turn, runId, state, name);
       }
     }
   }
@@ -812,29 +1282,32 @@ export function createAlmaSession(options = {}) {
   function handleSubagentFrame(turn, type, data) {
     if (!turn.onNotification) return;
     const context = data && typeof data.context === 'object' ? data.context : null;
-    if (!context || typeof context.taskId !== 'string' || !context.taskId) return;
+    if (!context) return;
     const parentToolCallId = typeof context.parentToolCallId === 'string' && context.parentToolCallId ? context.parentToolCallId : undefined;
+    const taskId = typeof context.taskId === 'string' && context.taskId ? context.taskId : parentToolCallId;
+    if (!taskId) return;
     const subagentMessageId = typeof context.subagentMessageId === 'string' && context.subagentMessageId ? context.subagentMessageId : undefined;
-    const modelId = typeof context.model === 'string' && context.model ? context.model : undefined;
-    const reasoningEffort = typeof context.reasoningEffort === 'string' && context.reasoningEffort ? context.reasoningEffort : undefined;
+    const msgMeta = data && data.message && typeof data.message.metadata === 'object' && data.message.metadata ? data.message.metadata : data && data.finalMessage && typeof data.finalMessage.metadata === 'object' && data.finalMessage.metadata ? data.finalMessage.metadata : {};
+    const modelId = (typeof context.model === 'string' && context.model) || (typeof msgMeta.subagentModel === 'string' && msgMeta.subagentModel) || undefined;
+    const reasoningEffort = (typeof context.reasoningEffort === 'string' && context.reasoningEffort) || (typeof msgMeta.subagentEffort === 'string' && msgMeta.subagentEffort) || undefined;
     const baseSnapshot = {
       ...(parentToolCallId ? { parentToolCallId } : {}),
       ...(modelId ? { modelId } : {}),
       ...(reasoningEffort ? { reasoningEffort } : {}),
     };
-    const support = () => ({ stream: ['text', 'thought', 'tool', 'plan'], progress: false, outputRead: 'final_tail', cancel: false });
+    const support = () => ({ stream: ['text', 'thought', 'tool'], progress: true, outputRead: 'final_tail', cancel: Boolean(context.taskId) });
     if (type === 'subagent_message_added') {
       pushNotification(turn, '_lody/subagents/event', {
         version: 1,
         sessionId: options.sessionId,
-        runId: context.taskId,
+        runId: taskId,
         type: 'snapshot',
         snapshot: { state: 'running', ...baseSnapshot, support: support() },
       });
       if (subagentMessageId && data.message && Array.isArray(data.message.parts)) {
-        const state = { textEmitted: false, toolByPart: new Map() };
+        const state = { textEmitted: false, toolByPart: new Map(), toolCallCount: 0 };
         subagentState.set(subagentMessageId, state);
-        emitSubagentParts(turn, context.taskId, subagentMessageId, data.message.parts, state);
+        emitSubagentParts(turn, taskId, subagentMessageId, data.message.parts, state);
       }
       return;
     }
@@ -842,7 +1315,7 @@ export function createAlmaSession(options = {}) {
       if (!subagentMessageId) return;
       let state = subagentState.get(subagentMessageId);
       if (!state) {
-        state = { textEmitted: false, toolByPart: new Map() };
+        state = { textEmitted: false, toolByPart: new Map(), toolCallCount: 0 };
         subagentState.set(subagentMessageId, state);
       }
       const deltas = Array.isArray(data.deltas) ? data.deltas.slice() : [];
@@ -855,7 +1328,7 @@ export function createAlmaSession(options = {}) {
           pushNotification(turn, '_lody/subagents/event', {
             version: 1,
             sessionId: options.sessionId,
-            runId: context.taskId,
+            runId: taskId,
             type: 'output',
             update: {
               sessionUpdate: isReasoning ? 'agent_thought_chunk' : 'agent_message_chunk',
@@ -870,7 +1343,7 @@ export function createAlmaSession(options = {}) {
             pushNotification(turn, '_lody/subagents/event', {
               version: 1,
               sessionId: options.sessionId,
-              runId: context.taskId,
+              runId: taskId,
               type: 'output',
               update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: part.text }, messageId: subagentMessageId },
             });
@@ -878,7 +1351,7 @@ export function createAlmaSession(options = {}) {
             pushNotification(turn, '_lody/subagents/event', {
               version: 1,
               sessionId: options.sessionId,
-              runId: context.taskId,
+              runId: taskId,
               type: 'output',
               update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: part.text }, messageId: subagentMessageId },
             });
@@ -888,7 +1361,8 @@ export function createAlmaSession(options = {}) {
             const name = toolNameOf(part);
             const update = { sessionUpdate: 'tool_call', toolCallId, title: name, name, status: mapToolStatus(part.state) };
             if (part.input !== undefined) update.rawInput = part.input;
-            pushNotification(turn, '_lody/subagents/event', { version: 1, sessionId: options.sessionId, runId: context.taskId, type: 'output', update });
+            pushNotification(turn, '_lody/subagents/event', { version: 1, sessionId: options.sessionId, runId: taskId, type: 'output', update });
+            emitSubagentProgress(turn, taskId, state, name);
           }
         } else if (delta.type === 'tool_output_set') {
           let toolCallId = typeof delta.toolCallId === 'string' && delta.toolCallId ? delta.toolCallId : null;
@@ -897,7 +1371,7 @@ export function createAlmaSession(options = {}) {
           pushNotification(turn, '_lody/subagents/event', {
             version: 1,
             sessionId: options.sessionId,
-            runId: context.taskId,
+            runId: taskId,
             type: 'output',
             update: { sessionUpdate: 'tool_call_update', toolCallId, status: mapToolStatus(delta.state) },
           });
@@ -908,7 +1382,7 @@ export function createAlmaSession(options = {}) {
           pushNotification(turn, '_lody/subagents/event', {
             version: 1,
             sessionId: options.sessionId,
-            runId: context.taskId,
+            runId: taskId,
             type: 'output',
             update: { sessionUpdate: 'tool_call_update', toolCallId, status: mapToolStatus(delta.updates.state) },
           });
@@ -919,16 +1393,21 @@ export function createAlmaSession(options = {}) {
     if (type === 'subagent_message_completed') {
       const state = subagentMessageId ? subagentState.get(subagentMessageId) : null;
       if (subagentMessageId && data.finalMessage && Array.isArray(data.finalMessage.parts) && (!state || !state.textEmitted)) {
-        const finalState = state || { textEmitted: false, toolByPart: new Map() };
-        emitSubagentParts(turn, context.taskId, subagentMessageId, data.finalMessage.parts, finalState);
+        const finalState = state || { textEmitted: false, toolByPart: new Map(), toolCallCount: 0 };
+        emitSubagentParts(turn, taskId, subagentMessageId, data.finalMessage.parts, finalState);
       }
       if (subagentMessageId) subagentState.delete(subagentMessageId);
+      const snapshot = { state: 'completed', ...baseSnapshot, endedAtEpochSeconds: Math.floor(Date.now() / 1000), support: support() };
+      if (data && typeof data.error === 'string' && data.error) {
+        snapshot.state = 'failed';
+        snapshot.reason = { code: 'error', message: sanitizeSnippet(data.error) };
+      }
       pushNotification(turn, '_lody/subagents/event', {
         version: 1,
         sessionId: options.sessionId,
-        runId: context.taskId,
+        runId: taskId,
         type: 'snapshot',
-        snapshot: { state: 'completed', ...baseSnapshot, endedAtEpochSeconds: Math.floor(Date.now() / 1000), support: support() },
+        snapshot,
       });
     }
   }
@@ -983,6 +1462,61 @@ export function createAlmaSession(options = {}) {
       return;
     }
     armIdleTimer(turn);
+    if (type === 'thread_generating' || type === 'generation_completed' || type === 'generation_error' || type === 'generation_stopped' || type === 'thread_updated') kickMonitor();
+    if (type === 'goal_updated') {
+      emitGoalFromAlma(data ? data.goal : null);
+      return;
+    }
+    if (type === 'context_compaction_started') {
+      const startedAt = Date.now();
+      const toolCallId = 'compaction:' + threadId + ':' + startedAt;
+      turn.compaction = { toolCallId, startedAt, messageCount: data && Number.isFinite(data.messageCount) ? data.messageCount : undefined };
+      pushUpdate(turn, {
+        sessionUpdate: 'tool_call',
+        toolCallId,
+        title: 'Context compaction',
+        name: 'context_compaction',
+        kind: 'other',
+        status: 'in_progress',
+        rawInput: turn.compaction.messageCount !== undefined ? { messageCount: turn.compaction.messageCount } : {},
+        _meta: { lody: { activity: { version: 1, kind: 'context_compaction', automatic: true } } },
+      });
+      return;
+    }
+    if (type === 'context_compacted') {
+      const started = turn.compaction;
+      const toolCallId = started ? started.toolCallId : 'compaction:' + threadId + ':' + Date.now();
+      const success = !data || data.success !== false;
+      const activity = { version: 1, kind: 'context_compaction', automatic: true };
+      if (started) activity.durationMs = Math.max(0, Date.now() - started.startedAt);
+      if (data && typeof data.originalTokens === 'number' && Number.isFinite(data.originalTokens)) activity.usedTokensBefore = Math.max(0, Math.floor(data.originalTokens));
+      if (data && typeof data.compactedTokens === 'number' && Number.isFinite(data.compactedTokens)) activity.usedTokensAfter = Math.max(0, Math.floor(data.compactedTokens));
+      if (!success) activity.failureReason = data && typeof data.error === 'string' && data.error ? sanitizeSnippet(data.error) : 'compaction failed';
+      if (!started) {
+        pushUpdate(turn, {
+          sessionUpdate: 'tool_call',
+          toolCallId,
+          title: 'Context compaction',
+          name: 'context_compaction',
+          kind: 'other',
+          status: 'in_progress',
+          _meta: { lody: { activity: { version: 1, kind: 'context_compaction', automatic: true } } },
+        });
+      }
+      const summaryParts = [];
+      if (data && typeof data.originalTokens === 'number' && typeof data.compactedTokens === 'number') summaryParts.push(data.originalTokens + ' -> ' + data.compactedTokens + ' tokens');
+      if (data && typeof data.compactedMessageCount === 'number') summaryParts.push(data.compactedMessageCount + ' messages');
+      if (!success) summaryParts.push(activity.failureReason);
+      pushUpdate(turn, {
+        sessionUpdate: 'tool_call_update',
+        toolCallId,
+        status: success ? 'completed' : 'failed',
+        ...(summaryParts.length > 0 ? { content: toolContentBlocks(summaryParts.join(', ')) } : {}),
+        _meta: { lody: { activity } },
+      });
+      turn.compaction = null;
+      return;
+    }
     if (type === 'thread_generating') {
       if (data.isGenerating === true) turn.sawStart = true;
       return;
@@ -1132,6 +1666,7 @@ export function createAlmaSession(options = {}) {
       recordEnsured = true;
     }
     if (turn.cancelRequested) return;
+    kickMonitor();
     if (threadId && threadUncertain) {
       let status;
       try {
@@ -1180,6 +1715,19 @@ export function createAlmaSession(options = {}) {
         return;
       }
     }
+    if (turn.requestElicitation) {
+      try {
+        await openQuestionSocket(turn);
+      } catch {}
+      if (turn.cancelRequested || turn.settled) {
+        closeQuestionSocket(turn);
+        closeHandoffSocket(turn);
+        try {
+          ws.close();
+        } catch {}
+        return;
+      }
+    }
     const turnOptions = options.getTurnOptions ? options.getTurnOptions() : null;
     const model = turnOptions && typeof turnOptions.model === 'string' && turnOptions.model ? turnOptions.model : null;
     const reasoningEffort = turnOptions && typeof turnOptions.reasoningEffort === 'string' && turnOptions.reasoningEffort ? turnOptions.reasoningEffort : null;
@@ -1201,7 +1749,9 @@ export function createAlmaSession(options = {}) {
     }
     turn.sent = true;
     armIdleTimer(turn);
+    kickMonitor();
     if (turn.requestPermission) pollApprovals(turn).catch(() => {});
+    if (turn.requestElicitation) pollQuestions(turn).catch(() => {});
   }
 
   async function prompt(args = {}) {
@@ -1210,8 +1760,12 @@ export function createAlmaSession(options = {}) {
     const onUpdate = args ? args.onUpdate : undefined;
     const onNotification = args ? args.onNotification : undefined;
     const requestPermission = args ? args.requestPermission : undefined;
+    const requestElicitation = args ? args.requestElicitation : undefined;
     if (requestPermission !== undefined && typeof requestPermission !== 'function') {
       throw almaError('requestPermission must be a function', 'ALMA_INVALID_ARGUMENT');
+    }
+    if (requestElicitation !== undefined && typeof requestElicitation !== 'function') {
+      throw almaError('requestElicitation must be a function', 'ALMA_INVALID_ARGUMENT');
     }
     if (closed) throw almaError('Alma session is closed', 'ALMA_SESSION_CLOSED');
     let userParts;
@@ -1251,7 +1805,19 @@ export function createAlmaSession(options = {}) {
         handoffCloseListener: null,
         handoffErrorListener: null,
         handoffReconnects: 0,
+        questionWs: null,
+        questionTimer: null,
+        questionCloseListener: null,
+        questionErrorListener: null,
+        questionMessageListener: null,
+        questionReconnects: 0,
+        questionPollTimer: null,
+        questionAbort: new AbortController(),
+        questionTasks: new Set(),
+        questions: new Map(),
+        compaction: null,
         requestPermission: requestPermission || null,
+        requestElicitation: requestElicitation || null,
         queue: Promise.resolve(),
         updateError: null,
         messageIds: new Set(),
@@ -1292,7 +1858,7 @@ export function createAlmaSession(options = {}) {
   }
 
   function waitApprovalTasks(turn, timeoutMs) {
-    const tasks = [...turn.approvalTasks];
+    const tasks = [...turn.approvalTasks, ...turn.questionTasks];
     if (tasks.length === 0) return Promise.resolve();
     return new Promise((resolve) => {
       let settled = false;
@@ -1314,12 +1880,14 @@ export function createAlmaSession(options = {}) {
       return;
     }
     closed = true;
+    stopMonitor();
     closing = (async () => {
       const turn = activeTurn || lastTurn;
       if (activeTurn) await cancelTurn(activeTurn);
       if (turn) {
         await waitApprovalTasks(turn, Math.min(timeouts.requestMs, 2000));
         turn.approvals.clear();
+        turn.questions.clear();
       }
     })();
     await closing;
@@ -1353,5 +1921,66 @@ export function createAlmaSession(options = {}) {
     return { threadId, workspaceId, workspacePath };
   }
 
-  return { prompt, cancel, close, setTitle, getThreadInfo };
+  async function goalControl(args = {}) {
+    if (closed) throw almaError('Alma session is closed', 'ALMA_SESSION_CLOSED');
+    if (!threadId) throw almaError('Alma session was not found', 'ALMA_NOT_FOUND');
+    const result = await almaGoalControl({
+      baseUrl,
+      timeouts,
+      threadId,
+      action: args ? args.action : undefined,
+      objective: args ? args.objective : undefined,
+      signal: args ? args.signal : undefined,
+    });
+    emitGoalSnapshot(result.goal);
+    return result;
+  }
+
+  async function steer(args = {}) {
+    if (closed) throw almaError('Alma session is closed', 'ALMA_SESSION_CLOSED');
+    if (!threadId) return { outcome: 'failed' };
+    if (!activeTurn) return { outcome: 'failed' };
+    const text = args && typeof args.text === 'string' ? args.text : '';
+    if (!text.trim()) throw almaError('steer text must be non-empty', 'ALMA_INVALID_PARAMS');
+    try {
+      const result = await requestJson(
+        baseUrl,
+        'POST',
+        '/api/threads/' + encodeURIComponent(threadId) + '/send',
+        { text },
+        { timeoutMs: timeouts.requestMs, signal: args ? args.signal : undefined }
+      );
+      if (result && result.steered === true) return { outcome: 'injected' };
+      return { outcome: 'failed' };
+    } catch (err) {
+      if (err && err.code === 'ALMA_ABORTED') throw err;
+      return { outcome: 'failed' };
+    }
+  }
+
+  return { prompt, cancel, close, setTitle, getThreadInfo, setEventSink, goalControl, steer };
+}
+
+export async function almaGoalControl(args) {
+  const { baseUrl, timeouts, threadId, action, objective, signal } = args || {};
+  if (typeof threadId !== 'string' || !threadId) throw almaError('Alma session was not found', 'ALMA_NOT_FOUND');
+  const goalPath = '/api/threads/' + encodeURIComponent(threadId) + '/goal';
+  if (action === 'set') {
+    if (typeof objective !== 'string' || !objective.trim()) throw almaError('goal objective must be a non-empty string', 'ALMA_INVALID_PARAMS');
+    const response = await requestJson(baseUrl, 'PUT', goalPath, { condition: objective.trim() }, { timeoutMs: timeouts.requestMs, signal });
+    return { goal: mapAlmaGoalSnapshot(response && response.goal) };
+  }
+  if (action === 'pause' || action === 'resume') {
+    const currentPayload = await requestJson(baseUrl, 'GET', goalPath, undefined, { timeoutMs: timeouts.requestMs, signal });
+    const current = currentPayload && typeof currentPayload === 'object' ? currentPayload.goal : null;
+    if (!current || typeof current.condition !== 'string' || !current.condition) return { goal: null };
+    if (current.achievedAt !== undefined && current.achievedAt !== null) return { goal: mapAlmaGoalSnapshot(current) };
+    const response = await requestJson(baseUrl, 'PUT', goalPath, { condition: current.condition, paused: action === 'pause' }, { timeoutMs: timeouts.requestMs, signal });
+    return { goal: mapAlmaGoalSnapshot(response && response.goal) };
+  }
+  if (action === 'clear') {
+    await requestJson(baseUrl, 'DELETE', goalPath, undefined, { timeoutMs: timeouts.requestMs, signal });
+    return { goal: null };
+  }
+  throw almaError('Unsupported goal action', 'ALMA_INVALID_PARAMS');
 }

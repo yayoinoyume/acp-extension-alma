@@ -66,6 +66,7 @@ export async function startFakeAlma(options = {}) {
   const workspaces = new Map();
   const sockets = new Set();
   const handoffSockets = new Set();
+  const questionSockets = new Set();
   const events = [];
   const state = {
     health: options.health ?? { status: 'ok', version: '0.4.3056-fake' },
@@ -84,6 +85,15 @@ export async function startFakeAlma(options = {}) {
     handoffReject: options.handoffReject === true,
     runStatus: new Map(),
     holds: new Map(),
+    subagentsLive: options.subagentsLive instanceof Map ? options.subagentsLive : new Map(),
+    subagentTasks: new Set(options.subagentTasks ?? []),
+    subagentStopResponse: options.subagentStopResponse ?? null,
+    userQuestions: Array.isArray(options.userQuestions) ? options.userQuestions : [],
+    onUserQuestionResponse: options.onUserQuestionResponse ?? null,
+    questionReject: options.questionReject === true,
+    steerSteered: options.steerSteered === true,
+    goalAutoStart: options.goalAutoStart === true,
+    deletedThreads: [],
   };
   const messages = [];
   let workspaceSeq = 0;
@@ -220,8 +230,13 @@ export async function startFakeAlma(options = {}) {
       closed = true;
       sockets.delete(conn);
       if (handoffSockets.delete(conn)) events.push({ type: 'handoff_ws_close' });
+      if (questionSockets.delete(conn)) events.push({ type: 'question_ws_close' });
     });
     return conn;
+  }
+
+  function broadcastFrame(frame) {
+    for (const conn of sockets) conn.send(frame);
   }
 
   const server = http.createServer(async (req, res) => {
@@ -296,6 +311,37 @@ export async function startFakeAlma(options = {}) {
       res.end(JSON.stringify({ ok: true }));
       return;
     }
+    if (req.method === 'GET' && url.pathname === '/api/handoff/user-questions') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(state.userQuestions));
+      return;
+    }
+    if (req.method === 'POST' && url.pathname === '/api/handoff/user-questions') {
+      const requestId = body && typeof body.requestId === 'string' ? body.requestId : '';
+      const response = body && body.response && typeof body.response === 'object' && !Array.isArray(body.response) ? body.response : null;
+      const action = response && typeof response.action === 'string' ? response.action : '';
+      if (!requestId || !response || (action !== 'accept' && action !== 'decline' && action !== 'cancel')) {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Invalid question response' }));
+        return;
+      }
+      if (action === 'accept' && !Array.isArray(response.answers)) {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Answers required' }));
+        return;
+      }
+      const index = state.userQuestions.findIndex((item) => item && item.requestId === requestId);
+      if (index === -1) {
+        res.writeHead(409, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: false }));
+        return;
+      }
+      const [resolved] = state.userQuestions.splice(index, 1);
+      if (typeof state.onUserQuestionResponse === 'function') state.onUserQuestionResponse(resolved, response);
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
     if (req.method === 'POST' && url.pathname === '/api/workspaces/resolve-path') {
       const target = body && typeof body.path === 'string' ? body.path : null;
       if (!target) {
@@ -356,7 +402,79 @@ export async function startFakeAlma(options = {}) {
       res.end(JSON.stringify(threads.filter((t) => ids.includes(t.id))));
       return;
     }
+    if (req.method === 'DELETE') {
+      const threadDeleteMatch = /^\/api\/threads\/([^/]+)$/.exec(url.pathname);
+      if (threadDeleteMatch) {
+        const id = decodeURIComponent(threadDeleteMatch[1]);
+        const index = threads.findIndex((t) => t.id === id);
+        if (index === -1) {
+          res.writeHead(404, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Thread not found' }));
+          return;
+        }
+        threads.splice(index, 1);
+        state.deletedThreads.push(id);
+        state.runStatus.delete(id);
+        state.userQuestions = state.userQuestions.filter((item) => !item || item.threadId !== id);
+        broadcastFrame({ type: 'thread_deleted', data: { id } });
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+      const goalDeleteMatch = /^\/api\/threads\/([^/]+)\/goal$/.exec(url.pathname);
+      if (goalDeleteMatch) {
+        const id = decodeURIComponent(goalDeleteMatch[1]);
+        const thread = threads.find((t) => t.id === id);
+        if (!thread) {
+          res.writeHead(404, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: 'thread not found' }));
+          return;
+        }
+        const goal = thread.metadata && typeof thread.metadata.goal === 'object' && thread.metadata.goal ? thread.metadata.goal : null;
+        const cleared = goal && typeof goal.condition === 'string' ? goal.condition : null;
+        thread.metadata = { ...(thread.metadata || {}), goal: undefined };
+        broadcastFrame({ type: 'goal_updated', data: { threadId: id, goal: null } });
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ cleared }));
+        return;
+      }
+    }
     if (req.method === 'PUT') {
+      const goalPutMatch = /^\/api\/threads\/([^/]+)\/goal$/.exec(url.pathname);
+      if (goalPutMatch) {
+        const id = decodeURIComponent(goalPutMatch[1]);
+        const thread = threads.find((t) => t.id === id);
+        const condition = body && typeof body.condition === 'string' ? body.condition.trim() : '';
+        if (!condition) {
+          res.writeHead(400, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: 'condition is required' }));
+          return;
+        }
+        if (!thread) {
+          res.writeHead(404, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: 'thread not found' }));
+          return;
+        }
+        const existing = thread.metadata && typeof thread.metadata.goal === 'object' && thread.metadata.goal ? thread.metadata.goal : null;
+        const active = Boolean(existing && !existing.achievedAt);
+        let next;
+        let started = false;
+        if (active && body.paused !== undefined) {
+          next = { ...existing, pausedAt: body.paused ? Date.now() : undefined, evalFailures: undefined };
+        } else if (active && body.edit) {
+          next = { ...existing, condition: condition.slice(0, 4000) };
+        } else {
+          next = { condition: condition.slice(0, 4000), setAt: Date.now(), turnsEvaluated: 0 };
+          const status = state.runStatus.get(id);
+          started = state.goalAutoStart === true && !(status && status.busy === true);
+        }
+        if (next.pausedAt === undefined) delete next.pausedAt;
+        thread.metadata = { ...(thread.metadata || {}), goal: next };
+        broadcastFrame({ type: 'goal_updated', data: { threadId: id, goal: next } });
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ goal: next, started }));
+        return;
+      }
       const threadMatch = /^\/api\/threads\/([^/]+)$/.exec(url.pathname);
       if (threadMatch) {
         const id = decodeURIComponent(threadMatch[1]);
@@ -395,6 +513,51 @@ export async function startFakeAlma(options = {}) {
       }
     }
     if (req.method === 'POST') {
+      const sendMatch = /^\/api\/threads\/([^/]+)\/send$/.exec(url.pathname);
+      if (sendMatch) {
+        const id = decodeURIComponent(sendMatch[1]);
+        const text = body && typeof body.text === 'string' ? body.text.trim() : '';
+        if (!text) {
+          res.writeHead(400, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: 'text required' }));
+          return;
+        }
+        const thread = threads.find((t) => t.id === id);
+        if (!thread) {
+          res.writeHead(404, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Thread not found' }));
+          return;
+        }
+        const status = state.runStatus.get(id);
+        const busy = Boolean(status && status.busy === true);
+        if (busy || state.steerSteered === true) {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, threadId: id, steered: true }));
+          return;
+        }
+        res.writeHead(202, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, threadId: id, started: true, model: thread.model ?? null }));
+        return;
+      }
+      const stopMatch = /^\/api\/subagents\/([^/]+)\/stop$/.exec(url.pathname);
+      if (stopMatch) {
+        const taskId = decodeURIComponent(stopMatch[1]);
+        if (state.subagentStopResponse) {
+          const configured = state.subagentStopResponse;
+          res.writeHead(configured.status ?? 500, { 'content-type': 'application/json' });
+          res.end(JSON.stringify(configured.body ?? { error: 'scripted' }));
+          return;
+        }
+        if (state.subagentTasks.has(taskId)) {
+          state.subagentTasks.delete(taskId);
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: true }));
+          return;
+        }
+        res.writeHead(404, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: 'No subagent ' + taskId }));
+        return;
+      }
       const branchMatch = /^\/api\/threads\/([^/]+)\/branch$/.exec(url.pathname);
       if (branchMatch) {
         const sourceId = decodeURIComponent(branchMatch[1]);
@@ -454,6 +617,39 @@ export async function startFakeAlma(options = {}) {
       }
     }
     if (req.method === 'GET') {
+      const goalGetMatch = /^\/api\/threads\/([^/]+)\/goal$/.exec(url.pathname);
+      if (goalGetMatch) {
+        const id = decodeURIComponent(goalGetMatch[1]);
+        const thread = threads.find((t) => t.id === id);
+        if (!thread) {
+          res.writeHead(404, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Thread not found' }));
+          return;
+        }
+        const goal = thread.metadata && typeof thread.metadata.goal === 'object' && thread.metadata.goal ? thread.metadata.goal : null;
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ goal, active: Boolean(goal && !goal.achievedAt) }));
+        return;
+      }
+      const liveMatch = /^\/api\/threads\/([^/]+)\/subagents\/live$/.exec(url.pathname);
+      if (liveMatch) {
+        const id = decodeURIComponent(liveMatch[1]);
+        const live = state.subagentsLive.get(id);
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(Array.isArray(live) ? live : []));
+        return;
+      }
+      const subagentMessagesMatch = /^\/api\/threads\/([^/]+)\/subagent-messages$/.exec(url.pathname);
+      if (subagentMessagesMatch) {
+        const id = decodeURIComponent(subagentMessagesMatch[1]);
+        const list = messages
+          .filter((m) => m.threadId === id && (m.parentToolCallId || (m.metadata && typeof m.metadata.subagentTaskId === 'string')))
+          .slice()
+          .sort((a, b) => String(a.timestamp).localeCompare(String(b.timestamp)) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(list));
+        return;
+      }
       const messagesMatch = /^\/api\/threads\/([^/]+)\/messages$/.exec(url.pathname);
       if (messagesMatch) {
         const id = decodeURIComponent(messagesMatch[1]);
@@ -500,7 +696,8 @@ export async function startFakeAlma(options = {}) {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1');
     const isThreads = url.pathname === '/ws/threads';
     const isHandoff = url.pathname === '/ws/handoff/tool-approvals';
-    if (!isThreads && !isHandoff) {
+    const isQuestions = url.pathname === '/ws/handoff/user-questions';
+    if (!isThreads && !isHandoff && !isQuestions) {
       socket.end('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
       return;
     }
@@ -511,6 +708,10 @@ export async function startFakeAlma(options = {}) {
         return;
       }
     }
+    if (isQuestions && state.questionReject) {
+      socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+      return;
+    }
     const key = req.headers['sec-websocket-key'];
     if (!key) {
       socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
@@ -518,6 +719,7 @@ export async function startFakeAlma(options = {}) {
     }
     const accept = crypto.createHash('sha1').update(key + WS_GUID).digest('base64');
     if (isHandoff) events.push({ type: 'handoff_ws_open' });
+    if (isQuestions) events.push({ type: 'question_ws_open' });
     socket.write(
       'HTTP/1.1 101 Switching Protocols\r\n' +
         'Upgrade: websocket\r\n' +
@@ -528,6 +730,8 @@ export async function startFakeAlma(options = {}) {
     if (isThreads) {
       sockets.add(conn);
       if (state.sendSnapshot) conn.send({ type: 'generating_snapshot', data: { ids: [], compacting: [] } });
+    } else if (isQuestions) {
+      questionSockets.add(conn);
     } else {
       handoffSockets.add(conn);
     }
@@ -570,12 +774,12 @@ export async function startFakeAlma(options = {}) {
       state: options.state || (busy ? 'running' : 'idle'),
       activity: {
         generating,
-        sending: 0,
-        queuedSteers: 0,
-        pendingResumes: 0,
-        backgroundShells: 0,
-        backgroundTasks: 0,
-        goalRunning: false,
+        sending: Number.isInteger(options.sending) ? options.sending : 0,
+        queuedSteers: Number.isInteger(options.queuedSteers) ? options.queuedSteers : 0,
+        pendingResumes: Number.isInteger(options.pendingResumes) ? options.pendingResumes : 0,
+        backgroundShells: Number.isInteger(options.backgroundShells) ? options.backgroundShells : 0,
+        backgroundTasks: Number.isInteger(options.backgroundTasks) ? options.backgroundTasks : 0,
+        goalRunning: options.goalRunning === true,
       },
       ...(options.error ? { error: options.error } : {}),
     });
@@ -633,11 +837,27 @@ export async function startFakeAlma(options = {}) {
     return thread;
   }
 
+  function addPendingQuestion(request) {
+    if (!request || typeof request !== 'object') return;
+    if (!state.userQuestions.some((item) => item && item.requestId === request.requestId)) state.userQuestions.push(request);
+  }
+
+  function showQuestion(request) {
+    addPendingQuestion(request);
+    let delivered = 0;
+    for (const conn of questionSockets) {
+      if (conn.send({ type: 'show', request })) delivered += 1;
+    }
+    return delivered;
+  }
+
   async function close() {
     for (const conn of sockets) conn.drop();
     sockets.clear();
     for (const conn of handoffSockets) conn.drop();
     handoffSockets.clear();
+    for (const conn of questionSockets) conn.drop();
+    questionSockets.clear();
     await new Promise((resolve) => {
       server.close(() => resolve());
       if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
@@ -653,6 +873,7 @@ export async function startFakeAlma(options = {}) {
     messages,
     sockets,
     handoffSockets,
+    questionSockets,
     events,
     get handoffUpgradeRequests() {
       return handoffUpgradeRequests;
@@ -679,6 +900,11 @@ export async function startFakeAlma(options = {}) {
     },
     set onStop(fn) {
       state.onStop = fn;
+    },
+    addPendingQuestion,
+    showQuestion,
+    broadcastQuestion(frame) {
+      for (const conn of questionSockets) conn.send(frame);
     },
   };
 }
