@@ -1300,9 +1300,17 @@ export function createAlmaSession(options = {}) {
     } catch {}
   }
 
+  function sortedForSignature(value) {
+    if (Array.isArray(value)) return value.map(sortedForSignature);
+    if (!value || typeof value !== 'object') return value;
+    const sorted = {};
+    for (const key of Object.keys(value).sort()) sorted[key] = sortedForSignature(value[key]);
+    return sorted;
+  }
+
   function isReplayedCompactionFrame(type, data) {
     const now = Date.now();
-    const signature = type + '|' + JSON.stringify(data);
+    const signature = type + '|' + JSON.stringify(sortedForSignature(data));
     for (const entry of compactionFrameSeen) {
       if (entry && entry.signature === signature && now - entry.at < COMPACTION_FRAME_DEDUPE_MS) return true;
     }

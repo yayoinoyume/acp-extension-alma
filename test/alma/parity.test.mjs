@@ -749,6 +749,37 @@ test('a replayed started and compacted pair after completion stays one call', as
   await session.close();
 });
 
+test('a replayed pair with reordered keys stays one call', async (t) => {
+  const server = await startFakeAlma({ models: MODELS });
+  t.after(() => server.close());
+  const dir = await makeStateDir(t);
+  server.onGenerate = (frame, conn) => simpleCompletion(conn, frame.data.threadId, frame.data.threadId + '--replay-order');
+  const backend = createAlmaBackend({ baseUrl: server.url, stateDir: dir });
+  const session = await backend.openSession({ action: 'new', sessionId: 'compact-replay-order-1', cwd: '/work/project-a' });
+  const streamed = [];
+  session.setEventSink({ update: (update) => streamed.push(update) });
+  await session.prompt({ text: 'seed' });
+  const threadId = session.getThreadInfo().threadId;
+  await waitFor(() => server.sockets.size === 1);
+
+  server.broadcast({ type: 'context_compaction_started', data: { threadId, messageCount: 7 } });
+  server.broadcast({ type: 'context_compacted', data: { threadId, originalTokens: 850, compactedTokens: 140, compactedMessageCount: 7, success: true } });
+  const call = await waitFor(() => streamed.find((update) => update.sessionUpdate === 'tool_call' && update.name === 'context_compaction'));
+  const done = await waitFor(() => streamed.find((update) => update.sessionUpdate === 'tool_call_update' && update.toolCallId === call.toolCallId));
+  assert.equal(done.status, 'completed');
+
+  server.broadcast({ type: 'context_compaction_started', data: { messageCount: 7, threadId } });
+  server.broadcast({ type: 'context_compacted', data: { success: true, compactedMessageCount: 7, originalTokens: 850, compactedTokens: 140, threadId } });
+  server.broadcast({ type: 'context_compaction_started', data: { threadId, messageCount: 9 } });
+  const fence = await waitFor(() => streamed.find((update) => update.sessionUpdate === 'tool_call' && update.rawInput && update.rawInput.messageCount === 9));
+  server.broadcast({ type: 'context_compacted', data: { threadId, originalTokens: 500, compactedTokens: 80, compactedMessageCount: 9, success: true } });
+  await waitFor(() => streamed.find((update) => update.sessionUpdate === 'tool_call_update' && update.toolCallId === fence.toolCallId));
+  assert.equal(fence.toolCallId !== call.toolCallId, true);
+  assert.equal(streamed.filter((update) => update.sessionUpdate === 'tool_call' && update.name === 'context_compaction').length, 2);
+  assert.equal(streamed.filter((update) => update.sessionUpdate === 'tool_call_update').length, 2);
+  await session.close();
+});
+
 test('a second compaction beyond the replay window starts a new call', async (t) => {
   const server = await startFakeAlma({ models: MODELS });
   t.after(() => server.close());
