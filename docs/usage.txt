@@ -147,14 +147,19 @@ Lody 的自定义 ACP 命令按 POSIX 风格分词后直接启动 argv，不经�
 - session/set_title：活动会话走 session.setTitle；未打开或已关闭的列表项走
   backend.setTitle，经私有索引校验端点、记录、线程、工作区和路径归属后，
   用 PUT /api/threads/<threadId> 修改标题；无效记录不会创建隐藏工作区。
-- session/archive / session/unarchive：宣告 mode 为 title-marker，只改自己线程的标题，
-  在标题末尾追加 ' [alma-acp:<会话 ID 的 sha256 前 8 位>]'，撤销时精确剥掉同一标记、
-  原标题逐字还原；不写 metadata、不改 gtdStatus，因此不会触发 Alma 的 Lead 状态级联。
+- 归档：只宣告 Lody 扩展方法 _lody/session/archive 与 _lody/session/unarchive，
+  _meta.lody.sessionArchive = { version: 1, mode: "title-marker" }。
+  标准 ACP 的 session/archive 与 session/unarchive 本连接器不宣告（后端未声明
+  sessionCapabilities.archive），调用会因缺少能力被拒；请使用上面的 _lody/ 全名。
+  这两个方法只改自己线程的标题：在标题末尾追加 ' [alma-acp:<会话 ID 的 sha256 前 8 位>]'，
+  撤销时精确剥掉同一标记、原标题逐字还原；不写 metadata、不改 gtdStatus，
+  因此不会触发 Alma 的 Lead 状态级联。
+  同一连接上仍活动的会话必须先 session/close 关闭，否则返回 -32600 拒绝；
+  未知 ID、错误工作区、空标题同样拒绝且零写入。
   幂等：已带标记再归档、未带标记再撤销都不写入；标题未带本会话标记（例如用户手动改过）时，
   撤销视为无操作，不覆盖用户标题。写入后用 GET /api/threads?ids= 复核标题，未生效即报错。
-  同一连接上仍活动的会话直接拒绝（先关闭再改），未知 ID、错误工作区、空标题均拒绝、零写入。
-  限制：title-marker 只标记标题，线程可能仍出现在 Alma 自己的列表里；这不是原生隐藏，
-  也不等同于删除。标题加标记后超过 500 字符时明确拒绝，不截断。
+  限制：title-marker 只标记标题，线程仍会出现在 Alma 自己的列表里，不是隐藏也不是删除；
+  标题加标记后超过 500 字符时明确拒绝，不截断。
 - 模型与推理档位：从 GET /api/models 读取，经 configOptions 和
   session/set_config_option 切换，下一轮 generate_response 携带 model / reasoningEffort。
 - Lody 扩展：_lody/session/usage_update（多模型累计 modelUsage、delta、
