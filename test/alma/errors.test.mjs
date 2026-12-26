@@ -38,6 +38,7 @@ test('generation_error rejects with a bounded single-line diagnostic message', a
     }
   );
   assert.equal(server.requests.some((r) => r.path === '/api/threads/thread-1/run-status'), true);
+  await session.close();
   await server.waitFor(() => server.sockets.size === 0);
   assertOnlyAllowedRequests(server.requests, server);
 });
@@ -59,6 +60,7 @@ test('websocket disconnect mid-turn rejects once and never resends the message',
   });
   await assert.rejects(() => session.prompt({ text: 'hi', onUpdate: () => {} }), /closed|connection/i);
   assert.equal(server.frames.filter((f) => f.type === 'generate_response').length, 1);
+  await session.close();
   assertOnlyAllowedRequests(server.requests, server);
 });
 
@@ -89,6 +91,7 @@ test('state-only events do not count as success; the turn times out and stops it
   await server.waitFor(() => server.frames.some((f) => f.type === 'stop_generation'));
   const stop = server.frames.find((f) => f.type === 'stop_generation');
   assert.deepEqual(stop.data, { threadId: 'thread-1' });
+  await session.close();
   await server.waitFor(() => server.sockets.size === 0);
   assertOnlyAllowedRequests(server.requests, server);
 });
@@ -119,6 +122,8 @@ test('server error frame and HTTP failures surface safe errors without further r
   };
   const sessionB = createAlmaSession({ sessionId: 's-frame', cwd: '/work/project', baseUrl: frameServer.url });
   await assert.rejects(() => sessionB.prompt({ text: 'hi' }), /Alma rejected the request: bad frame/);
+  await sessionA.close();
+  await sessionB.close();
   assertOnlyAllowedRequests(frameServer.requests, frameServer);
 });
 
@@ -136,5 +141,6 @@ test('generation_stopped not caused by this client still ends the turn as cancel
   const result = await session.prompt({ text: 'hi', onUpdate: () => {} });
   assert.equal(result.stopReason, 'cancelled');
   assert.equal(server.requests.some((r) => r.path === '/api/threads/thread-1/run-status'), true);
+  await session.close();
   assertOnlyAllowedRequests(server.requests, server);
 });

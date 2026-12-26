@@ -62,6 +62,7 @@ test('maps tool statuses, reasoning chunks and context usage to standard ACP upd
     updates.filter((u) => u.sessionUpdate === 'usage_update'),
     [{ sessionUpdate: 'usage_update', used: 100, size: 1000 }]
   );
+  await session.close();
   assertOnlyAllowedRequests(server.requests, server);
 });
 
@@ -85,6 +86,7 @@ test('final snapshot fills missing suffixed text once and maps refusal reason', 
   const chunks = updates.filter((u) => u.sessionUpdate === 'agent_message_chunk').map((u) => u.content.text);
   assert.deepEqual(chunks, ['Hello', ' world', '!']);
   assert.equal(chunks.join(''), 'Hello world!');
+  await session.close();
   assertOnlyAllowedRequests(server.requests, server);
 });
 
@@ -115,6 +117,7 @@ test('completion without assistantMessageId is verified against thread state and
   assert.equal(result.stopReason, 'end_turn');
   assert.equal(updates.filter((x) => x.sessionUpdate === 'agent_message_chunk').map((x) => x.content.text).join(''), 'final text');
   assert.equal(server.requests.filter((r) => r.path === '/api/threads/' + threadId + '/run-status').length, 2);
+  await session.close();
   await server.waitFor(() => server.sockets.size === 0);
   assertOnlyAllowedRequests(server.requests, server);
 });

@@ -92,5 +92,7 @@ test('accepts a git top-level workspace for a subdirectory and rejects arbitrary
   const threadsBefore = server.threads.length;
   await assert.rejects(() => session2.prompt({ text: 'hi' }), /workspace/i);
   assert.equal(server.threads.length, threadsBefore);
+  await session.close();
+  await session2.close();
   assertOnlyAllowedRequests(server.requests, server);
 });

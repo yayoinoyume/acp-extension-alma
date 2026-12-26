@@ -335,7 +335,7 @@ test("parity: thread creation carries sessionConfig thinking effort and omits it
   await client.request("session/close", { sessionId: plain.sessionId });
 });
 
-test("parity: compaction finishing after turn end completes through the session sink", async (t) => {
+test("parity: a compaction finishing after turn end completes through the session sink", async (t) => {
   const work = await makeWorkDir(t, "int-compact-late-");
   const stateDir = path.join(work, "state");
   const cwd = path.join(work, "cwd");
@@ -361,8 +361,7 @@ test("parity: compaction finishing after turn end completes through the session 
   const updates = updatesSince(client, before, session.sessionId);
   const compactionCall = updates.find((update) => update.sessionUpdate === "tool_call" && update.name === "context_compaction");
   assert.ok(compactionCall);
-  const beforeSettle = new Set(server.sockets);
-  await waitFor(() => [...server.sockets].some((conn) => !beforeSettle.has(conn)), 4000, "settle socket");
+
   server.broadcast({ type: "context_compacted", data: { threadId, originalTokens: 1200, compactedTokens: 400, compactedMessageCount: 5, success: true } });
   const done = await waitFor(
     () => updatesSince(client, before, session.sessionId).find((update) => update.sessionUpdate === "tool_call_update" && update.toolCallId === compactionCall.toolCallId),
@@ -377,7 +376,7 @@ test("parity: compaction finishing after turn end completes through the session 
   await client.request("session/close", { sessionId: session.sessionId });
 });
 
-test("parity: session/cancel aborts an open compaction settle window with a terminal failure", async (t) => {
+test("parity: session/cancel closes an open compaction with a terminal failure", async (t) => {
   const work = await makeWorkDir(t, "int-compact-cancel-");
   const stateDir = path.join(work, "state");
   const cwd = path.join(work, "cwd");

@@ -131,6 +131,7 @@ test('two turns reuse one workspace and thread with deduplicated chunks and no c
   assert.equal('noTools' in generateFrames[1].data, false);
   assert.equal('enabledMCPServerIds' in generateFrames[1].data, false);
 
+  await session.close();
   assertOnlyAllowedRequests(server.requests, server);
 });
 
@@ -240,5 +241,6 @@ test('stop sends stop_generation, resolves cancelled, then a new turn runs witho
   assert.equal(server.requests.filter((r) => r.path === '/api/threads').length, 1);
   assert.equal(server.requests.filter((r) => r.path === '/api/workspaces/resolve-path').length, 1);
   assert.equal(server.requests.some((r) => r.path === '/api/threads/' + firstThread + '/run-status'), true);
+  await session.close();
   assertOnlyAllowedRequests(server.requests, server);
 });

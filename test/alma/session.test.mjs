@@ -102,6 +102,7 @@ test('cancel is idempotent, a no-op when idle, and sends one stop_generation', a
   assert.equal(stopFrames.length, 1);
   assert.equal(stopFrames[0].type, 'stop_generation');
   assert.deepEqual(stopFrames[0].data, { threadId: 'thread-1' });
+  await session.close();
   assertOnlyAllowedRequests(server.requests, server);
 });
 
@@ -157,6 +158,8 @@ test('session signal and prompt signal abort cancel the turn; already aborted si
   assert.equal(resultC.stopReason, 'cancelled');
   assert.equal(server.requests.length, requestCount);
   assert.equal(server.frames.length, frameCount);
+  await sessionA.close();
+  await sessionB.close();
   await fresh.close();
   assertOnlyAllowedRequests(server.requests, server);
 });
@@ -184,6 +187,7 @@ test('rejects a thread created in a different workspace and does not cache it', 
   const generateFrames = server.frames.filter((f) => f.type === 'generate_response');
   assert.equal(generateFrames.length, 1);
   assert.equal(generateFrames[0].data.threadId, 'thread-2');
+  await session.close();
   assertOnlyAllowedRequests(server.requests, server);
 });
 
@@ -229,6 +233,7 @@ test('rejects a concurrent prompt with ALMA_BUSY and completes the first turn', 
   const result = await pending;
   assert.equal(result.stopReason, 'end_turn');
   assert.equal(updates.filter((u) => u.sessionUpdate === 'agent_message_chunk').map((u) => u.content.text).join(''), 'first reply');
+  await session.close();
   assertOnlyAllowedRequests(server.requests, server);
 });
 
@@ -246,6 +251,7 @@ test('cancel during resolve-path resolves cancelled without creating a thread or
   assert.equal(server.threads.length, 0);
   assert.equal(server.sockets.size, 0);
   assert.equal(server.frames.length, 0);
+  await session.close();
   assertOnlyAllowedRequests(server.requests, server);
 });
 
@@ -263,6 +269,7 @@ test('cancel during thread creation resolves cancelled without opening a websock
   assert.equal(server.sockets.size, 0);
   assert.equal(server.frames.length, 0);
   assert.equal(server.requests.filter((r) => r.path === '/api/threads').length, 1);
+  await session.close();
   assertOnlyAllowedRequests(server.requests, server);
 });
 
@@ -314,5 +321,6 @@ test('refuses to reuse a thread when a stop was not confirmed until the thread i
   assert.equal(result2.stopReason, 'end_turn');
   assert.equal(generateFrames.length, 2);
   assert.equal(server.requests.filter((r) => r.path === '/api/threads/thread-1/run-status').length >= 2, true);
+  await session.close();
   assertOnlyAllowedRequests(server.requests, server);
 });

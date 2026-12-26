@@ -419,8 +419,9 @@ test('handoff websocket opens before generate_response with requestPermission an
   const openIndex = server.events.findIndex((e) => e.type === 'handoff_ws_open');
   const generateIndex = server.events.findIndex((e) => e.type === 'generate_response');
   assert.ok(openIndex >= 0 && generateIndex > openIndex);
-  await server.waitFor(() => server.handoffSockets.size === 0 && server.sockets.size === 0);
+  await server.waitFor(() => server.handoffSockets.size === 0);
   await session.close();
+  await server.waitFor(() => server.sockets.size === 0);
   assert.equal(server.handoffSockets.size, 0);
   assert.equal(server.sockets.size, 0);
 });
@@ -436,8 +437,8 @@ test('turns without requestPermission do not open the handoff websocket', async 
   assert.equal((await session.prompt({ text: 'run' })).stopReason, 'end_turn');
   assert.equal(server.handoffUpgradeRequests, 0);
   assert.equal(server.events.filter((e) => e.type === 'handoff_ws_open').length, 0);
-  await server.waitFor(() => server.sockets.size === 0);
   await session.close();
+  await server.waitFor(() => server.sockets.size === 0);
 });
 
 test('a rejected handoff websocket does not fail the turn or approval polling', async (t) => {
@@ -480,8 +481,9 @@ test('the handoff websocket reconnects after an unexpected close during an activ
   server.setThreadStatus(threadId, { busy: false, state: 'done' });
   conn.send(generationCompletedFrame(threadId, { assistantMessageId: mid, turnEndReason: 'stop' }));
   assert.equal((await pending).stopReason, 'end_turn');
-  await server.waitFor(() => server.handoffSockets.size === 0 && server.sockets.size === 0);
+  await server.waitFor(() => server.handoffSockets.size === 0);
   await session.close();
+  await server.waitFor(() => server.sockets.size === 0);
 });
 
 test('non-array or failing approval polls are ignored without failing the turn', async (t) => {

@@ -42,15 +42,14 @@ const APPROVAL_POST_MAX_ATTEMPTS = 5;
 const HANDOFF_WS_CONNECT_MS = 2000;
 const HANDOFF_WS_RECONNECT_MAX = 2;
 const HANDOFF_WS_RECONNECT_DELAY_MS = 100;
-const ACTIVITY_POLL_MS = 1000;
+const ACTIVITY_POLL_MS = 15000;
 const ACTIVITY_POLL_FAILURES = 3;
-const ACTIVITY_POLL_BACKOFF_MS = 5000;
 const GOAL_ADOPT_POLL_MS = 1000;
 const GOAL_ADOPT_IDLE_READS = 2;
 const GOAL_ADOPT_TIMEOUT_MS = 600000;
-const COMPACTION_SETTLE_MS = 30000;
-const COMPACTION_SETTLE_REASON = 'compaction finished after turn ended';
+const COMPACTION_ABORT_REASON = 'compaction finished after turn ended';
 const GOAL_POLL_EVERY = 5;
+const THREAD_WS_RECONNECT_DELAYS_MS = [1000, 2000, 5000, 10000, 30000];
 const QUESTION_WS_CONNECT_MS = 2000;
 const QUESTION_WS_RECONNECT_MAX = 2;
 const QUESTION_WS_RECONNECT_DELAY_MS = 100;
@@ -103,7 +102,8 @@ export function createAlmaSession(options = {}) {
   const timeouts = resolveTimeouts(options.timeouts);
   const goalAdoptTimeoutMs = typeof options.goalAdoptTimeoutMs === 'number' && Number.isFinite(options.goalAdoptTimeoutMs) && options.goalAdoptTimeoutMs > 0 ? options.goalAdoptTimeoutMs : GOAL_ADOPT_TIMEOUT_MS;
   const goalAdoptPollMs = typeof options.goalAdoptPollMs === 'number' && Number.isFinite(options.goalAdoptPollMs) && options.goalAdoptPollMs > 0 ? options.goalAdoptPollMs : GOAL_ADOPT_POLL_MS;
-  const compactionSettleMs = typeof options.compactionSettleMs === 'number' && Number.isFinite(options.compactionSettleMs) && options.compactionSettleMs > 0 ? options.compactionSettleMs : COMPACTION_SETTLE_MS;
+  const activityPollMs = typeof options.activityPollMs === 'number' && Number.isFinite(options.activityPollMs) && options.activityPollMs > 0 ? options.activityPollMs : ACTIVITY_POLL_MS;
+  const activityBackoffMs = activityPollMs * 3;
   const wsUrl = toWebSocketUrl(baseUrl);
   const handoffWsUrl = toWebSocketUrl(baseUrl, '/ws/handoff/tool-approvals');
   const questionWsUrl = toWebSocketUrl(baseUrl, '/ws/handoff/user-questions');
@@ -125,16 +125,21 @@ export function createAlmaSession(options = {}) {
   let monitorTimer = null;
   let monitorRunning = false;
   let monitorKicked = false;
-  let monitorTicks = 0;
-  let monitorDelayMs = ACTIVITY_POLL_MS;
+  let monitorDelayMs = activityPollMs;
   let monitorFailures = 0;
   let monitorAbort = null;
   let lastActivity = null;
   let lastGoalSnapshot;
-  let settleSocket = null;
-  let settleConnecting = null;
-  const settleAbort = new AbortController();
-  const pendingCompactions = [];
+  let threadSocket = null;
+  let threadSocketConnecting = null;
+  let threadSocketTimer = null;
+  let threadSocketAttempt = 0;
+  const threadSocketAbort = new AbortController();
+  let currentCompaction = null;
+  const seenCompactionFrames = new Set();
+  let monitorPolls = 0;
+  let activityBusy = false;
+  let activityBackgroundCount = 0;
 
   function messageState(turn, messageId) {
     let state = turn.messages.get(messageId);
@@ -228,6 +233,33 @@ export function createAlmaSession(options = {}) {
     emitGoalSnapshot(mapAlmaGoalSnapshot(goal));
   }
 
+  function emitActivityNow() {
+    if (!eventSink) return;
+    let state = activityBusy ? 'running' : 'idle';
+    if (hasPendingApprovals() || hasPendingQuestions()) state = 'requires_action';
+    emitActivityState(state, activityBackgroundCount);
+  }
+
+  function trackActivityFrame(type, data) {
+    if (type === 'thread_generating') {
+      if (data && typeof data.isGenerating === 'boolean') {
+        activityBusy = data.isGenerating;
+        emitActivityNow();
+      }
+      return;
+    }
+    if (type === 'generation_completed' || type === 'generation_error' || type === 'generation_stopped') {
+      activityBusy = false;
+      emitActivityNow();
+      return;
+    }
+    if (type === 'generating_snapshot') {
+      const ids = data && Array.isArray(data.ids) ? data.ids : [];
+      activityBusy = Boolean(threadId) && ids.includes(threadId);
+      emitActivityNow();
+    }
+  }
+
   async function refreshMonitor() {
     if (closed || !eventSink) return;
     const signal = monitorAbort ? monitorAbort.signal : undefined;
@@ -235,27 +267,26 @@ export function createAlmaSession(options = {}) {
       try {
         const status = await requestJson(baseUrl, 'GET', '/api/threads/' + encodeURIComponent(threadId) + '/run-status', undefined, { timeoutMs: timeouts.requestMs, signal });
         monitorFailures = 0;
-        monitorDelayMs = ACTIVITY_POLL_MS;
+        monitorDelayMs = activityPollMs;
         if (closed || !eventSink) return;
         const activity = status && typeof status.activity === 'object' && status.activity ? status.activity : {};
         const shells = typeof activity.backgroundShells === 'number' && Number.isFinite(activity.backgroundShells) && activity.backgroundShells > 0 ? Math.floor(activity.backgroundShells) : 0;
         const tasks = typeof activity.backgroundTasks === 'number' && Number.isFinite(activity.backgroundTasks) && activity.backgroundTasks > 0 ? Math.floor(activity.backgroundTasks) : 0;
-        const busy = status && status.busy === true;
-        let state = busy ? 'running' : 'idle';
-        if (hasPendingApprovals() || hasPendingQuestions()) state = 'requires_action';
-        emitActivityState(state, shells + tasks);
+        activityBackgroundCount = shells + tasks;
+        activityBusy = status && status.busy === true;
+        emitActivityNow();
       } catch {
         monitorFailures += 1;
-        if (monitorFailures >= ACTIVITY_POLL_FAILURES) monitorDelayMs = ACTIVITY_POLL_BACKOFF_MS;
+        if (monitorFailures >= ACTIVITY_POLL_FAILURES) monitorDelayMs = activityBackoffMs;
       }
-      if (monitorTicks % GOAL_POLL_EVERY === 0 && !closed && eventSink) {
+      if (monitorPolls % GOAL_POLL_EVERY === 0 && !closed && eventSink) {
         try {
           const payload = await requestJson(baseUrl, 'GET', '/api/threads/' + encodeURIComponent(threadId) + '/goal', undefined, { timeoutMs: timeouts.requestMs, signal });
           if (!closed && eventSink) emitGoalFromAlma(payload && typeof payload === 'object' ? payload.goal : null);
         } catch {}
       }
+      monitorPolls += 1
     }
-    monitorTicks += 1;
   }
 
   function scheduleMonitor(delay) {
@@ -303,7 +334,7 @@ export function createAlmaSession(options = {}) {
     if (monitorTimer || monitorRunning) return;
     monitorAbort = new AbortController();
     if (threadId) kickMonitor();
-    else scheduleMonitor(ACTIVITY_POLL_MS);
+    else scheduleMonitor(activityPollMs);
   }
 
   function stopMonitor() {
@@ -322,8 +353,10 @@ export function createAlmaSession(options = {}) {
 
   function setEventSink(sink) {
     eventSink = sink && typeof sink === 'object' ? sink : null;
-    if (eventSink) startMonitor();
-    else stopMonitor();
+    if (eventSink) {
+      startMonitor();
+      if (threadId) startThreadSocket();
+    } else stopMonitor();
   }
 
   function emitChunk(turn, messageId, kind, text) {
@@ -667,7 +700,7 @@ export function createAlmaSession(options = {}) {
     }
     const state = { item, action: null, resolving: true, posting: false, postAttempts: 0, done: false };
     turn.approvals.set(item.requestId, state);
-    kickMonitor();
+    emitActivityNow();
     const task = resolveApproval(turn, state)
       .catch(() => {})
       .finally(() => {
@@ -723,7 +756,7 @@ export function createAlmaSession(options = {}) {
       else if (state.postAttempts >= APPROVAL_POST_MAX_ATTEMPTS) state.done = true;
     } finally {
       state.posting = false;
-      kickMonitor();
+      emitActivityNow();
     }
   }
 
@@ -845,7 +878,7 @@ export function createAlmaSession(options = {}) {
     if (turn.questions.has(request.requestId)) return;
     const state = { request, response: null, resolving: true, posting: false, done: false };
     turn.questions.set(request.requestId, state);
-    kickMonitor();
+    emitActivityNow();
     const task = resolveQuestion(turn, state)
       .catch(() => {})
       .finally(() => {
@@ -998,7 +1031,7 @@ export function createAlmaSession(options = {}) {
       }
     } finally {
       state.posting = false;
-      kickMonitor();
+      emitActivityNow();
     }
   }
 
@@ -1040,7 +1073,7 @@ export function createAlmaSession(options = {}) {
   }
 
   function sendStopGeneration(turn) {
-    const ws = turn.ws;
+    const ws = threadSocket;
     if (!turn.sent || !threadId || !ws || ws.readyState !== 1) return false;
     try {
       ws.send(JSON.stringify({ type: 'stop_generation', data: { threadId } }));
@@ -1204,6 +1237,8 @@ export function createAlmaSession(options = {}) {
     const summaryParts = [];
     if (data && typeof data.originalTokens === 'number' && typeof data.compactedTokens === 'number') summaryParts.push(data.originalTokens + ' -> ' + data.compactedTokens + ' tokens');
     if (data && typeof data.compactedMessageCount === 'number') summaryParts.push(data.compactedMessageCount + ' messages');
+    if (data && typeof data.compactedCount === 'number' && Number.isFinite(data.compactedCount)) summaryParts.push(data.compactedCount + ' compacted');
+    if (data && typeof data.savedTokens === 'number' && Number.isFinite(data.savedTokens)) summaryParts.push('saved ' + data.savedTokens + ' tokens');
     if (!success) summaryParts.push(activity.failureReason);
     return {
       toolCallId,
@@ -1217,114 +1252,83 @@ export function createAlmaSession(options = {}) {
     };
   }
 
-  function failCompaction(turn, reason) {
-    const started = turn.compaction;
-    if (!started) return;
-    turn.compaction = null;
-    pushUpdate(turn, compactionFailedUpdate(started, reason));
-  }
-
-  function emitCompactionTerminal(turn, update, late) {
-    if (late && eventSink && typeof eventSink.update === 'function') {
+  function emitCompactionUpdate(update) {
+    if (activeTurn && !activeTurn.settled) {
+      pushUpdate(activeTurn, update, true);
+      return;
+    }
+    if (eventSink && typeof eventSink.update === 'function') {
       emitSinkUpdate(update);
-      return Promise.resolve();
+      return;
     }
-    return pushUpdate(turn, update, true);
+    if (lastTurn) pushUpdate(lastTurn, update, true);
   }
 
-  function closeSettleSocket() {
-    const ws = settleSocket;
-    settleSocket = null;
-    if (!ws) return;
-    try {
-      if (ws.readyState === 0 || ws.readyState === 1) ws.close();
-    } catch {}
+  function compactionStartedUpdate(compaction) {
+    return {
+      sessionUpdate: 'tool_call',
+      toolCallId: compaction.toolCallId,
+      title: 'Context compaction',
+      name: 'context_compaction',
+      kind: 'other',
+      status: 'in_progress',
+      rawInput: compaction.messageCount !== undefined ? { messageCount: compaction.messageCount } : {},
+      _meta: { lody: { activity: { version: 1, kind: 'context_compaction', automatic: true } } },
+    };
   }
 
-  function completeNextPendingCompaction(data) {
-    const entry = pendingCompactions.shift();
-    if (!entry) return Promise.resolve();
-    if (entry.timer) {
-      clearTimeout(entry.timer);
-      entry.timer = null;
+  function failCurrentCompaction(reason) {
+    const started = currentCompaction;
+    if (!started) return;
+    currentCompaction = null;
+    emitCompactionUpdate(compactionFailedUpdate(started, reason));
+  }
+
+  function compactionFrameKey(type, frame, data) {
+    const timestamp = frame && frame.timestamp !== undefined && frame.timestamp !== null ? String(frame.timestamp) : '';
+    const parts = [];
+    for (const field of ['messageCount', 'originalTokens', 'compactedTokens', 'compactedMessageCount', 'savedTokens', 'compactedCount']) {
+      if (data && data[field] !== undefined && data[field] !== null) parts.push(field + '=' + String(data[field]));
     }
-    const built = buildCompactedUpdate(entry, data);
-    const done = emitCompactionTerminal(entry.turn, built.update, true);
-    if (pendingCompactions.length === 0) closeSettleSocket();
-    return done;
+    if (!timestamp && parts.length === 0) parts.push(JSON.stringify(data === undefined ? null : data));
+    return type + '|' + timestamp + '|' + parts.join(',');
   }
 
-  function failPendingCompaction(entry, reason) {
-    const index = pendingCompactions.indexOf(entry);
-    if (index === -1) return Promise.resolve();
-    pendingCompactions.splice(index, 1);
-    if (entry.timer) {
-      clearTimeout(entry.timer);
-      entry.timer = null;
+  function handleCompactionStarted(frame, data) {
+    const key = compactionFrameKey('context_compaction_started', frame, data);
+    if (seenCompactionFrames.has(key)) return;
+    seenCompactionFrames.add(key);
+    failCurrentCompaction('compaction restarted');
+    const startedAt = Date.now();
+    currentCompaction = {
+      toolCallId: 'compaction:' + threadId + ':' + startedAt,
+      startedAt,
+      messageCount: data && Number.isFinite(data.messageCount) ? data.messageCount : undefined,
+    };
+    emitCompactionUpdate(compactionStartedUpdate(currentCompaction));
+  }
+
+  function handleCompactionCompleted(frame, data) {
+    const key = compactionFrameKey('context_compacted', frame, data);
+    if (seenCompactionFrames.has(key)) return;
+    seenCompactionFrames.add(key);
+    const started = currentCompaction;
+    currentCompaction = null;
+    const built = buildCompactedUpdate(started, data);
+    if (started) {
+      emitCompactionUpdate(built.update);
+      return;
     }
-    const done = emitCompactionTerminal(entry.turn, compactionFailedUpdate(entry, reason), true);
-    if (pendingCompactions.length === 0) closeSettleSocket();
-    return done;
-  }
-
-  function ensureSettleSocket() {
-    if (closed || settleSocket || settleConnecting) return;
-    settleConnecting = connectWebSocket(wsUrl, timeouts.connectMs, settleAbort.signal)
-      .then((ws) => {
-        settleConnecting = null;
-        if (closed || pendingCompactions.length === 0) {
-          try {
-            ws.close();
-          } catch {}
-          return;
-        }
-        settleSocket = ws;
-        ws.addEventListener('message', (event) => {
-          if (closed) return;
-          let frame;
-          try {
-            const raw = typeof event.data === 'string' ? event.data : Buffer.from(event.data).toString('utf8');
-            frame = JSON.parse(raw);
-          } catch {
-            return;
-          }
-          if (!frame || typeof frame !== 'object' || frame.type !== 'context_compacted') return;
-          const data = frame.data;
-          if (!data || data.threadId !== threadId) return;
-          if (activeTurn && activeTurn.ws && activeTurn.ws.readyState === 1) return;
-          completeNextPendingCompaction(data);
-        });
-        ws.addEventListener('close', () => {
-          if (settleSocket === ws) settleSocket = null;
-        });
-        ws.addEventListener('error', () => {});
-      })
-      .catch(() => {
-        settleConnecting = null;
-      });
-  }
-
-  function queueCompactionSettle(turn, started) {
-    const entry = { toolCallId: started.toolCallId, startedAt: started.startedAt, messageCount: started.messageCount, turn };
-    pendingCompactions.push(entry);
-    entry.timer = setTimeout(() => {
-      failPendingCompaction(entry, COMPACTION_SETTLE_REASON);
-    }, compactionSettleMs);
-    ensureSettleSocket();
-  }
-
-  function abortCompactionSettles(reason = COMPACTION_SETTLE_REASON) {
-    const entries = pendingCompactions.splice(0, pendingCompactions.length);
-    const pending = [];
-    for (const entry of entries) {
-      if (entry.timer) {
-        clearTimeout(entry.timer);
-        entry.timer = null;
-      }
-      pending.push(emitCompactionTerminal(entry.turn, compactionFailedUpdate(entry, reason), true));
-    }
-    closeSettleSocket();
-    return Promise.all(pending).catch(() => {});
+    emitCompactionUpdate({
+      sessionUpdate: 'tool_call',
+      toolCallId: built.toolCallId,
+      title: 'Context compaction',
+      name: 'context_compaction',
+      kind: 'other',
+      status: 'in_progress',
+      _meta: { lody: { activity: { version: 1, kind: 'context_compaction', automatic: true } } },
+    });
+    emitCompactionUpdate(built.update);
   }
 
   function finishTurn(turn, result, error) {
@@ -1346,15 +1350,7 @@ export function createAlmaSession(options = {}) {
       clearTimeout(turn.goalTimeout);
       turn.goalTimeout = null;
     }
-    const pendingCompaction = turn.compaction;
-    turn.compaction = null;
-    if (pendingCompaction) {
-      if (turn.cancelRequested) {
-        pushUpdate(turn, compactionFailedUpdate(pendingCompaction, COMPACTION_SETTLE_REASON), true);
-      } else {
-        queueCompactionSettle(turn, pendingCompaction);
-      }
-    }
+    if (turn.cancelRequested) failCurrentCompaction(COMPACTION_ABORT_REASON);
     subagentState.clear();
     stopApprovalPolling(turn);
     closeHandoffSocket(turn);
@@ -1366,19 +1362,8 @@ export function createAlmaSession(options = {}) {
     try {
       turn.abort.abort();
     } catch {}
-    const ws = turn.ws;
-    if (ws) {
-      try {
-        if (turn.onWsMessage) ws.removeEventListener('message', turn.onWsMessage);
-        if (turn.onWsClose) ws.removeEventListener('close', turn.onWsClose);
-        if (turn.onWsError) ws.removeEventListener('error', turn.onWsError);
-      } catch {}
-      try {
-        if (ws.readyState === 0 || ws.readyState === 1) ws.close();
-      } catch {}
-    }
     if (activeTurn === turn) activeTurn = null;
-    kickMonitor();
+    emitActivityNow();
     if (turn.sent) threadUncertain = !turn.confirmedEnd;
     (async () => {
       try {
@@ -1400,7 +1385,7 @@ export function createAlmaSession(options = {}) {
     if (turn.settled) return turn.done;
     if (turn.cancelRequested) return turn.done;
     turn.cancelRequested = true;
-    abortCompactionSettles();
+    failCurrentCompaction(COMPACTION_ABORT_REASON);
     if (turn.idleTimer) {
       clearTimeout(turn.idleTimer);
       turn.idleTimer = null;
@@ -1410,7 +1395,7 @@ export function createAlmaSession(options = {}) {
     stopQuestionPolling(turn);
     closeQuestionSocket(turn);
     declinePendingQuestions(turn);
-    kickMonitor();
+    emitActivityNow();
     if (turn.sent) {
       const sentStop = sendStopGeneration(turn);
       if (sentStop) {
@@ -1611,33 +1596,10 @@ export function createAlmaSession(options = {}) {
     }
   }
 
-  function handleWsMessage(turn, event) {
+  function handleTurnFrame(turn, frame) {
     if (turn.settled) return;
-    let frame;
-    try {
-      const raw = typeof event.data === 'string' ? event.data : Buffer.from(event.data).toString('utf8');
-      frame = JSON.parse(raw);
-    } catch {
-      return;
-    }
-    if (!frame || typeof frame !== 'object') return;
     const type = frame.type;
     const data = frame.data;
-    if (type === 'error') {
-      if (turn.cancelRequested) return;
-      const message = data && typeof data.error === 'string' ? sanitizeSnippet(data.error) : 'unknown error';
-      finishTurn(turn, null, almaError('Alma rejected the request: ' + message, 'ALMA_SERVER_ERROR'));
-      return;
-    }
-    let frameThreadId;
-    if (data && typeof data === 'object') {
-      if (type === 'thread_generating' || type === 'title_generated' || type === 'title_generating' || type === 'thread_updated') frameThreadId = data.id;
-      else if (type === 'subagent_message_added' || type === 'subagent_message_delta' || type === 'subagent_message_completed') {
-        frameThreadId = data.context && typeof data.context === 'object' ? data.context.threadId : undefined;
-      } else frameThreadId = data.threadId;
-    }
-    if (frameThreadId !== threadId) return;
-    if (turn.goalAdopt) turn.goalIdleReads = 0;
     if (turn.cancelRequested) {
       if (type === 'generation_completed') {
         const assistantId = data && typeof data.assistantMessageId === 'string' && data.assistantMessageId ? data.assistantMessageId : '';
@@ -1659,53 +1621,6 @@ export function createAlmaSession(options = {}) {
                 ? { kind: 'stopped', data }
                 : null;
       if (candidate) queueTerminalVerification(turn, candidate);
-      return;
-    }
-    if (!turn.goalAdopt) armIdleTimer(turn);
-    if (type === 'thread_generating' || type === 'generation_completed' || type === 'generation_error' || type === 'generation_stopped' || type === 'thread_updated') kickMonitor();
-    if (type === 'goal_updated') {
-      emitGoalFromAlma(data ? data.goal : null);
-      return;
-    }
-    if (type === 'context_compaction_started') {
-      failCompaction(turn, 'compaction restarted');
-      const startedAt = Date.now();
-      const toolCallId = 'compaction:' + threadId + ':' + startedAt;
-      turn.compaction = { toolCallId, startedAt, messageCount: data && Number.isFinite(data.messageCount) ? data.messageCount : undefined };
-      pushUpdate(turn, {
-        sessionUpdate: 'tool_call',
-        toolCallId,
-        title: 'Context compaction',
-        name: 'context_compaction',
-        kind: 'other',
-        status: 'in_progress',
-        rawInput: turn.compaction.messageCount !== undefined ? { messageCount: turn.compaction.messageCount } : {},
-        _meta: { lody: { activity: { version: 1, kind: 'context_compaction', automatic: true } } },
-      });
-      return;
-    }
-    if (type === 'context_compacted') {
-      const started = turn.compaction;
-      if (started) {
-        turn.compaction = null;
-        pushUpdate(turn, buildCompactedUpdate(started, data).update);
-        return;
-      }
-      if (pendingCompactions.length > 0) {
-        completeNextPendingCompaction(data);
-        return;
-      }
-      const built = buildCompactedUpdate(null, data);
-      pushUpdate(turn, {
-        sessionUpdate: 'tool_call',
-        toolCallId: built.toolCallId,
-        title: 'Context compaction',
-        name: 'context_compaction',
-        kind: 'other',
-        status: 'in_progress',
-        _meta: { lody: { activity: { version: 1, kind: 'context_compaction', automatic: true } } },
-      });
-      pushUpdate(turn, built.update);
       return;
     }
     if (type === 'thread_generating') {
@@ -1803,24 +1718,155 @@ export function createAlmaSession(options = {}) {
     }
   }
 
-  async function attachThreadSocket(turn) {
-    const ws = await connectWebSocket(wsUrl, timeouts.connectMs, turn.abort.signal);
-    if (turn.cancelRequested) {
+  function handleSessionFrame(frame) {
+    if (!frame || typeof frame !== 'object') return;
+    const type = frame.type;
+    const data = frame.data;
+    if (type === 'error') {
+      const turn = activeTurn;
+      if (turn && !turn.settled && !turn.cancelRequested) {
+        const message = data && typeof data.error === 'string' ? sanitizeSnippet(data.error) : 'unknown error';
+        finishTurn(turn, null, almaError('Alma rejected the request: ' + message, 'ALMA_SERVER_ERROR'));
+      }
+      return;
+    }
+    if (type === 'generating_snapshot') {
+      trackActivityFrame(type, data);
+      return;
+    }
+    let frameThreadId;
+    if (data && typeof data === 'object') {
+      if (type === 'thread_generating' || type === 'title_generated' || type === 'title_generating' || type === 'thread_updated') frameThreadId = data.id;
+      else if (type === 'subagent_message_added' || type === 'subagent_message_delta' || type === 'subagent_message_completed') {
+        frameThreadId = data.context && typeof data.context === 'object' ? data.context.threadId : undefined;
+      } else frameThreadId = data.threadId;
+    }
+    if (frameThreadId !== threadId) return;
+    trackActivityFrame(type, data);
+    const turn = activeTurn;
+    if (turn && !turn.settled) {
+      if (turn.goalAdopt) turn.goalIdleReads = 0;
+      if (!turn.goalAdopt && !turn.cancelRequested) armIdleTimer(turn);
+    }
+    if (type === 'goal_updated') {
+      emitGoalFromAlma(data ? data.goal : null);
+      return;
+    }
+    if (type === 'context_compaction_started') {
+      handleCompactionStarted(frame, data);
+      return;
+    }
+    if (type === 'context_compacted') {
+      handleCompactionCompleted(frame, data);
+      return;
+    }
+    if (turn && !turn.settled) handleTurnFrame(turn, frame);
+  }
+
+  function handleThreadSocketMessage(event) {
+    let frame;
+    try {
+      const raw = typeof event.data === 'string' ? event.data : Buffer.from(event.data).toString('utf8');
+      frame = JSON.parse(raw);
+    } catch {
+      return;
+    }
+    handleSessionFrame(frame);
+  }
+
+  function scheduleThreadSocketReconnect() {
+    if (closed || !threadId || threadSocket || threadSocketConnecting || threadSocketTimer) return;
+    const delay = THREAD_WS_RECONNECT_DELAYS_MS[Math.min(threadSocketAttempt, THREAD_WS_RECONNECT_DELAYS_MS.length - 1)];
+    threadSocketAttempt += 1;
+    threadSocketTimer = setTimeout(() => {
+      threadSocketTimer = null;
+      if (closed || !threadId || threadSocket || threadSocketConnecting) return;
+      openThreadSocket().catch(() => {});
+    }, delay);
+  }
+
+  function handleThreadSocketClose(ws) {
+    if (threadSocket === ws) threadSocket = null;
+    if (closed) return;
+    const turn = activeTurn;
+    if (turn && !turn.settled) handleWsClose(turn);
+    scheduleThreadSocketReconnect();
+  }
+
+  function openThreadSocket() {
+    if (closed || !threadId) return Promise.reject(almaError('Alma session is closed', 'ALMA_SESSION_CLOSED'));
+    if (threadSocket) {
+      if (threadSocket.readyState === 1) return Promise.resolve(threadSocket);
+      threadSocket = null;
+    }
+    if (threadSocketConnecting) return threadSocketConnecting;
+    const promise = connectWebSocket(wsUrl, timeouts.connectMs, threadSocketAbort.signal).then(
+      (ws) => {
+        if (threadSocketConnecting === promise) threadSocketConnecting = null;
+        if (closed || !threadId) {
+          try {
+            ws.close();
+          } catch {}
+          return null;
+        }
+        threadSocket = ws;
+        threadSocketAttempt = 0;
+        ws.addEventListener('message', handleThreadSocketMessage);
+        ws.addEventListener('close', () => handleThreadSocketClose(ws));
+        ws.addEventListener('error', () => {});
+        return ws;
+      },
+      (err) => {
+        if (threadSocketConnecting === promise) threadSocketConnecting = null;
+        if (!closed) scheduleThreadSocketReconnect();
+        throw err;
+      }
+    );
+    threadSocketConnecting = promise;
+    return promise;
+  }
+
+  function startThreadSocket() {
+    if (closed || !threadId || threadSocket || threadSocketConnecting) return;
+    if (threadSocketTimer) {
+      clearTimeout(threadSocketTimer);
+      threadSocketTimer = null;
+    }
+    openThreadSocket().catch(() => {});
+  }
+
+  function stopThreadSocket() {
+    if (threadSocketTimer) {
+      clearTimeout(threadSocketTimer);
+      threadSocketTimer = null;
+    }
+    const ws = threadSocket;
+    threadSocket = null;
+    threadSocketConnecting = null;
+    try {
+      threadSocketAbort.abort();
+    } catch {}
+    if (ws) {
+      try {
+        ws.removeEventListener('message', handleThreadSocketMessage);
+      } catch {}
       try {
         ws.close();
       } catch {}
-      return false;
     }
-    turn.ws = ws;
-    turn.onWsMessage = (event) => handleWsMessage(turn, event);
-    turn.onWsClose = () => handleWsClose(turn);
-    turn.onWsError = () => {
-      if (!turn.settled) finishTurn(turn, null, almaError('Alma WebSocket connection failed', 'ALMA_WS_ERROR'));
-    };
-    ws.addEventListener('message', turn.onWsMessage);
-    ws.addEventListener('close', turn.onWsClose);
-    ws.addEventListener('error', turn.onWsError);
-    return true;
+  }
+
+  async function ensureThreadSocket() {
+    if (closed) throw almaError('Alma session is closed', 'ALMA_SESSION_CLOSED');
+    if (!threadId) throw almaError('Alma session was not found', 'ALMA_NOT_FOUND');
+    if (threadSocket && threadSocket.readyState === 1) return threadSocket;
+    if (threadSocketTimer) {
+      clearTimeout(threadSocketTimer);
+      threadSocketTimer = null;
+    }
+    const ws = await openThreadSocket();
+    if (!ws) throw almaError('Alma connection closed before the turn completed', 'ALMA_DISCONNECTED');
+    return ws;
   }
 
   async function runTurn(turn) {
@@ -1864,6 +1910,7 @@ export function createAlmaSession(options = {}) {
         throw almaError('Alma created the thread in a different workspace', 'ALMA_WORKSPACE');
       }
       threadId = thread.id;
+      startThreadSocket();
       if (typeof thread.title === 'string') lastTitle = thread.title;
       if (pendingTitle && pendingTitle !== thread.title) {
         const updated = await requestJson(
@@ -1905,17 +1952,14 @@ export function createAlmaSession(options = {}) {
       }
       threadUncertain = false;
     }
-    if (!(await attachThreadSocket(turn))) return;
-    const ws = turn.ws;
+    const ws = await ensureThreadSocket();
+    if (turn.cancelRequested) return;
     if (turn.requestPermission) {
       try {
         await openHandoffSocket(turn);
       } catch {}
       if (turn.cancelRequested || turn.settled) {
         closeHandoffSocket(turn);
-        try {
-          ws.close();
-        } catch {}
         return;
       }
     }
@@ -1926,9 +1970,6 @@ export function createAlmaSession(options = {}) {
       if (turn.cancelRequested || turn.settled) {
         closeQuestionSocket(turn);
         closeHandoffSocket(turn);
-        try {
-          ws.close();
-        } catch {}
         return;
       }
     }
@@ -1950,7 +1991,6 @@ export function createAlmaSession(options = {}) {
     }
     turn.sent = true;
     armIdleTimer(turn);
-    kickMonitor();
     if (turn.requestPermission) pollApprovals(turn).catch(() => {});
     if (turn.requestElicitation) pollQuestions(turn).catch(() => {});
   }
@@ -1974,7 +2014,6 @@ export function createAlmaSession(options = {}) {
       terminalCheck: false,
       pendingTerminal: null,
       sawStart: false,
-      ws: null,
       idleTimer: null,
       cancelTimer: null,
       goalAdopt: fields.goalAdopt === true,
@@ -2098,7 +2137,8 @@ export function createAlmaSession(options = {}) {
   async function runGoalTurn(turn) {
     if (turn.cancelRequested) return;
     if (!threadId) throw almaError('Alma session was not found', 'ALMA_NOT_FOUND');
-    if (!(await attachThreadSocket(turn))) return;
+    await ensureThreadSocket();
+    if (turn.cancelRequested) return;
     if (turn.requestPermission) {
       try {
         await openHandoffSocket(turn);
@@ -2206,7 +2246,7 @@ export function createAlmaSession(options = {}) {
   async function cancel() {
     const turn = activeTurn;
     if (turn) await cancelTurn(turn);
-    await abortCompactionSettles();
+    failCurrentCompaction(COMPACTION_ABORT_REASON);
   }
 
   function waitApprovalTasks(turn, timeoutMs) {
@@ -2233,13 +2273,11 @@ export function createAlmaSession(options = {}) {
     }
     closed = true;
     stopMonitor();
-    try {
-      settleAbort.abort();
-    } catch {}
     closing = (async () => {
-      await abortCompactionSettles();
+      failCurrentCompaction(COMPACTION_ABORT_REASON);
       const turn = activeTurn || lastTurn;
       if (activeTurn) await cancelTurn(activeTurn);
+      stopThreadSocket();
       if (turn) {
         await waitApprovalTasks(turn, Math.min(timeouts.requestMs, 2000));
         turn.approvals.clear();
@@ -2313,6 +2351,8 @@ export function createAlmaSession(options = {}) {
       return { outcome: 'failed' };
     }
   }
+
+  if (hasInitialThread) startThreadSocket();
 
   return { prompt, adoptGoalTurn, cancel, close, setTitle, getThreadInfo, setEventSink, goalControl, steer };
 }

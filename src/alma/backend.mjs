@@ -969,7 +969,7 @@ export function createAlmaBackend(options = {}) {
       usageLedger: ledger,
       ...(options.goalAdoptTimeoutMs !== undefined ? { goalAdoptTimeoutMs: options.goalAdoptTimeoutMs } : {}),
       ...(options.goalAdoptPollMs !== undefined ? { goalAdoptPollMs: options.goalAdoptPollMs } : {}),
-      ...(options.compactionSettleMs !== undefined ? { compactionSettleMs: options.compactionSettleMs } : {}),
+      ...(options.activityPollMs !== undefined ? { activityPollMs: options.activityPollMs } : {}),
     });
     openSessions.set(sessionId, session);
     return session;

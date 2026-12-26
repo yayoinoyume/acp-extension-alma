@@ -225,6 +225,7 @@ test('steer injects through thread send while a turn is active and maps failures
   finish();
   assert.equal((await promptPromise).stopReason, 'end_turn');
   assert.deepEqual(await backend.steer({ sessionId: 'steer-1', text: 'after turn' }), { outcome: 'failed' });
+  await session.close();
 });
 
 test('subagents list, cancel and output map Alma live and stored data', async (t) => {
@@ -304,6 +305,7 @@ test('subagents list, cancel and output map Alma live and stored data', async (t
   assert.equal(fallbackDone.startedAtEpochSeconds, 1767225600);
   assert.equal(fallbackDone.endedAtEpochSeconds, 1767225610);
   assert.equal(server.requests.slice(beforeFallback).some((request) => request.method === 'GET' && request.path === '/api/threads/thread-1/messages'), true);
+  await session.close();
 });
 
 test('session history read replays stored messages without opening the session', async (t) => {
@@ -400,7 +402,7 @@ test('session monitor emits activity changes and WS goal, compaction, subagent a
     c.send(subagentMessageCompletedFrame(context, { id: 'sub-msg', role: 'assistant', parts: [{ type: 'text', text: 'sub more' }] }));
     c.send(generationCompletedFrame(threadId, { assistantMessageId: mid, turnEndReason: 'stop' }));
   };
-  const backend = createAlmaBackend({ baseUrl: server.url, stateDir: dir });
+  const backend = createAlmaBackend({ baseUrl: server.url, stateDir: dir, activityPollMs: 30 });
   const session = await backend.openSession({ action: 'new', sessionId: 'mon-1', cwd: '/work/project-a' });
   const sinkUpdates = [];
   const sinkNotifications = [];
@@ -550,14 +552,12 @@ test('goal adoption forwards goal turn updates and ends only after two idle run-
   server.setThreadStatus(threadId, { busy: true, goalRunning: true });
   const updates = [];
   let settled = false;
-  const priorSockets = new Set(server.sockets);
   const adoption = session.adoptGoalTurn({ onUpdate: (update) => updates.push(update) });
   adoption.then(() => {
     settled = true;
   }, () => {
     settled = true;
   });
-  await waitFor(() => [...server.sockets].some((conn) => !priorSockets.has(conn)));
   server.broadcast(messageAddedFrame(chatMessage({ id: 'goal-msg', threadId, role: 'assistant', parts: [] })));
   server.broadcast(messageDeltaFrame(threadId, 'goal-msg', [{ type: 'text_append', messageId: 'goal-msg', partType: 'text', text: 'goal output' }]));
   await waitFor(() => updates.some((update) => update.sessionUpdate === 'agent_message_chunk' && update.content.text === 'goal output'));
@@ -576,7 +576,6 @@ test('goal adoption forwards goal turn updates and ends only after two idle run-
   await waitFor(() => reads() > idleStart, 4000);
   assert.equal(settled, false);
   assert.deepEqual(await adoption, { stopReason: 'end_turn' });
-  await waitFor(() => server.sockets.size === 0);
   await session.close();
 });
 
@@ -595,46 +594,12 @@ test('goal adoption reports the bounded timeout and stops adopting on cancel', a
   assert.deepEqual(await adoption, { stopReason: 'end_turn' });
   const notice = updates.find((update) => update.sessionUpdate === 'agent_message_chunk');
   assert.equal(notice.content.text.includes('still running in Alma'), true);
-  await waitFor(() => server.sockets.size === 0);
 
   const cancelledUpdates = [];
   const second = session.adoptGoalTurn({ onUpdate: (update) => cancelledUpdates.push(update) });
-  await waitFor(() => server.sockets.size === 1);
   await session.cancel();
   assert.deepEqual(await second, { stopReason: 'cancelled' });
-  await waitFor(() => server.sockets.size === 0);
   assert.equal(server.frames.some((frame) => frame.type === 'stop_generation'), false);
-  await session.close();
-});
-
-test('compaction tool calls fail with a reason when the turn ends or a new compaction starts', async (t) => {
-  const server = await startFakeAlma({ models: MODELS });
-  t.after(() => server.close());
-  const dir = await makeStateDir(t);
-  server.onGenerate = (frame, conn) => {
-    const threadId = frame.data.threadId;
-    conn.send(threadGenerating(threadId, true));
-    conn.send({ type: 'context_compaction_started', data: { threadId, messageCount: 4 } });
-    setTimeout(() => {
-      conn.send({ type: 'context_compaction_started', data: { threadId, messageCount: 5 } });
-      const mid = threadId + '--c';
-      conn.send(messageAddedFrame(chatMessage({ id: mid, threadId, role: 'assistant', parts: [{ type: 'text', text: 'ok' }] })));
-      conn.send(generationCompletedFrame(threadId, { assistantMessageId: mid, turnEndReason: 'stop' }));
-    }, 15);
-  };
-  const backend = createAlmaBackend({ baseUrl: server.url, stateDir: dir, compactionSettleMs: 40 });
-  const session = await backend.openSession({ action: 'new', sessionId: 'compact-1', cwd: '/work/project-a' });
-  const updates = [];
-  assert.deepEqual(await session.prompt({ text: 'compact', onUpdate: (update) => updates.push(update) }), { stopReason: 'end_turn' });
-  const started = updates.filter((update) => update.sessionUpdate === 'tool_call');
-  assert.equal(started.length, 2);
-  const first = updates.find((update) => update.sessionUpdate === 'tool_call_update' && update.toolCallId === started[0].toolCallId);
-  assert.equal(first.status, 'failed');
-  assert.equal(first._meta.lody.activity.failureReason, 'compaction restarted');
-  await waitFor(() => updates.some((update) => update.sessionUpdate === 'tool_call_update' && update.toolCallId === started[1].toolCallId), 4000);
-  const second = updates.find((update) => update.sessionUpdate === 'tool_call_update' && update.toolCallId === started[1].toolCallId);
-  assert.equal(second.status, 'failed');
-  assert.equal(second._meta.lody.activity.failureReason, 'compaction finished after turn ended');
   await session.close();
 });
 
@@ -675,7 +640,7 @@ test('session monitor backs off after repeated run-status failures', async (t) =
   t.after(() => server.close());
   const dir = await makeStateDir(t);
   server.onGenerate = (frame, conn) => simpleCompletion(conn, frame.data.threadId, frame.data.threadId + '--m');
-  const backend = createAlmaBackend({ baseUrl: server.url, stateDir: dir });
+  const backend = createAlmaBackend({ baseUrl: server.url, stateDir: dir, activityPollMs: 100 });
   const session = await backend.openSession({ action: 'new', sessionId: 'backoff-1', cwd: '/work/project-a' });
   await session.prompt({ text: 'seed' });
   const threadId = session.getThreadInfo().threadId;
@@ -686,8 +651,9 @@ test('session monitor backs off after repeated run-status failures', async (t) =
   const failuresStart = reads();
   await waitFor(() => reads() >= failuresStart + 3, 8000);
   const backedOff = reads();
-  await new Promise((resolve) => setTimeout(resolve, 1200));
-  assert.equal(reads(), backedOff);
+  await new Promise((resolve) => setTimeout(resolve, 700));
+  const afterBackoff = reads() - backedOff;
+  assert.ok(afterBackoff >= 1 && afterBackoff <= 3, 'backoff slowed polling: ' + afterBackoff);
   await session.close();
 });
 
@@ -723,165 +689,6 @@ test('thread creation carries the resolved reasoning effort and omits it for non
   await plain.close();
 });
 
-test('compaction finishing after the turn ends completes inside the settle window', async (t) => {
-  const server = await startFakeAlma({ models: MODELS });
-  t.after(() => server.close());
-  const dir = await makeStateDir(t);
-  let threadId = null;
-  server.onGenerate = (frame, conn) => {
-    threadId = frame.data.threadId;
-    const mid = threadId + '--late';
-    conn.send(threadGenerating(threadId, true));
-    conn.send({ type: 'context_compaction_started', data: { threadId, messageCount: 6 } });
-    conn.send(messageAddedFrame(chatMessage({ id: mid, threadId, role: 'assistant', parts: [{ type: 'text', text: 'ok' }] })));
-    conn.send(generationCompletedFrame(threadId, { assistantMessageId: mid, turnEndReason: 'stop' }));
-  };
-  const backend = createAlmaBackend({ baseUrl: server.url, stateDir: dir, compactionSettleMs: 3000 });
-  const session = await backend.openSession({ action: 'new', sessionId: 'compact-late-1', cwd: '/work/project-a' });
-  const updates = [];
-  assert.deepEqual(await session.prompt({ text: 'compact', onUpdate: (update) => updates.push(update) }), { stopReason: 'end_turn' });
-  const started = updates.find((update) => update.sessionUpdate === 'tool_call' && update.name === 'context_compaction');
-  assert.ok(started);
-  const beforeSettle = new Set(server.sockets);
-  await waitFor(() => [...server.sockets].some((conn) => !beforeSettle.has(conn)), 4000);
-  server.broadcast({ type: 'context_compacted', data: { threadId, originalTokens: 1000, compactedTokens: 300, compactedMessageCount: 6, success: true } });
-  await waitFor(() => updates.some((update) => update.sessionUpdate === 'tool_call_update' && update.toolCallId === started.toolCallId), 4000);
-  const done = updates.find((update) => update.sessionUpdate === 'tool_call_update' && update.toolCallId === started.toolCallId);
-  assert.equal(done.status, 'completed');
-  assert.equal(done._meta.lody.activity.kind, 'context_compaction');
-  assert.equal(done._meta.lody.activity.usedTokensBefore, 1000);
-  assert.equal(done._meta.lody.activity.usedTokensAfter, 300);
-  assert.equal(typeof done._meta.lody.activity.durationMs, 'number');
-  assert.equal(updates.some((update) => update.sessionUpdate === 'tool_call_update' && update.status === 'failed'), false);
-  await waitFor(() => server.sockets.size === 0, 4000);
-  await session.close();
-});
-
-test('a later turn completes its own compaction while an earlier entry waits', async (t) => {
-  const server = await startFakeAlma({ models: MODELS });
-  t.after(() => server.close());
-  const dir = await makeStateDir(t);
-  let turnIndex = 0;
-  server.onGenerate = (frame, conn) => {
-    const threadId = frame.data.threadId;
-    turnIndex += 1;
-    const mid = threadId + '--own-' + turnIndex;
-    conn.send(threadGenerating(threadId, true));
-    conn.send({ type: 'context_compaction_started', data: { threadId, messageCount: turnIndex === 1 ? 4 : 9 } });
-    if (turnIndex === 2) {
-      conn.send({ type: 'context_compacted', data: { threadId, originalTokens: 900, compactedTokens: 200, compactedMessageCount: 3, success: true } });
-    }
-    conn.send(messageAddedFrame(chatMessage({ id: mid, threadId, role: 'assistant', parts: [{ type: 'text', text: 'ok' }] })));
-    conn.send(generationCompletedFrame(threadId, { assistantMessageId: mid, turnEndReason: 'stop' }));
-  };
-  const backend = createAlmaBackend({ baseUrl: server.url, stateDir: dir, compactionSettleMs: 3000 });
-  const session = await backend.openSession({ action: 'new', sessionId: 'compact-own-1', cwd: '/work/project-a' });
-  const updates = [];
-  assert.deepEqual(await session.prompt({ text: 'first', onUpdate: (update) => updates.push(update) }), { stopReason: 'end_turn' });
-  const beforeSettle = new Set(server.sockets);
-  await waitFor(() => [...server.sockets].some((conn) => !beforeSettle.has(conn)), 4000);
-  assert.deepEqual(await session.prompt({ text: 'second', onUpdate: (update) => updates.push(update) }), { stopReason: 'end_turn' });
-  const started = updates.filter((update) => update.sessionUpdate === 'tool_call' && update.name === 'context_compaction');
-  assert.equal(started.length, 2);
-  const own = started.find((update) => update.rawInput && update.rawInput.messageCount === 9);
-  const older = started.find((update) => update !== own);
-  assert.ok(own && older);
-  const ownDone = updates.find((update) => update.sessionUpdate === 'tool_call_update' && update.toolCallId === own.toolCallId);
-  assert.ok(ownDone);
-  assert.equal(ownDone.status, 'completed');
-  assert.equal(ownDone._meta.lody.activity.usedTokensBefore, 900);
-  assert.equal(ownDone._meta.lody.activity.usedTokensAfter, 200);
-  assert.equal(updates.some((update) => update.sessionUpdate === 'tool_call_update' && update.toolCallId === older.toolCallId), false);
-  await session.close();
-});
-
-test('a compaction frame during a later turn completes the waiting entry', async (t) => {
-  const server = await startFakeAlma({ models: MODELS });
-  t.after(() => server.close());
-  const dir = await makeStateDir(t);
-  let turnIndex = 0;
-  server.onGenerate = (frame, conn) => {
-    const threadId = frame.data.threadId;
-    turnIndex += 1;
-    const mid = threadId + '--wait-' + turnIndex;
-    conn.send(threadGenerating(threadId, true));
-    if (turnIndex === 1) conn.send({ type: 'context_compaction_started', data: { threadId, messageCount: 2 } });
-    if (turnIndex === 2) conn.send({ type: 'context_compacted', data: { threadId, originalTokens: 700, compactedTokens: 150, compactedMessageCount: 2, success: true } });
-    conn.send(messageAddedFrame(chatMessage({ id: mid, threadId, role: 'assistant', parts: [{ type: 'text', text: 'ok' }] })));
-    conn.send(generationCompletedFrame(threadId, { assistantMessageId: mid, turnEndReason: 'stop' }));
-  };
-  const backend = createAlmaBackend({ baseUrl: server.url, stateDir: dir, compactionSettleMs: 3000 });
-  const session = await backend.openSession({ action: 'new', sessionId: 'compact-wait-1', cwd: '/work/project-a' });
-  const updates = [];
-  await session.prompt({ text: 'first', onUpdate: (update) => updates.push(update) });
-  const beforeSettle = new Set(server.sockets);
-  await waitFor(() => [...server.sockets].some((conn) => !beforeSettle.has(conn)), 4000);
-  await session.prompt({ text: 'second', onUpdate: (update) => updates.push(update) });
-  const started = updates.find((update) => update.sessionUpdate === 'tool_call' && update.name === 'context_compaction');
-  assert.ok(started);
-  const done = updates.find((update) => update.sessionUpdate === 'tool_call_update' && update.toolCallId === started.toolCallId);
-  assert.ok(done);
-  assert.equal(done.status, 'completed');
-  assert.equal(done._meta.lody.activity.usedTokensBefore, 700);
-  assert.equal(done._meta.lody.activity.usedTokensAfter, 150);
-  await session.close();
-});
-
-test('compaction settle window expires with a clear failure reason and no in-progress call', async (t) => {
-  const server = await startFakeAlma({ models: MODELS });
-  t.after(() => server.close());
-  const dir = await makeStateDir(t);
-  server.onGenerate = (frame, conn) => {
-    const threadId = frame.data.threadId;
-    const mid = threadId + '--expire';
-    conn.send(threadGenerating(threadId, true));
-    conn.send({ type: 'context_compaction_started', data: { threadId, messageCount: 3 } });
-    conn.send(messageAddedFrame(chatMessage({ id: mid, threadId, role: 'assistant', parts: [{ type: 'text', text: 'ok' }] })));
-    conn.send(generationCompletedFrame(threadId, { assistantMessageId: mid, turnEndReason: 'stop' }));
-  };
-  const backend = createAlmaBackend({ baseUrl: server.url, stateDir: dir, compactionSettleMs: 60 });
-  const session = await backend.openSession({ action: 'new', sessionId: 'compact-expire-1', cwd: '/work/project-a' });
-  const updates = [];
-  assert.deepEqual(await session.prompt({ text: 'compact', onUpdate: (update) => updates.push(update) }), { stopReason: 'end_turn' });
-  const started = updates.find((update) => update.sessionUpdate === 'tool_call' && update.name === 'context_compaction');
-  await waitFor(() => updates.some((update) => update.sessionUpdate === 'tool_call_update' && update.toolCallId === started.toolCallId), 4000);
-  const done = updates.find((update) => update.sessionUpdate === 'tool_call_update' && update.toolCallId === started.toolCallId);
-  assert.equal(done.status, 'failed');
-  assert.equal(done._meta.lody.activity.failureReason, 'compaction finished after turn ended');
-  assert.equal(updates.some((update) => update.sessionUpdate === 'tool_call_update' && update.toolCallId === started.toolCallId && update.status === 'in_progress'), false);
-  await waitFor(() => server.sockets.size === 0, 4000);
-  await session.close();
-});
-
-test('closing during the compaction settle window settles immediately without leaving in-progress', async (t) => {
-  const server = await startFakeAlma({ models: MODELS });
-  t.after(() => server.close());
-  const dir = await makeStateDir(t);
-  server.onGenerate = (frame, conn) => {
-    const threadId = frame.data.threadId;
-    const mid = threadId + '--close';
-    conn.send(threadGenerating(threadId, true));
-    conn.send({ type: 'context_compaction_started', data: { threadId, messageCount: 2 } });
-    conn.send(messageAddedFrame(chatMessage({ id: mid, threadId, role: 'assistant', parts: [{ type: 'text', text: 'ok' }] })));
-    conn.send(generationCompletedFrame(threadId, { assistantMessageId: mid, turnEndReason: 'stop' }));
-  };
-  const backend = createAlmaBackend({ baseUrl: server.url, stateDir: dir, compactionSettleMs: 5000 });
-  const session = await backend.openSession({ action: 'new', sessionId: 'compact-close-1', cwd: '/work/project-a' });
-  const updates = [];
-  await session.prompt({ text: 'compact', onUpdate: (update) => updates.push(update) });
-  const started = updates.find((update) => update.sessionUpdate === 'tool_call' && update.name === 'context_compaction');
-  const beforeSettle = new Set(server.sockets);
-  await waitFor(() => [...server.sockets].some((conn) => !beforeSettle.has(conn)), 4000);
-  const closedAt = Date.now();
-  await session.close();
-  const done = updates.find((update) => update.sessionUpdate === 'tool_call_update' && update.toolCallId === started.toolCallId);
-  assert.ok(done);
-  assert.equal(done.status, 'failed');
-  assert.equal(done._meta.lody.activity.failureReason, 'compaction finished after turn ended');
-  assert.equal(Date.now() - closedAt < 1000, true);
-  await waitFor(() => server.sockets.size === 0, 4000);
-});
-
 test('cancel settles an in-progress compaction instead of leaving it in progress', async (t) => {
   const server = await startFakeAlma({ models: MODELS });
   t.after(() => server.close());
@@ -906,44 +713,6 @@ test('cancel settles an in-progress compaction instead of leaving it in progress
   await session.close();
 });
 
-test('serial compactions in the settle window keep separate tool calls', async (t) => {
-  const server = await startFakeAlma({ models: MODELS });
-  t.after(() => server.close());
-  const dir = await makeStateDir(t);
-  let turnIndex = 0;
-  server.onGenerate = (frame, conn) => {
-    const threadId = frame.data.threadId;
-    turnIndex += 1;
-    const mid = threadId + '--serial-' + turnIndex;
-    conn.send(threadGenerating(threadId, true));
-    conn.send({ type: 'context_compaction_started', data: { threadId, messageCount: turnIndex + 1 } });
-    conn.send(messageAddedFrame(chatMessage({ id: mid, threadId, role: 'assistant', parts: [{ type: 'text', text: 'ok' }] })));
-    conn.send(generationCompletedFrame(threadId, { assistantMessageId: mid, turnEndReason: 'stop' }));
-  };
-  const backend = createAlmaBackend({ baseUrl: server.url, stateDir: dir, compactionSettleMs: 3000 });
-  const session = await backend.openSession({ action: 'new', sessionId: 'compact-serial-1', cwd: '/work/project-a' });
-  const updates = [];
-  await session.prompt({ text: 'first', onUpdate: (update) => updates.push(update) });
-  const beforeSettle = new Set(server.sockets);
-  await waitFor(() => [...server.sockets].some((conn) => !beforeSettle.has(conn)), 4000);
-  await new Promise((resolve) => setTimeout(resolve, 5));
-  await session.prompt({ text: 'second', onUpdate: (update) => updates.push(update) });
-  const started = updates.filter((update) => update.sessionUpdate === 'tool_call' && update.name === 'context_compaction');
-  assert.equal(started.length, 2);
-  assert.notEqual(started[0].toolCallId, started[1].toolCallId);
-  const threadId = session.getThreadInfo().threadId;
-  await waitFor(() => server.sockets.size === 1, 4000);
-  server.broadcast({ type: 'context_compacted', data: { threadId, originalTokens: 500, compactedTokens: 100, compactedMessageCount: 2, success: true } });
-  await waitFor(() => updates.filter((update) => update.sessionUpdate === 'tool_call_update' && update.status === 'completed').length === 1, 4000);
-  server.broadcast({ type: 'context_compacted', data: { threadId, originalTokens: 800, compactedTokens: 200, compactedMessageCount: 4, success: true } });
-  await waitFor(() => updates.filter((update) => update.sessionUpdate === 'tool_call_update' && update.status === 'completed').length === 2, 4000);
-  const completed = updates.filter((update) => update.sessionUpdate === 'tool_call_update' && update.status === 'completed');
-  assert.deepEqual(completed.map((update) => update.toolCallId).sort(), started.map((update) => update.toolCallId).sort());
-  assert.equal(completed.find((update) => update.toolCallId === started[0].toolCallId)._meta.lody.activity.usedTokensBefore, 500);
-  assert.equal(completed.find((update) => update.toolCallId === started[1].toolCallId)._meta.lody.activity.usedTokensBefore, 800);
-  await session.close();
-});
-
 test('goal adoption resets its idle counter on thread frames and ends after two quiet idle reads', async (t) => {
   const server = await startFakeAlma({ models: MODELS });
   t.after(() => server.close());
@@ -959,7 +728,6 @@ test('goal adoption resets its idle counter on thread frames and ends after two 
   let settled = false;
   const adoption = session.adoptGoalTurn({ onUpdate: (update) => updates.push(update) });
   adoption.then(() => { settled = true; }, () => { settled = true; });
-  await waitFor(() => server.sockets.size === 1);
   server.broadcast(messageAddedFrame(chatMessage({ id: 'goal-msg', threadId, role: 'assistant', parts: [] })));
   const startedReads = reads();
   for (let index = 0; index < 8; index++) {
@@ -972,7 +740,6 @@ test('goal adoption resets its idle counter on thread frames and ends after two 
   const readsAtStop = reads();
   assert.deepEqual(await adoption, { stopReason: 'end_turn' });
   assert.ok(reads() - readsAtStop >= 2, 'adoption waited for two idle reads after frames stopped');
-  await waitFor(() => server.sockets.size === 0);
   await session.close();
 });
 

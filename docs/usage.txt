@@ -189,10 +189,10 @@ Lody 的自定义 ACP 命令按 POSIX 风格分词后直接启动 argv，不经�
   achievedAt→status "complete"，pausedAt→status "paused"，否则 "active"。
   也接受 session/prompt 的 _meta.lody.goalControl（version 1；set 需 objective）：先应用动作，
   不把 prompt 文本发给 Alma。PUT /goal 返回 started:true（Alma 新起或继续了目标回合）时，
-  这个 prompt 不立即结束，而是承接该回合：连接 /ws/threads，把 message_delta、part_add、
-  part_update、tool_output_set、goal_updated、压缩与子代理事件按普通回合的映射转成
-  session/update，并照常应答审批与提问。先 PUT /goal 再建立 /ws/threads，两者之间有极短
-  窗口，开头几个字符可能缺失。结束条件是 GET run-status 连续两次（间隔 1 秒）都为
+  这个 prompt 不立即结束，而是承接该回合：复用会话常驻的 /ws/threads 连接（不另建），把
+  message_delta、part_add、part_update、tool_output_set、goal_updated、压缩与子代理事件按
+  普通回合的映射转成 session/update，并照常应答审批与提问。新建会话第一次发消息时先 PUT
+  /goal 再连 /ws/threads，两者之间仍有极短窗口，开头几个字符可能缺失。结束条件是 GET run-status 连续两次（间隔 1 秒）都为
   busy=false 且 activity.goalRunning=false，且期间任何属于该线程的 WS 帧都会把空闲计数
   归零；满足两次空闲后还会 GET /api/threads/<id>/goal 确认目标：只有 goal 为 null、
   已 achieved 或已 paused 才结束，goal 仍 active（例如 Alma 正在评判上一回合、尚未继续
@@ -214,11 +214,12 @@ Lody 的自定义 ACP 命令按 POSIX 风格分词后直接启动 argv，不经�
   不抛错。没有活动回合时直接 failed，不发请求。空 prompt 或非法参数返回 -32602。
 - 会话活动（sessionActivity）：宣告 _meta.lody.sessionActivity = { version: 1 }，推送
   _lody/session/activity_update { version: 1, sessionId, state, backgroundTaskCount }。
-  会话打开后每 1 秒轮询 GET run-status（连续 3 次失败后退避到 5 秒，成功一次立即恢复 1 秒，
-  关闭时停止），并额外在 WS 事件（thread_generating、
-  generation_completed/error/stopped、thread_updated）与审批/问题变化时立即刷新；
+  状态优先由 WS 事件推导（thread_generating、generation_completed/error/stopped、连接后的
+  generating_snapshot），run-status 轮询只作兜底：默认 15 秒一次，连续 3 次失败后退避到 45 秒，
+  成功一次立即恢复 15 秒，关闭时停止，不再每秒轮询；审批与问题变化时立即重算。
   存在待审批或待回答问题时 state = "requires_action"，线程 busy 时 "running"，否则 "idle"；
-  backgroundTaskCount = run-status.activity.backgroundShells + backgroundTasks。只在值变化时推送。
+  backgroundTaskCount = run-status.activity.backgroundShells + backgroundTasks（由轮询刷新）。
+  只在值变化时推送。
 - 会话历史（sessionHistory）：宣告 _meta.lody.sessionHistory = { version: 1 }。
   _lody/session/history/read { sessionId } 立即返回 {}；会话已打开但还没建 Alma 线程（新会话未发
   第一条消息）时直接返回 {} 且不推送任何 session/update，只有 sessionId 未知或记录不属于本端点
@@ -241,20 +242,21 @@ Lody 的自定义 ACP 命令按 POSIX 风格分词后直接启动 argv，不经�
   progress / output（version 1，runId 用 Alma taskId，缺失时退回 parentToolCallId）；
   Task/Agent 工具 part 的 tool_call / tool_call_update 带 _meta.lody.task { kind: "subagent", ... }。
 - 压缩（compaction）：宣告 _meta.lody.compaction = { version: 1 }。只能由 Alma 自身压缩触发，
-  适配器无法主动发起（没有等价端点，也不伪造压缩）。WS 的
+  适配器无法主动发起（没有等价端点，也不伪造压缩）。会话拿到 Alma 线程后就常驻一条
+  /ws/threads 连接（见上），压缩帧与回合帧由同一条连接分发，同一帧只处理一次。WS 的
   context_compaction_started 生成一条合成 tool_call（toolCallId "compaction:<threadId>:<毫秒>"，
-  _meta.lody.activity { kind: "context_compaction", automatic: true }）；context_compacted
-  补一条 tool_call_update，状态 completed 或 failed，并带上 usedTokensBefore/After、durationMs、
-  failureReason。回合结束时仍未有 context_compacted 的压缩不会立刻判失败：适配器进入最多
-  30 秒的有界收尾窗口（尽力建立/保持该会话的 /ws/threads 监听该线程；连接失败或意外
-  断开不重连，由 30 秒计时器兜底收尾），窗口内收到
-  context_compacted 就补 completed（带令牌/消息数等可得字段）；窗口到期仍未收到，或窗口
-  期间 close/cancel 中止，则补 status=failed、failureReason="compaction finished after turn
-  ended" 的 tool_call_update（取消时也会强制发出收尾帧，不留 in_progress）。ACP 层在
-  session/close 之后再出现的压缩终态不再投递给客户端（客户端已丢弃该会话），关闭前的
-  cancel 路径仍会投递。同一线程多个
-  压缩串行时按先后顺序各自收尾，不互相覆盖；同一回合又收到 context_compaction_started 时，
-  先按 failureReason="compaction restarted" 收尾旧的，再开新的，不留永久 in_progress 的工具调用。
+  status in_progress，_meta.lody.activity { kind: "context_compaction", automatic: true }）；
+  context_compacted 补一条 tool_call_update，状态 completed 或 failed，并带上 usedTokensBefore/After、
+  durationMs、failureReason，摘要文本可含 compactedCount 与 savedTokens。
+  空闲期（没有活动回合）的压缩同样映射：终态走会话级 sink 推给客户端，不依赖某个回合存在。
+  只有 context_compacted 而没有 started 时（真机可能只广播终态），直接发一条"已完成"的合成
+  tool_call（tool_call + completed），字段取自 compacted 帧，不静默丢弃。幂等：用帧内时间戳与
+  计数拼去重键，重复帧或重连后的重复广播不会生成第二个 tool_call，也不会出现两个终态。
+  回合正常结束而压缩仍未收到终态时，工具调用保持 in_progress 等后续帧（常驻连接继续接收）；
+  同一线程又收到 context_compaction_started 时，先按 failureReason="compaction restarted" 收尾
+  旧的，再开新的；cancel 或 close 会把仍未收尾的压缩补成 status=failed、failureReason=
+  "compaction finished after turn ended" 的终态（取消时强制发出，跨过取消拦截，不留 in_progress）。
+  ACP 层在 session/close 之后再出现的压缩终态不再投递给客户端（客户端已丢弃该会话）。
 - 提问桥（elicitation）：仅当客户端声明 elicitation.form 时启用。活动回合开始前连接
   ws://<host>:<port>/ws/handoff/user-questions（有界超时、失败不崩、最多重连 2 次），
   并轮询 GET /api/handoff/user-questions 兜底；只处理 threadId 与本会话线程完全相等的请求。
@@ -378,8 +380,8 @@ Lody 的自定义 ACP 命令按 POSIX 风格分词后直接启动 argv，不经�
 - 已验证（受控 fake Alma + 协议层 + 集成测试）：session/delete、session/status、
   session/options、session/set_model、goal（含 prompt 通道承接目标回合的两连空闲结束、帧重置
   空闲计数、结束时复核 goal 仍 active、超时说明、cancel 中止）、steering、sessionActivity、
-  sessionHistory、subagents list/cancel/output 与事件、compaction 工具生命周期（含回合结束后
-  有界收尾窗口与 cancel/close 收尾）、elicitation 桥、
+  sessionHistory、subagents list/cancel/output 与事件、compaction 工具生命周期（会话级常驻
+  /ws/threads：空闲期压缩终态、仅终态帧、重复帧去重、断线重连、cancel/close 收尾）、elicitation 桥、
   worktreeProject 参数校验、native 归档（metadata.gtdStatus）。
 - 未验证：以上新能力都还没有在真实 Alma 0.4.3076 上逐个跑通（本轮只做协议/单测/集成测试，
   按任务限制没有发真实模型请求、没有改 Alma 配置），也没有在真实 Lody 界面点击联调。
