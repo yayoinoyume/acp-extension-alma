@@ -251,8 +251,9 @@ Lody 的自定义 ACP 命令按 POSIX 风格分词后直接启动 argv，不经�
   context_compacted 没有 started 时也发一条已完成终态（先补一条合成 tool_call，不留孤立终态）。
   回合内的原有 WS 忽略这两类帧，统一由常驻连接处理，避免两条连接重复收尾。重复帧按 type 与 data
   全字段去重（data 的键递归排序后比较，键序无关）：同一签名 5 秒内只处理一次，最多记 32 条，
-  session/close 时清空，常驻连接断线重连不清空。已知边界：窗口内同 messageCount 的真实第二次压缩
-  会被当成重播丢弃；常驻连接的重连退避最长 30 秒，断线超过 5 秒后服务端重播的整对帧仍可能产生
+  session/close 时清空，常驻连接断线重连不清空。已知边界：窗口内同 messageCount 的 started 帧
+  会被当重播丢弃；若配对的 compacted 帧计数不同，仍会补一条合成终态（没有 in_progress 那条）。
+  常驻连接的重连退避最长 30 秒，断线超过 5 秒后服务端重播的整对帧仍可能产生
   第二条 tool_call（这条路径不保证去重）。同一线程又收到 context_compaction_started
   时，先按 failureReason="compaction restarted" 收尾旧的，再开新的；cancel/close 时对进行中的
   压缩补 status=failed、failureReason="compaction cancelled" 的终态，不留永久 in_progress。

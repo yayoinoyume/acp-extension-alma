@@ -780,6 +780,31 @@ test('a replayed pair with reordered keys stays one call', async (t) => {
   await session.close();
 });
 
+test('frames differing only in a __proto__ key are not treated as replays', async (t) => {
+  const server = await startFakeAlma({ models: MODELS });
+  t.after(() => server.close());
+  const dir = await makeStateDir(t);
+  server.onGenerate = (frame, conn) => simpleCompletion(conn, frame.data.threadId, frame.data.threadId + '--proto-key');
+  const backend = createAlmaBackend({ baseUrl: server.url, stateDir: dir });
+  const session = await backend.openSession({ action: 'new', sessionId: 'compact-proto-key-1', cwd: '/work/project-a' });
+  const streamed = [];
+  session.setEventSink({ update: (update) => streamed.push(update) });
+  await session.prompt({ text: 'seed' });
+  const threadId = session.getThreadInfo().threadId;
+  await waitFor(() => server.sockets.size === 1);
+
+  const started = (marker) => JSON.parse('{"type":"context_compaction_started","data":{"__proto__":{"marker":"' + marker + '"},"threadId":"' + threadId + '","messageCount":5}}');
+  server.broadcast(started('one'));
+  const first = await waitFor(() => streamed.find((update) => update.sessionUpdate === 'tool_call' && update.name === 'context_compaction'));
+  server.broadcast({ type: 'context_compacted', data: { threadId, originalTokens: 700, compactedTokens: 100, compactedMessageCount: 5, success: true } });
+  await waitFor(() => streamed.find((update) => update.sessionUpdate === 'tool_call_update' && update.toolCallId === first.toolCallId));
+
+  server.broadcast(started('two'));
+  await waitFor(() => streamed.find((update) => update.sessionUpdate === 'tool_call' && update.name === 'context_compaction' && update.toolCallId !== first.toolCallId));
+  assert.equal(streamed.filter((update) => update.sessionUpdate === 'tool_call' && update.name === 'context_compaction').length, 2);
+  await session.close();
+});
+
 test('a second compaction beyond the replay window starts a new call', async (t) => {
   const server = await startFakeAlma({ models: MODELS });
   t.after(() => server.close());

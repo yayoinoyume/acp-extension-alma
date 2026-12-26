@@ -1303,7 +1303,7 @@ export function createAlmaSession(options = {}) {
   function sortedForSignature(value) {
     if (Array.isArray(value)) return value.map(sortedForSignature);
     if (!value || typeof value !== 'object') return value;
-    const sorted = {};
+    const sorted = Object.create(null);
     for (const key of Object.keys(value).sort()) sorted[key] = sortedForSignature(value[key]);
     return sorted;
   }
