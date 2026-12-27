@@ -183,7 +183,7 @@ export async function openNativeTools(raw) {
   let closed = false;
 
   async function post(kind, requestId, response) {
-    if (closed) return;
+    if (closed || signal.aborted) return;
     try {
       await requestJson(baseUrl, 'POST', HANDOFF_POST_PATHS[kind], { requestId, response }, { timeoutMs: POST_TIMEOUT_MS, signal });
     } catch (err) {
