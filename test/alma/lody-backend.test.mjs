@@ -7,7 +7,6 @@ import { fileURLToPath } from 'node:url';
 
 import * as backendModule from '../../src/alma/backend.mjs';
 import {
-  assertCanGenerate,
   createAlmaBackend,
   goalSnapshot,
   resolveAdditionalDirectories,
@@ -115,6 +114,8 @@ test('local command routing keeps unknown slash commands for the model', () => {
   assert.deepEqual(parseLocalCommand('/compact'), { name: 'compact', args: '' });
   assert.deepEqual(parseLocalCommand('  /status  '), { name: 'status', args: '' });
   assert.deepEqual(parseLocalCommand('/goal'), { name: 'goal', action: 'show' });
+  assert.deepEqual(parseLocalCommand('/goal show'), { name: 'goal', action: 'show' });
+  assert.deepEqual(parseLocalCommand('/goal show 目标详情'), { name: 'goal', action: 'show' });
   assert.deepEqual(parseLocalCommand('/goal pause'), { name: 'goal', action: 'pause' });
   assert.deepEqual(parseLocalCommand('/goal resume'), { name: 'goal', action: 'resume' });
   assert.deepEqual(parseLocalCommand('/goal 把测试补齐并跑一遍'), { name: 'goal', action: 'set', objective: '把测试补齐并跑一遍' });
@@ -124,6 +125,8 @@ test('local command routing keeps unknown slash commands for the model', () => {
   assert.equal(parseLocalCommand(undefined), null);
   assert.deepEqual(AVAILABLE_COMMANDS.map((command) => command.name), ['status', 'goal']);
   for (const command of AVAILABLE_COMMANDS) assert.equal(typeof command.description, 'string');
+  const goalCommand = AVAILABLE_COMMANDS.find((command) => command.name === 'goal');
+  assert.equal(goalCommand.input.hint, 'show | clear');
 });
 
 test('command output is readable and reports real results', () => {
@@ -133,14 +136,6 @@ test('command output is readable and reports real results', () => {
   assert.ok(status.includes('线程: 线程 A'));
   assert.ok(status.includes('生成中: 是'));
   assert.ok(status.includes('排队插话: 1'));
-});
-
-test('generation guards refuse deny, missing and unverified models', () => {
-  assert.throws(() => assertCanGenerate({ permissionMode: 'deny', model: 'p:m', verified: true }, 'Alma compaction'), (err) => err.code === 'ALMA_UNSUPPORTED');
-  assert.throws(() => assertCanGenerate({ permissionMode: 'ask', model: null, verified: true }, 'Alma goal set'), (err) => err.code === 'ALMA_MODEL_REQUIRED');
-  assert.throws(() => assertCanGenerate({ permissionMode: 'ask', model: 'p:m', verified: false }, 'Alma goal set'), (err) => err.code === 'ALMA_MODEL_UNVERIFIED');
-  assert.doesNotThrow(() => assertCanGenerate({ permissionMode: 'ask', model: 'p:m', verified: true }, 'Alma compaction'));
-  assert.doesNotThrow(() => assertCanGenerate({ permissionMode: 'auto', model: 'p:m', verified: true }, 'Alma goal set'));
 });
 
 test('history replay follows the active path and produces ACP updates', () => {
@@ -197,7 +192,7 @@ test('capabilities and lodySupport advertise only wired features', async (t) => 
   const stateDir = path.join(ws.root, 'state');
   const backend = createAlmaBackend({ stateDir });
   const lody = backend.agentCapabilities._meta.lody;
-  assert.deepEqual(lody.goal, { version: 1, actions: ['pause', 'clear'], controlActions: ['pause', 'clear'] });
+  assert.deepEqual(lody.goal, { version: 1, actions: ['clear'], controlActions: ['clear'] });
   assert.equal(Object.hasOwn(lody.goal, 'promptActions'), false);
   assert.equal(lody.compaction, undefined);
   assert.deepEqual(lody.sessionHistory, { version: 1 });
@@ -208,6 +203,7 @@ test('capabilities and lodySupport advertise only wired features', async (t) => 
   assert.equal(lody.subagents, undefined);
   assert.equal(backend.agentCapabilities.loadSession, true);
   assert.deepEqual(backend.agentCapabilities.sessionCapabilities.fork, {});
+  assert.deepEqual(backend.agentCapabilities.sessionCapabilities.additionalDirectories, {});
   assert.deepEqual(backend.lodySupport, {
     permissionMode: true,
     planMode: false,
@@ -315,18 +311,19 @@ test('declared commands enter through validated content blocks only', () => {
   assert.equal(commandsModule.planLocalCommand({}), null);
 });
 
-test('goal controls refuse missing and finished goals before any write', () => {
-  const missing = backendModule.planGoalControl(null, 'pause');
-  assert.equal(missing.allowed, false);
-  assert.equal(missing.code, 'ALMA_INVALID_PARAMS');
-  const finished = backendModule.planGoalControl({ objective: '已达成', status: 'complete' }, 'pause');
-  assert.equal(finished.allowed, false);
-  assert.equal(finished.code, 'ALMA_UNSUPPORTED');
-  assert.equal(backendModule.planGoalControl({ objective: '已达成', status: 'complete' }, 'resume').allowed, false);
-  assert.equal(backendModule.planGoalControl({ objective: 'x', status: 'paused' }, 'pause').allowed, true);
-  assert.equal(backendModule.planGoalControl({ objective: 'x', status: 'paused' }, 'resume').allowed, true);
-  assert.equal(backendModule.planGoalControl({ objective: 'x', status: 'active' }, 'pause').allowed, true);
-  assert.equal(backendModule.planGoalControl({ objective: 'x', status: 'active' }, 'resume').allowed, true);
+test('goal controls refuse pausing and resuming before any write', () => {
+  for (const goal of [null, { objective: 'x', status: 'active' }, { objective: 'x', status: 'paused' }, { objective: '已达成', status: 'complete' }]) {
+    for (const action of ['pause', 'resume']) {
+      const denied = backendModule.planGoalControl(goal, action);
+      assert.equal(denied.allowed, false, action + ' must stay unavailable');
+      assert.equal(denied.code, 'ALMA_UNSUPPORTED');
+      assert.equal(typeof denied.message, 'string');
+    }
+  }
+  assert.equal(backendModule.planGoalControl(null, 'show').allowed, true);
+  assert.equal(backendModule.planGoalControl({ objective: 'x', status: 'active' }, 'show').allowed, true);
+  assert.equal(backendModule.planGoalControl(null, 'clear').allowed, true);
+  assert.equal(backendModule.planGoalControl({ objective: 'x', status: 'complete' }, 'clear').allowed, true);
   const set = backendModule.planGoalControl({ objective: 'x', status: 'active' }, 'set');
   assert.equal(set.allowed, false);
   assert.equal(set.code, 'ALMA_UNSUPPORTED');

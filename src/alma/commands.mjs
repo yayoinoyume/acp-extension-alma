@@ -3,7 +3,7 @@ export const AVAILABLE_COMMANDS = Object.freeze([
   Object.freeze({
     name: 'goal',
     description: 'Show or control the Alma thread goal',
-    input: Object.freeze({ hint: 'show | pause | resume | clear' }),
+    input: Object.freeze({ hint: 'show | clear' }),
   }),
 ]);
 
@@ -25,6 +25,7 @@ export function planLocalCommand(args) {
   return parseLocalCommand(source);
 }
 const GOAL_CONTROLS = new Set(['pause', 'resume', 'clear']);
+const GOAL_VIEW = 'show';
 const GOAL_STATUS_NAMES = { active: '进行中', paused: '已暂停', complete: '已完成', blocked: '受阻', limited: '受限' };
 
 export function parseLocalCommand(text) {
@@ -35,8 +36,9 @@ export function parseLocalCommand(text) {
   if (!LOCAL_COMMANDS.has(name)) return null;
   const rest = (match[2] || '').trim();
   if (name === 'goal') {
-    if (!rest) return { name, action: 'show' };
+    if (!rest) return { name, action: GOAL_VIEW };
     const action = rest.toLowerCase();
+    if (action === GOAL_VIEW || action.startsWith(GOAL_VIEW + ' ')) return { name, action: GOAL_VIEW };
     if (GOAL_CONTROLS.has(action)) return { name, action };
     return { name, action: 'set', objective: rest };
   }

@@ -182,18 +182,6 @@ export function resolveSignal(value, label) {
   return value;
 }
 
-export function assertCanGenerate(state, purpose) {
-  if (state.permissionMode === 'deny') {
-    throw almaError(purpose + ' needs Alma to run a model; this session denies tools', 'ALMA_UNSUPPORTED');
-  }
-  if (typeof state.model !== 'string' || !state.model) {
-    throw almaError('No Alma model has been selected for this session; choose a model and retry', 'ALMA_MODEL_REQUIRED');
-  }
-  if (state.verified !== true) {
-    throw almaError('The selected Alma model is not confirmed by /api/models: ' + state.model, 'ALMA_MODEL_UNVERIFIED');
-  }
-}
-
 function resolveTurnCapabilities(value) {
   if (value === undefined || value === null) return { steer: false, cancelSubagent: false };
   assertAllowedKeys(value, TURN_CAPABILITY_KEYS, 'turnCapabilities');
@@ -234,15 +222,11 @@ export function planGoalControl(goal, action) {
       message: 'Alma starts a goal turn with its own thread tools and approvals; this adapter cannot constrain it, so goal set is unavailable',
     };
   }
-  if (action !== 'pause' && action !== 'resume') return { allowed: true };
-  if (!goal || typeof goal.objective !== 'string' || !goal.objective) {
-    return { allowed: false, code: 'ALMA_INVALID_PARAMS', message: 'This Alma thread has no goal to ' + action };
-  }
-  if (goal.status !== 'active' && goal.status !== 'paused') {
+  if (action === 'pause' || action === 'resume') {
     return {
       allowed: false,
       code: 'ALMA_UNSUPPORTED',
-      message: 'Only an unfinished goal can be paused or resumed; clear it instead',
+      message: 'Alma has no atomic conditional goal update, so pausing or resuming can recreate a goal and start a turn; this adapter only offers showing and clearing the goal',
     };
   }
   return { allowed: true };
@@ -762,14 +746,14 @@ function buildCapabilities(hasStateDir, turnSupport) {
       options: {},
       title: {},
       ...(hasStateDir ? { resume: {}, list: {}, fork: {} } : {}),
+      additionalDirectories: {},
     },
     _meta: {
       lody: {
         usage: { version: 1 },
         sessionTitle: { version: 1 },
         subagentEvents: { version: 1 },
-        goal: { version: 1, actions: ['pause', 'clear'], controlActions: ['pause', 'clear'] },
-
+        goal: { version: 1, actions: ['clear'], controlActions: ['clear'] },
         ...(turnSupport.steer ? { steering: { version: 1, transport: 'request', upstreamTurn: 'same', configPolicy: 'active' } } : {}),
         ...(turnSupport.cancelSubagent ? { subagents: { version: 1, lifecycle: true, cancel: true } } : {}),
         ...(hasStateDir ? { forkAtTurn: { version: 1 }, sessionHistory: { version: 1 }, sessionArchive: { version: 1, mode: 'title-marker' } } : {}),
@@ -985,37 +969,20 @@ export function createAlmaBackend(options = {}) {
     }
 
     async function applyGoal(action, goalSignal) {
-      if (action === 'set') {
-        const denied = planGoalControl(null, action);
-        throw almaError(denied.message, denied.code);
-      }
+      const denied = planGoalControl(null, action);
+      if (!denied.allowed) throw almaError(denied.message, denied.code);
+      if (action !== 'clear') throw almaError('Unsupported goal action: ' + action, 'ALMA_INVALID_PARAMS');
       const thread = await currentThread(goalSignal);
-      if (action === 'clear') {
-        const cleared = await requestJson(
-          baseUrl,
-          'DELETE',
-          '/api/threads/' + encodeURIComponent(thread.id) + '/goal',
-          undefined,
-          { timeoutMs: timeouts.requestMs, signal: goalSignal }
-        );
-        checkAbort(goalSignal);
-        if (!isPlainObject(cleared)) throw almaError('Alma returned an invalid goal response', 'ALMA_BAD_RESPONSE');
-        return { goal: null, started: false };
-      }
-      const current = await readGoalState(goalSignal);
-      const decision = planGoalControl(current, action);
-      if (!decision.allowed) throw almaError(decision.message, decision.code);
-      assertCanGenerate(state, 'Alma goal ' + action);
-      const paused = await requestJson(
+      const cleared = await requestJson(
         baseUrl,
-        'PUT',
+        'DELETE',
         '/api/threads/' + encodeURIComponent(thread.id) + '/goal',
-        { condition: current.objective, paused: action === 'pause', model: state.model },
+        undefined,
         { timeoutMs: timeouts.requestMs, signal: goalSignal }
       );
       checkAbort(goalSignal);
-      if (!isPlainObject(paused)) throw almaError('Alma returned an invalid goal response', 'ALMA_BAD_RESPONSE');
-      return { goal: goalSnapshot(paused.goal), started: paused.started === true };
+      if (!isPlainObject(cleared)) throw almaError('Alma returned an invalid goal response', 'ALMA_BAD_RESPONSE');
+      return { goal: null, cleared: typeof cleared.cleared === 'string' && cleared.cleared ? cleared.cleared : null };
     }
 
     async function readRunStatus(statusSignal) {
@@ -1050,19 +1017,12 @@ export function createAlmaBackend(options = {}) {
         return { stopReason: 'end_turn' };
       }
       if (command.action === 'clear') {
-        await applyGoal('clear', commandSignal);
-        await emit('目标已清除。');
+        const applied = await applyGoal('clear', commandSignal);
+        await emit(applied.cleared ? '目标已清除: ' + applied.cleared : '当前线程本来就没有目标。');
         return { stopReason: 'end_turn' };
       }
-      if (command.action === 'set') {
-        const denied = planGoalControl(null, 'set');
-        throw almaError(denied.message, denied.code);
-      }
-      const applied = await applyGoal(command.action, commandSignal);
-      const lines = [formatGoal(applied.goal)];
-      if (applied.started === true) lines.push('注意：Alma 在暂停位切换时启动了新的目标回合；该回合使用会话已选型号，但工具与审批仍由 Alma 决定。');
-      await emit(lines.join('\n'));
-      return { stopReason: 'end_turn' };
+      const denied = planGoalControl(null, command.action);
+      throw almaError(denied.message, denied.code);
     }
 
     async function announceFirstTitle(args) {
@@ -1225,13 +1185,11 @@ export function createAlmaBackend(options = {}) {
         if (signal !== undefined && (typeof signal !== 'object' || signal === null || typeof signal.aborted !== 'boolean')) {
           throw almaError('goal signal must be an AbortSignal', 'ALMA_INVALID_PARAMS');
         }
-        if (action === 'set') {
-          const denied = planGoalControl(null, action);
-          throw almaError(denied.message, denied.code);
-        }
+        const denied = planGoalControl(null, action);
+        if (!denied.allowed) throw almaError(denied.message, denied.code);
         if (args.objective !== undefined) throw almaError('objective is only valid for goal set', 'ALMA_INVALID_PARAMS');
-        const applied = await applyGoal(action, signal);
-        return { goal: applied.goal };
+        await applyGoal(action, signal);
+        return { goal: null };
       },
       async setTitle(titleArgs) {
         const titleOptions = titleArgs === undefined ? {} : titleArgs;
