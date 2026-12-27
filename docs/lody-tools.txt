@@ -1,0 +1,126 @@
+Alma 原生工具、会话审批与提问（Lody ACP 适配器）
+================================================
+
+版本依据
+--------
+本文以本机安装的 Alma Server 0.4.3076（127.0.0.1:23001，lib/server.mjs）与随包 CLI
+resources/cli/alma 的实际行为为准，不引用未安装的上游版本。工具目录取自本机
+`alma tool list`（同一接口 GET /api/tools/list），实测 55 项。
+
+一、这项能力做什么
+------------------
+让 Lody 会话里的 Alma 回合可以真正调用本机 Alma 的原生工具，并把需要用户确认的动作
+接到 Lody 的审批界面，把 Alma 的提问接到 Lody 的表单界面：
+
+- 文件：Read、Glob、Grep（只读）与 Write、Edit（仅 auto 模式）
+- 终端：Bash、BashOutput、KillShell（Bash 命令按 Alma 的风险分析触发审批）
+- 网络：WebSearch、WebFetch
+- 任务：Task、TaskOutput（仅 auto 模式）
+- 提问：AskUserQuestion（走 Lody 表单，可回答、可拒绝、可取消）
+
+适配器只做三件事：决定本轮给 Alma 哪些工具键、订阅 Alma 的交接通道并在用户选择后回执、
+把 Alma 的提问翻译成 Lody 表单。工具本身由 Alma 执行，适配器不执行任何命令、不读写工作区。
+
+二、权限模式（配置项 ID：permission_mode）
+-------------------------------------------
+| 值    | 含义                         | 本适配器行为                                             |
+|-------|------------------------------|----------------------------------------------------------|
+| ask   | 默认值，逐次确认             | Bash 审批走 Lody 的 session/request_permission；只放一次性选项 |
+| auto  | 用户为本会话明确选择         | Bash 直接回执 allow_once，仅限本轮、本线程、已归属的请求   |
+| deny  | 明确关闭                     | noTools=true，tools=[]，enabledMCPServerIds=[]            |
+
+要点：
+- 任何模式都不发送 allow_always，不回执 deny_with_reason 以外的永久规则，也不修改 Alma 全局设置。
+- auto 只在会话明确选择时生效；缺失或非法值一律按 ask 处理。
+- 计划只读（planMode=true）优先于权限模式：无论 ask/auto/deny，都只启用只读工具集合。
+
+三、实际启用的工具集合
+----------------------
+集合按工具键与真实目录取交集，目录里没有的工具不会被启用，也不会补猜：
+
+- readOnly：Read、Glob、Grep、WebSearch、WebFetch
+- approvable（ask 且审批通道可用）：readOnly + Bash、BashOutput、KillShell、AskUserQuestion
+- auto（auto 且审批通道可用）：approvable + Write、Edit、Task、TaskOutput
+
+刻意排除（55 项里存在但不启用）：Browser* 与 ChromeRelay*（依赖浏览器中继，可能操作真实浏览器）、
+Presentation*/widget*/pieChart/barChart（产物类、作用面未核对）、Skill、SlashCommand（执行用户自定义脚本）、
+ToolSearch（会把未核对的其他工具拉进本轮）。排除项是本轮的安全边界，不是上游缺陷。
+
+为什么不把 Write、Edit 放给 ask：本机 Alma 只有 Bash 会调用 tool-approval 交接
+（server.mjs 中唯一的 "Allow Bash Command?" 路径），写文件、改文件不经过任何审批通道。
+在 ask 语义下启用它们等于静默写入，因此只在用户明确选择 auto 时启用。这是上游现状，
+不是本适配器可以绕过的开关。
+
+四、真实交接协议
+----------------
+订阅（只读推送，客户端不在此通道发送任何内容）：
+- ws://<host>:<port>/ws/handoff/tool-approvals
+- ws://<host>:<port>/ws/handoff/user-questions
+
+回执（HTTP POST）：
+- /api/handoff/tool-approvals   body: {requestId, response:{action, reason?}}
+  action 只能是 allow_once / deny / deny_with_reason（上游还接受 allow_always，本适配器不用）
+- /api/handoff/user-questions   body: {requestId, response:{action, answers}}
+  action 只能是 accept / decline / cancel；accept 时 answers 为按题序的 {selected[], custom?}
+
+推送帧形状（上游原文）：
+- {type:"show", request:{requestId, threadId, source, title, message, confirmLabel, cancelLabel, type, metadata}}
+- {type:"resolved", decision:{requestId, approved, reason, action, denyReason}}
+- 提问同形，request 内含 questions:[{question, header?, options:[{label, description?}], multiSelect}]
+
+上游超时（本适配器据此判定过期，过期后不再接管、不再回执）：审批 120 秒，提问 600 秒。
+上游无人接管时会自动拒绝（审批 no-window / 提问 decline），因此订阅失败不会导致静默放行。
+
+五、归属、去重、过期与中止
+--------------------------
+- 只接管 request.threadId 与本轮 threadId 完全相等的请求；其他线程的请求只忽略，不回执、不转发。
+- 同一 requestId 只解决一次；已解决、已过期、已关闭的请求再次出现时一律忽略。
+- resolved 帧用于清理待处理状态；关闭或中止时释放全部待处理状态与计时器，之后不再回执。
+- 不主动枚举 /api/handoff/* 的全局队列（GET 会列出其他会话的待处理请求），只消费实时推送。
+
+六、什么时候降级为只读
+----------------------
+以下任一条件不满足，就不启用需要审批的工具，并如实告知（会话里出现一条 "⚠ Alma 原生工具受限" 提示）：
+
+- 审批通道订阅失败或连接已关闭；
+- Lody 未协商 permission 能力（ask 模式）；
+- 计划只读模式。
+
+只读工具不需要审批，因此降级后 Read、Glob、Grep、WebSearch、WebFetch 仍可用。
+如果连只读工具都不在目录里，则 noTools=true，不会假装执行。
+
+七、AskUserQuestion 的表单还原
+------------------------------
+- 每题一个字段：question_0、question_1……；有选项时单选题用 oneOf、多选题用 array/anyOf。
+- 每题额外给一个 custom_N 自由输入字段（_meta.lody.elicitation.customAnswerFor 关联原题），
+  用户可以不选选项直接写自己的答案。
+- 回执按题序还原成 {selected[], custom?}；accept 时缺题、选项越界、重复选择、单选同时给自定义
+  一律视为无效，按 decline 回执（安全一侧）。
+- 表单头 _meta 声明 lody.elicitation.version=1，与本机其他 ACP 适配器一致。
+
+八、已知限制（上游现状）
+------------------------
+- 写文件、改文件没有审批通道：只有 auto 模式可用（见第三节）。
+- readOnly 字段在 Node 回合管线里只被透传、未被消费（server.mjs 中无读取点），因此计划只读
+  由工具集合本身强制，不依赖该字段。本适配器不发送该字段。
+- 交接 WS 由上游按条件开放：ALMA_HEADLESS=1、开发模式的 ALMA_DEV_LOCAL_HANDOFF=1，或 Go 前置
+  代理转发（本机安装自带 go/alma-server）。条件不满足时订阅成功也收不到事件，只能由端到端
+  真机操作证明；本组不把"能连上"当成"能收到"。
+- 上游全局策略（security.autoApproveToolRequests、ALMA_HEADLESS 下的 ALMA_TOOL_APPROVAL 等）
+  会跳过审批；这些是用户自己的全局设置，本适配器只读不写，也不会去掩盖。
+
+九、未验证项
+------------
+- 真实 Lody 会话中的审批展示、允许/拒绝的实际执行差异、表单回传与取消、双会话归属隔离：
+  需要在集成候选上用真实 Lody + 真实 Alma 逐项操作，本组只完成可离线复现的逻辑测试。
+- Go 前置代理与纯 Node 两种部署下交接推送的差异：代码依据已核对，未做真机对比。
+
+十、接线点（供编排者）
+----------------------
+- bin/alma-acp.mjs 把 openNativeTools 传入 createAlmaBackend。
+- BACKEND 把它原样传给 createAlmaSession；TURN 在拿到 threadId 后、发送 generate_response 前调用：
+  await openNativeTools({baseUrl, threadId, sessionId, cwd, model, permissionMode, planMode, client, signal, onUpdate})
+  返回 {fields, close}；close 可 await、幂等。
+- fields 只含 noTools、tools、enabledMCPServerIds，均由本组按真实目录计算出，TURN 不得覆盖
+  model、用户内容与线程。
+- client 由 ACP 注入，仅在具备能力时提供 requestPermission / elicit，并自行绑定 sessionId 与 signal。
