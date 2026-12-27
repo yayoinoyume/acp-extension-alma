@@ -383,16 +383,19 @@ export function normalizeLodySessionConfig(raw) {
   for (const value of Object.values(values)) {
     if (typeof value !== "string" && typeof value !== "boolean") throw new Error("Invalid params: _meta.lody.sessionConfig.configOptionValues must hold strings or booleans");
   }
-  const modelId = readSessionValue(raw.modelId, "modelId") || null;
+  const modelId = readSessionValue(raw.modelId, "modelId");
   const configModel = readSessionValue(values.model, "configOptionValues.model");
   const configEffort = readSessionValue(values.reasoning_effort, "configOptionValues.reasoning_effort");
-  if (modelId !== null && configModel !== null && modelId !== configModel) {
-    throw new Error("Invalid params: _meta.lody.sessionConfig modelId " + modelId + " conflicts with configOptionValues.model " + JSON.stringify(configModel));
+  const explicitModel = modelId ? modelId : null;
+  const explicitConfigModel = configModel ? configModel : null;
+  const explicitEffort = configEffort ? configEffort : null;
+  if (explicitModel !== null && explicitConfigModel !== null && explicitModel !== explicitConfigModel) {
+    throw new Error("Invalid params: _meta.lody.sessionConfig modelId " + explicitModel + " conflicts with configOptionValues.model " + JSON.stringify(explicitConfigModel));
   }
   const initial = {};
-  if (modelId !== null) initial.model = modelId;
-  else if (configModel !== null) initial.model = configModel;
-  if (configEffort !== null) initial.reasoning_effort = configEffort;
+  if (explicitModel !== null) initial.model = explicitModel;
+  else if (explicitConfigModel !== null) initial.model = explicitConfigModel;
+  if (explicitEffort !== null) initial.reasoning_effort = explicitEffort;
   return initial;
 }
 

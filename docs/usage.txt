@@ -164,11 +164,17 @@ Lody 的自定义 ACP 命令按 POSIX 风格分词后直接启动 argv，不经�
   经 configOptions 和 session/set_config_option 切换。真正发起回合前一次性固定本轮选择：
   新线程的 POST /api/threads 与随后的 generate_response 携带同一个完整 model
   （providerId:modelId）和同一个该模型支持的 reasoningEffort，首轮与后续回合因此一致。
-  下拉里的 "Alma default"（空值选项）是显式选择：照旧沿用 Alma 自己的默认模型，并记为已选择。
-  Lody 会话没有已确认的选择（既没下发型号，也没选 "Alma default"）时，initialize、
-  session/new 的 configOptions 探测和 session/set_config_option 都正常，但第一轮会在建线程和
-  调用生成之前被拒绝（invalid params），等用户选好模型后重试；非 Lody 的独立调用方仍可有意
-  使用 Alma 默认模型。
+  适配器下发的模型下拉含一个空值 "Alma default" 选项，但线上的空串不是用户选择：Lody v1
+  会把每个 configOptions 的 currentValue（含空串）自动回填进 configOptionValues，所以
+  modelId、configOptionValues.model 与 reasoning_effort 的空串一律按未选或缺省处理，
+  不产生已确认选择，也不会因此建线程或生成；空占位不会覆盖已恢复的有效线程型号。
+  modelId 与 configOptionValues.model 都非空且不同时才报冲突，其余按单一有效来源或未选处理。
+  Lody 会话没有已确认的选择时，initialize、session/new 的 configOptions 探测和
+  session/set_config_option 都正常，但第一轮会在建线程和调用生成之前被拒绝（invalid params），
+  等用户选好模型后重试。真正显式改用 Alma 默认，只能由用户在已打开会话里触发
+  session/set_config_option(model, "")，那会记为已确认并被允许；非 Lody 的独立调用方不开启
+  该拦截：未提供型号（或只给空串）时不会被拒，新建会话按 Alma 默认工作，恢复或分支沿用
+  线程记录的有效型号（空串不会清掉它）。
   型号不在 /api/models 中、档位不属于所选模型、只给档位不给模型，或 modelId 与
   configOptionValues.model 给出两个不同型号时，都在建线程和生成之前返回明确错误，
   不会悄悄换成全局模型、第一项或另一个型号。
@@ -202,11 +208,14 @@ Lody 的自定义 ACP 命令按 POSIX 风格分词后直接启动 argv，不经�
 - 不发布 npm 包、不部署、不合并生产分支。
 - 尚未在真实 Lody 界面完成端到端验收；本批次核对到本机真实 Alma 的 GET /api/models、
   线程记录字段与适配器的选择逻辑（只读，不消费模型），真实会话里的模型回执需在真机验收中取得。
-- 恢复与分支只沿用可核实的线程选择：Lody 只在有 modelId 或非空配置项时才生成
-  _meta.lody.sessionConfig，所以它在 load、resume、fork 时既可能重发选择，也可能不发送；
-  适配器不用 sessionConfig 是否存在来判断宿主身份，也不假定它一定重发。没有重发时使用
-  线程自己记录的 model / reasoningEffort，且该型号必须仍在本机 /api/models 中，
-  否则拒绝生成，而不是退回默认模型。
+- 恢复与分支只沿用可核实的线程选择：Lody 的 sessionConfig 只要含任意键（包括空串）就会生成，
+  v1 还会回填适配器下发的空 currentValue，所以空串既可能出现在新建，也可能出现在
+  load、resume、fork；适配器不用它判断宿主身份，也不把空串当成选择。没有有效型号时使用
+  线程自己记录的 model / reasoningEffort，且该型号必须仍在本机 /api/models 中，否则拒绝生成，
+  而不是退回默认模型；空占位不会覆盖已恢复的有效选择。
+- 目录只在打开会话（session/new、load、resume、fork）时读取一次 /api/models；之后目录变化
+  不会被实时复核，session/set_config_option 只按打开时的目录校验。运行中被删掉的型号要到
+  生成时才由 Alma 报错，适配器不声称提供实时校验。
 - 会话中途改选的模型由 Alma 自己写回线程记录：Alma 每次非 ephemeralModel 的生成都会更新
   thread.model，适配器不额外写；reasoningEffort 不在每次生成时回写，恢复时以宿主重发
   或线程记录为准。Alma 的分支接口会复制线程的 model 和非空 reasoningEffort。

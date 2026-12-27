@@ -273,11 +273,11 @@ function createUsageLedger() {
 }
 
 function normalizeSelection(catalog, state) {
-  if (!catalog) return;
   if (!state.model) {
     state.reasoningEffort = null;
     return;
   }
+  if (!catalog) return;
   const selected = catalog.byValue.get(state.model);
   const levels = selected && selected.reasoning ? selected.levels : [];
   if (!selected || !state.reasoningEffort || !levels.includes(state.reasoningEffort)) state.reasoningEffort = null;
@@ -335,9 +335,6 @@ function applyInitialConfig(catalog, state, initialConfig) {
   if (Object.prototype.hasOwnProperty.call(initialConfig, 'model')) {
     const value = initialConfig.model;
     if (value === '') {
-      state.model = null;
-      state.confirmed = true;
-      state.verified = true;
       normalizeSelection(catalog, state);
     } else {
       if (!catalog || catalog.models.length === 0) throw almaError('Alma model options are unavailable', 'ALMA_INVALID_PARAMS');

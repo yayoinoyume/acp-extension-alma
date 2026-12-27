@@ -63,7 +63,8 @@ test('a turn selection is frozen once and a Lody session cannot fall back to a m
   );
 });
 
-test('two conflicting explicit model ids are rejected instead of silently preferring one', async () => {
+test('empty wire values stay unselected, one real id wins, and two conflicting non-empty ids are rejected', async () => {
+
   const { normalizeLodySessionConfig } = await import('../../src/acp/updates.mjs');
   assert.equal(typeof normalizeLodySessionConfig, 'function', 'updates.mjs must expose the wire selection normalizer');
   const models = await realModels();
@@ -74,9 +75,11 @@ test('two conflicting explicit model ids are rejected instead of silently prefer
   assert.deepEqual(normalizeLodySessionConfig({ version: 1, configOptionValues: { model: first, reasoning_effort: 'low' } }), { model: first, reasoning_effort: 'low' });
   assert.deepEqual(normalizeLodySessionConfig({ version: 1, modelId: first, configOptionValues: { model: first } }), { model: first });
   assert.throws(() => normalizeLodySessionConfig({ version: 1, modelId: first, configOptionValues: { model: second } }), /conflict/i);
-  assert.throws(() => normalizeLodySessionConfig({ version: 1, modelId: first, configOptionValues: { model: '' } }), /conflict/i);
+  assert.deepEqual(normalizeLodySessionConfig({ version: 1, configOptionValues: { model: '' } }), {});
+  assert.deepEqual(normalizeLodySessionConfig({ version: 1, modelId: first, configOptionValues: { model: '' } }), { model: first });
   assert.deepEqual(normalizeLodySessionConfig({ version: 1, modelId: '' }), {});
-  assert.deepEqual(normalizeLodySessionConfig({ version: 1, modelId: '', configOptionValues: { model: '', reasoning_effort: '' } }), { model: '', reasoning_effort: '' });
+  assert.deepEqual(normalizeLodySessionConfig({ version: 1, modelId: '', configOptionValues: { model: '', reasoning_effort: '' } }), {});
+  assert.deepEqual(normalizeLodySessionConfig({ version: 1, configOptionValues: { reasoning_effort: '' } }), {});
   assert.throws(() => normalizeLodySessionConfig({ version: 1, modelId: 1 }), /string/);
   assert.throws(() => normalizeLodySessionConfig({ version: 1, configOptionValues: { model: true } }), /string/);
   assert.throws(() => normalizeLodySessionConfig({ version: 1, configOptionValues: { reasoning_effort: 0 } }), /string/);
@@ -121,7 +124,7 @@ test('the real catalog keeps the chosen model, its own levels, explicit defaults
   await second.close();
 });
 
-test('setup accepts a real selection or an explicit Alma default and rejects unusable explicit values', async () => {
+test('setup accepts a real selection, tolerates an empty placeholder, and rejects unusable explicit values', async () => {
   const models = await realModels();
   const flash = deepSeekFlash(models);
   const providerPrefix = flash.value.slice(0, flash.value.indexOf(':') + 1);
@@ -136,14 +139,14 @@ test('setup accepts a real selection or an explicit Alma default and rejects unu
   assert.equal(modelOption(session).currentValue, flash.value);
   assert.equal(effortOption(session).currentValue, 'low');
   await session.close();
-  const explicitDefault = await backend.openSession({
+  const emptyPlaceholder = await backend.openSession({
     action: 'new',
     sessionId: nextSessionId('default'),
     cwd: CWD,
     initialConfig: { model: '' },
   });
-  assert.equal(modelOption(explicitDefault).currentValue, '');
-  await explicitDefault.close();
+  assert.equal(modelOption(emptyPlaceholder).currentValue, '');
+  await emptyPlaceholder.close();
   await assert.rejects(
     () => backend.openSession({ action: 'new', sessionId: nextSessionId('bad-level'), cwd: CWD, initialConfig: { model: flash.value, reasoning_effort: 'medium' } }),
     (err) => err.code === 'ALMA_INVALID_PARAMS'
