@@ -85,3 +85,14 @@ export function buildHistoryResult(thread, messages) {
   const ordered = orderActiveMessages(thread, messages);
   return { updates: buildHistoryReplay(thread, messages), messageCount: ordered.length };
 }
+
+export function buildHistoryResponse(args) {
+  const response = {
+    sessionId: args.sessionId,
+    threadId: args.threadId,
+    updates: args.updates,
+    messageCount: args.messageCount,
+  };
+  if (typeof args.title === 'string' && args.title.trim()) response.title = args.title;
+  return response;
+}

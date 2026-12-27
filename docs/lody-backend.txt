@@ -54,18 +54,23 @@ ACP 协议分发、MCP、回合与原生工具分别由 ACP / TURN / TOOLS 组�
 - backend.openSession 转交 openNativeTools：只有 CLI 注入的 options.openNativeTools（必须是函数）会原样
   传给 createAlmaSession，会话输入无法自带替代钩子。
 - backend.readHistory({ sessionId, signal })：只读，结果是
-  { sessionId, threadId, title, updates, messageCount }，updates 与 load 的重放完全同形；
+  { sessionId, threadId, title?, updates, messageCount }，updates 与 load 的重放完全同形；
+  title 只在线程标题是非空字符串时出现，否则整个键省略（绝不发 null，ACP 只接受字符串或省略）；
   已打开的会话、非本端点、非本工作区或缺失记录一律拒绝（ALMA_NOT_FOUND / ALMA_INVALID_PARAMS）。
 - session.goal({ action, objective?, signal })：action=set|pause|resume|clear，返回 { goal: 快照|null }。
   set 必须给非空 objective（≤4000 字符），其它动作不接受 objective。
 - backend.agentCapabilities._meta.lody：usage、sessionTitle、subagentEvents、
-  goal{version:1,actions,controlActions:[pause,clear]}、compaction{version:1}，
+  goal{version:1,actions:[pause,clear],controlActions:[pause,clear]}（不列 promptActions，也不把 set/resume 当作已支持按钮）、
+  compaction{version:1}，
   持久化开启时再加 forkAtTurn、sessionHistory、sessionArchive(mode=title-marker)。
 - 会话级 getTurnOptions() 返回 { model, reasoningEffort, verified, permissionMode, planMode, additionalDirectories }。
 - backend.lodySupport = { permissionMode: true, planMode: false, client: true, extensions: [...] }；
-  extensions 是按实际实现列出的 _meta.lody 扩展名，顺序为
-  usage、sessionTitle、subagentEvents、goal、compaction，持久化开启时加 forkAtTurn、sessionHistory、sessionArchive，
-  steering/subagents 只在真正可用时追加。ACP 用这个投影与 _meta.lody 合并，不要无条件宣告。
+  extensions 不是 _meta.lody 的键清单，而是“本轮新接线功能”的子集，只允许 steering、tasks、subagents、
+  goal、sessionHistory 这五个名字（ACP 侧 extensions 白名单）。当前实际输出：
+  无 stateDir、无 TURN 钩子 → ["goal"]；有 stateDir → ["goal","sessionHistory"]；
+  turnCapabilities 对应开关为真且真实工厂确有方法时才追加 "steering" / "subagents"；tasks 未实现不加。
+  usage、sessionTitle、subagentEvents、compaction、forkAtTurn、sessionArchive 只留在 _meta.lody 的版本化声明里，
+  绝不进入这个数组（多余名字会让 ACP 在初始化时直接 TypeError 退出）。
 - createAlmaBackend({ turnCapabilities?: { steer?: boolean, cancelSubagent?: boolean }, openNativeTools?: function })：
   turnCapabilities 严格键校验、逐项布尔，默认全 false；它是集成组唯一需要从实际 TURN 实现传入的参数。
   后端会用一个无副作用的能力探针（同一 createAlmaSession 工厂、只创建不启动回合、随即 close）核对方法是否存在，
@@ -76,11 +81,16 @@ ACP 协议分发、MCP、回合与原生工具分别由 ACP / TURN / TOOLS 组�
 - /compact：POST /api/threads/:id/compact，带会话已核实 model，输出
   “压缩完成: 合并 N 条消息, 节省 M tokens”；Alma 返回 success=false 时输出具体 code，不谎报成功。
   生成门禁：permission_mode=deny、没有选定型号、型号未在 /api/models 核实，三者任一都以明确错误拒绝，
-  不静默触发。即使通过门禁，Alma 的摘要模型来自它自己的全局设置（本组不读、不改），适配器无法绑定，列为上游限制。
+  不静默触发。POST 的 model 只影响 Alma 的窗口计算，**不保证摘要模型**：Alma 的 compactThread 先用它自己的
+  summaryModel（全局设置），没有才回退线程 model。因此成功后额外输出一行“压缩由 Alma 自己的摘要模型执行，
+  适配器不能绑定该型号”，并在文档与回执把它列为上游限制；不通过改全局设置来“解决”。
 - /status：GET /api/threads/:id/run-status，输出标题、是否生成中、排队插话、后台任务/命令、目标回合。
-- /goal：无参数显示当前目标；pause/resume 只切换暂停位；clear 删除目标；
-  其余文本视为 set，携带会话已核实型号，并如实说明 Alma 是否启动了新回合。
-  set 的生成门禁与 /compact 相同（deny / 无型号 / 未核实型号一律拒绝），因为它会让 Alma 用线程型号开一个 goal 回合。
+- /goal：无参数显示当前目标；pause/resume 只切换暂停位；clear 删除目标。
+  能力声明只有 actions/controlActions = [pause, clear]，不列 promptActions，也不把 set/resume 宣称成按钮：
+  set/resume 会启动或继续 Alma 的 goal 回合，适配器无法按本会话权限仲裁它实际使用的工具与审批。
+  用户仍可显式输入 /goal <目标文本>：只有 deny / 无型号 / 未核实型号的门禁通过时才真正创建；
+  创建成功会额外输出“该目标回合由 Alma 直接运行，工具与审批沿用 Alma 线程设置，适配器的逐会话权限不参与仲裁”。
+  不通过改全局设置来“保证”这些行为。
 - 命令执行前没有线程（还没发过消息）时明确报错，不会为了命令去建线程或调用模型。
 
 五、标题规则

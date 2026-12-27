@@ -9,7 +9,7 @@ import {
   workspacePathMatches,
 } from './shared.mjs';
 import { createAlmaSession } from './session.mjs';
-import { orderActiveMessages as getActiveMessages, buildHistoryReplay as buildReplay, buildHistoryResult } from './history.mjs';
+import { orderActiveMessages as getActiveMessages, buildHistoryReplay as buildReplay, buildHistoryResult, buildHistoryResponse } from './history.mjs';
 import { distillTitle, shouldForwardTitleUpdate } from './titles.mjs';
 import { AVAILABLE_COMMANDS, parseLocalCommand, formatGoal, formatStatus, formatCompact } from './commands.mjs';
 
@@ -715,8 +715,8 @@ async function verifyOwnership({ record, cwd, endpoint, baseUrl, timeouts, signa
 }
 
 function buildLodyExtensions(hasStateDir, turnSupport) {
-  const names = ['usage', 'sessionTitle', 'subagentEvents', 'goal', 'compaction'];
-  if (hasStateDir) names.push('forkAtTurn', 'sessionHistory', 'sessionArchive');
+  const names = ['goal'];
+  if (hasStateDir) names.push('sessionHistory');
   if (turnSupport.steer) names.push('steering');
   if (turnSupport.cancelSubagent) names.push('subagents');
   return names;
@@ -738,7 +738,7 @@ function buildCapabilities(hasStateDir, turnSupport) {
         usage: { version: 1 },
         sessionTitle: { version: 1 },
         subagentEvents: { version: 1 },
-        goal: { version: 1, actions: ['set', 'pause', 'resume', 'clear'], controlActions: ['pause', 'clear'] },
+        goal: { version: 1, actions: ['pause', 'clear'], controlActions: ['pause', 'clear'] },
         compaction: { version: 1 },
         ...(turnSupport.steer ? { steering: { version: 1, transport: 'request', upstreamTurn: 'same', configPolicy: 'active' } } : {}),
         ...(turnSupport.cancelSubagent ? { subagents: { version: 1, lifecycle: true, cancel: true } } : {}),
@@ -1036,7 +1036,9 @@ export function createAlmaBackend(options = {}) {
         return { stopReason: 'end_turn' };
       }
       if (command.name === 'compact') {
-        await emit(formatCompact(await compactThread(commandSignal)));
+        const compacted = await compactThread(commandSignal);
+        await emit(formatCompact(compacted));
+        if (compacted.success === true) await emit('注意：压缩由 Alma 自己的摘要模型执行，适配器不能绑定该型号。');
         return { stopReason: 'end_turn' };
       }
       if (command.action === 'show') {
@@ -1051,6 +1053,7 @@ export function createAlmaBackend(options = {}) {
       const applied = await applyGoal(command.action, command.objective === undefined ? null : command.objective, commandSignal);
       const lines = [formatGoal(applied.goal)];
       if (command.action === 'set') lines.push(applied.started === true ? 'Alma 已开始执行这一目标。' : 'Alma 没有开始新的回合。');
+      if (applied.started === true) lines.push('注意：该目标回合由 Alma 直接运行，工具与审批沿用 Alma 线程设置，适配器的逐会话权限不参与仲裁。');
       await emit(lines.join('\n'));
       return { stopReason: 'end_turn' };
     }
@@ -1483,13 +1486,13 @@ export function createAlmaBackend(options = {}) {
       rejectBusy: false,
     });
     const result = buildHistoryResult(verified.thread, verified.messages);
-    return {
+    return buildHistoryResponse({
       sessionId: record.sessionId,
       threadId: record.threadId,
-      title: typeof verified.thread.title === 'string' ? verified.thread.title : null,
+      title: verified.thread.title,
       updates: result.updates,
       messageCount: result.messageCount,
-    };
+    });
   }
 
   return {

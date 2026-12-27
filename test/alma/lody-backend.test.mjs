@@ -16,6 +16,8 @@ import {
   resolveTurnSupport,
 } from '../../src/alma/backend.mjs';
 import { buildHistoryResult } from '../../src/alma/history.mjs';
+import * as historyModule from '../../src/alma/history.mjs';
+import { createAlmaSession } from '../../src/alma/session.mjs';
 import { distillTitle, shouldForwardTitleUpdate, stripHostWrappers } from '../../src/alma/titles.mjs';
 import { AVAILABLE_COMMANDS, formatCompact, formatGoal, formatStatus, parseLocalCommand } from '../../src/alma/commands.mjs';
 
@@ -195,7 +197,8 @@ test('capabilities and lodySupport advertise only wired features', async (t) => 
   const stateDir = path.join(ws.root, 'state');
   const backend = createAlmaBackend({ stateDir });
   const lody = backend.agentCapabilities._meta.lody;
-  assert.deepEqual(lody.goal, { version: 1, actions: ['set', 'pause', 'resume', 'clear'], controlActions: ['pause', 'clear'] });
+  assert.deepEqual(lody.goal, { version: 1, actions: ['pause', 'clear'], controlActions: ['pause', 'clear'] });
+  assert.equal(Object.hasOwn(lody.goal, 'promptActions'), false);
   assert.deepEqual(lody.compaction, { version: 1 });
   assert.deepEqual(lody.sessionHistory, { version: 1 });
   assert.deepEqual(lody.sessionArchive, { version: 1, mode: 'title-marker' });
@@ -209,9 +212,12 @@ test('capabilities and lodySupport advertise only wired features', async (t) => 
     permissionMode: true,
     planMode: false,
     client: true,
-    extensions: ['usage', 'sessionTitle', 'subagentEvents', 'goal', 'compaction', 'forkAtTurn', 'sessionHistory', 'sessionArchive'],
+    extensions: ['goal', 'sessionHistory'],
   });
+  const acpAllowed = ['steering', 'tasks', 'subagents', 'goal', 'sessionHistory'];
+  for (const name of backend.lodySupport.extensions) assert.ok(acpAllowed.includes(name), 'extension outside ACP whitelist: ' + name);
   const stateless = createAlmaBackend({});
+  for (const name of stateless.lodySupport.extensions) assert.ok(acpAllowed.includes(name), 'extension outside ACP whitelist: ' + name);
   assert.equal(stateless.agentCapabilities.loadSession, false);
   assert.equal(stateless.agentCapabilities._meta.lody.sessionHistory, undefined);
   assert.equal(stateless.agentCapabilities._meta.lody.sessionArchive, undefined);
@@ -220,18 +226,30 @@ test('capabilities and lodySupport advertise only wired features', async (t) => 
     permissionMode: true,
     planMode: false,
     client: true,
-    extensions: ['usage', 'sessionTitle', 'subagentEvents', 'goal', 'compaction'],
+    extensions: ['goal'],
   });
   for (const name of ['openSession', 'listSessions', 'readHistory', 'setTitle', 'setArchived', 'setTurnSelectionPolicy']) {
     assert.equal(typeof stateless[name], 'function');
   }
 });
 
-test('turn flags cannot declare features the adjacent factory lacks', async () => {
+test('turn flags declare features only when the real factory exposes them', async (t) => {
+  const factory = createAlmaSession({ sessionId: 'factory-probe-' + randomUUID().slice(0, 8), cwd: REPO_ROOT, baseUrl: ENDPOINT });
+  const hasSteer = typeof factory.steer === 'function';
+  const hasCancel = typeof factory.cancelSubagent === 'function';
+  await factory.close();
   const requested = createAlmaBackend({ turnCapabilities: { steer: true, cancelSubagent: true } });
-  assert.equal(requested.agentCapabilities._meta.lody.steering, undefined);
-  assert.equal(requested.agentCapabilities._meta.lody.subagents, undefined);
-  assert.deepEqual(requested.lodySupport.extensions, ['usage', 'sessionTitle', 'subagentEvents', 'goal', 'compaction']);
+  assert.equal(Object.hasOwn(requested.agentCapabilities._meta.lody, 'steering'), hasSteer);
+  assert.equal(Object.hasOwn(requested.agentCapabilities._meta.lody, 'subagents'), hasCancel);
+  assert.deepEqual(requested.lodySupport.extensions, ['goal', ...(hasSteer ? ['steering'] : []), ...(hasCancel ? ['subagents'] : [])]);
+  const ws = await workspace(t, 'flags');
+  const stateful = createAlmaBackend({ stateDir: ws.root, turnCapabilities: { steer: true, cancelSubagent: true } });
+  assert.deepEqual(stateful.lodySupport.extensions, [
+    'goal',
+    'sessionHistory',
+    ...(hasSteer ? ['steering'] : []),
+    ...(hasCancel ? ['subagents'] : []),
+  ]);
   assert.deepEqual(resolveTurnSupport({ steer: false, cancelSubagent: false }, { steer() {}, cancelSubagent() {} }), { steer: false, cancelSubagent: false });
   assert.deepEqual(resolveTurnSupport({ steer: true, cancelSubagent: true }, {}), { steer: false, cancelSubagent: false });
   assert.deepEqual(resolveTurnSupport({ steer: true, cancelSubagent: false }, { steer() {}, cancelSubagent() {} }), { steer: true, cancelSubagent: false });
@@ -263,6 +281,23 @@ test('prompt client and signals are validated before reaching the turn', async (
   assert.deepEqual(await resolveAdditionalDirectories([ws.root], ws.root), [ws.root]);
 });
 
+
+test('history response omits an unknown title instead of sending null', () => {
+  const base = {
+    sessionId: 'session-1',
+    threadId: 'thread-1',
+    updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'x' } }],
+    messageCount: 1,
+  };
+  const named = historyModule.buildHistoryResponse({ ...base, title: '标题' });
+  assert.equal(named.title, '标题');
+  for (const key of ['sessionId', 'threadId', 'updates', 'messageCount']) assert.equal(Object.hasOwn(named, key), true);
+  for (const title of [undefined, null, 7, '', '   ']) {
+    const response = historyModule.buildHistoryResponse({ ...base, title });
+    assert.equal(Object.hasOwn(response, 'title'), false);
+    assert.equal(Object.hasOwn(response, 'sessionId'), true);
+  }
+});
 test('history read rejects sessions this backend does not own', async (t) => {
   const ws = await workspace(t, 'history');
   const stateDir = path.join(ws.root, 'state');
