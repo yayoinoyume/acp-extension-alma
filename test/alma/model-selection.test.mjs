@@ -48,9 +48,9 @@ test('a turn selection is frozen once and a Lody session cannot fall back to a m
     () => freezeTurnSelection({ model: null, reasoningEffort: null, confirmed: false }, { requireExplicitSelection: true }),
     (err) => err.code === 'ALMA_MODEL_REQUIRED'
   );
-  assert.deepEqual(
-    freezeTurnSelection({ model: null, reasoningEffort: null, confirmed: true }, { requireExplicitSelection: true }),
-    { model: null, reasoningEffort: null }
+  assert.throws(
+    () => freezeTurnSelection({ model: null, reasoningEffort: null, confirmed: true, verified: true }, { requireExplicitSelection: true }),
+    (err) => err.code === 'ALMA_MODEL_REQUIRED'
   );
   assert.deepEqual(freezeTurnSelection({ model: null, reasoningEffort: null }, {}), { model: null, reasoningEffort: null });
 
@@ -165,4 +165,32 @@ test('setup accepts a real selection, tolerates an empty placeholder, and reject
   );
   assert.throws(() => backend.setTurnSelectionPolicy({ requireExplicitSelection: 'yes' }), (err) => err.code === 'ALMA_INVALID_PARAMS');
   assert.throws(() => backend.setTurnSelectionPolicy({ requireExplicitSelection: true, extra: 'x' }), (err) => err.code === 'ALMA_INVALID_PARAMS');
+});
+
+test('a Lody session cannot run after its model is cleared, can select again, and its empty option is not Alma default', async () => {
+  const models = await realModels();
+  const flash = deepSeekFlash(models);
+  const backend = createAlmaBackend(ALMA);
+  backend.setTurnSelectionPolicy({ requireExplicitSelection: true });
+  const lody = await backend.openSession({ action: 'new', sessionId: nextSessionId('lody-policy'), cwd: CWD });
+  const emptyOption = modelOption(lody).options.find((option) => option.value === '');
+  assert.ok(emptyOption, 'the empty option must stay selectable so a model can be cleared');
+  assert.doesNotMatch(emptyOption.name, /alma default/i);
+  assert.equal(modelOption(lody).currentValue, '');
+  const selected = await lody.setConfigOption({ configId: 'model', value: flash.value });
+  assert.equal(modelOption(selected).currentValue, flash.value);
+  const withLevel = await lody.setConfigOption({ configId: 'reasoning_effort', value: 'low' });
+  assert.equal(effortOption(withLevel).currentValue, 'low');
+  const cleared = await lody.setConfigOption({ configId: 'model', value: '' });
+  assert.equal(modelOption(cleared).currentValue, '');
+  assert.equal(effortOption(cleared), undefined);
+  await lody.setConfigOption({ configId: 'model', value: flash.value });
+  assert.equal(modelOption(lody).currentValue, flash.value);
+  await lody.close();
+
+  const plain = await createAlmaBackend(ALMA).openSession({ action: 'new', sessionId: nextSessionId('plain-default'), cwd: CWD });
+  const plainEmpty = modelOption(plain).options.find((option) => option.value === '');
+  assert.ok(plainEmpty);
+  assert.equal(plainEmpty.name, 'Alma default');
+  await plain.close();
 });

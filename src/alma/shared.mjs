@@ -286,7 +286,7 @@ export function freezeTurnSelection(raw, policy) {
   if (reasoningEffort !== null && (typeof reasoningEffort !== 'string' || !reasoningEffort)) throw almaError('Turn selection reasoningEffort must be a non-empty string', 'ALMA_INVALID_PARAMS');
   if (reasoningEffort !== null && model === null) throw almaError('reasoningEffort requires an explicit Alma model', 'ALMA_INVALID_PARAMS');
   if (model !== null && raw.verified === false) throw almaError('The selected Alma model is not confirmed by /api/models: ' + model, 'ALMA_MODEL_UNVERIFIED');
-  if (model === null && required && raw.confirmed !== true) throw almaError('No Alma model has been selected for this session; choose a model and retry', 'ALMA_MODEL_REQUIRED');
+  if (model === null && required) throw almaError('No Alma model has been selected for this session; choose a model and retry', 'ALMA_MODEL_REQUIRED');
   return { model, reasoningEffort };
 }
 

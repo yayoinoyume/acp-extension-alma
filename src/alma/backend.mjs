@@ -283,9 +283,9 @@ function normalizeSelection(catalog, state) {
   if (!selected || !state.reasoningEffort || !levels.includes(state.reasoningEffort)) state.reasoningEffort = null;
 }
 
-function buildConfigOptions(catalog, state) {
+function buildConfigOptions(catalog, state, requireExplicitSelection) {
   if (!catalog || catalog.models.length === 0) return [];
-  const modelOptions = [{ value: '', name: 'Alma default' }];
+  const modelOptions = [{ value: '', name: requireExplicitSelection ? 'No model selected' : 'Alma default' }];
   for (const model of catalog.models) {
     const option = { value: model.value, name: model.name };
     if (model.description) option.description = model.description;
@@ -325,7 +325,7 @@ function buildConfigOptions(catalog, state) {
   return options;
 }
 
-function applyInitialConfig(catalog, state, initialConfig) {
+function applyInitialConfig(catalog, state, initialConfig, requireExplicitSelection) {
   if (initialConfig === undefined || initialConfig === null) return;
   if (!isPlainObject(initialConfig)) throw almaError('initialConfig must be an object', 'ALMA_INVALID_PARAMS');
   for (const key of Object.keys(initialConfig)) {
@@ -340,14 +340,13 @@ function applyInitialConfig(catalog, state, initialConfig) {
       if (!catalog || catalog.models.length === 0) throw almaError('Alma model options are unavailable', 'ALMA_INVALID_PARAMS');
       if (!catalog.byValue.has(value)) throw almaError('Unknown Alma model option: ' + value, 'ALMA_INVALID_PARAMS');
       state.model = value;
-      state.confirmed = true;
       state.verified = true;
       normalizeSelection(catalog, state);
     }
   }
   if (Object.prototype.hasOwnProperty.call(initialConfig, 'reasoning_effort')) {
     const value = initialConfig.reasoning_effort;
-    const option = buildConfigOptions(catalog, state).find((item) => item.id === 'reasoning_effort');
+    const option = buildConfigOptions(catalog, state, requireExplicitSelection).find((item) => item.id === 'reasoning_effort');
     if (!option) {
       if (value === '') {
         state.reasoningEffort = null;
@@ -361,14 +360,13 @@ function applyInitialConfig(catalog, state, initialConfig) {
 }
 
 function createSelectionState() {
-  return { model: null, reasoningEffort: null, confirmed: false, verified: true };
+  return { model: null, reasoningEffort: null, verified: true };
 }
 
 function buildSessionState(catalog, threadRow) {
   const state = createSelectionState();
   if (threadRow && typeof threadRow.model === 'string' && threadRow.model) {
     state.model = threadRow.model;
-    state.confirmed = true;
     const selected = catalog ? catalog.byValue.get(threadRow.model) : null;
     state.verified = Boolean(selected);
     const levels = selected && selected.reasoning ? selected.levels : [];
@@ -705,7 +703,7 @@ export function createAlmaBackend(options = {}) {
       catalog = await fetchModelCatalog(baseUrl, timeouts, signal);
       checkAbort(signal);
       state = createSelectionState();
-      applyInitialConfig(catalog, state, args.initialConfig);
+      applyInitialConfig(catalog, state, args.initialConfig, turnSelectionPolicy.requireExplicitSelection === true);
     } else if (action === 'load' || action === 'resume') {
       const record = await readRecord(stateDir, sessionId);
       if (!record) throw almaError('Alma session was not found', 'ALMA_NOT_FOUND');
@@ -728,7 +726,7 @@ export function createAlmaBackend(options = {}) {
       catalog = await fetchModelCatalog(baseUrl, timeouts, signal);
       checkAbort(signal);
       state = buildSessionState(catalog, threadRow);
-      applyInitialConfig(catalog, state, args.initialConfig);
+      applyInitialConfig(catalog, state, args.initialConfig, turnSelectionPolicy.requireExplicitSelection === true);
     } else {
       const sourceRecord = await readRecord(stateDir, args.sourceSessionId);
       if (!sourceRecord) throw almaError('Source Alma session was not found', 'ALMA_NOT_FOUND');
@@ -766,7 +764,7 @@ export function createAlmaBackend(options = {}) {
       catalog = await fetchModelCatalog(baseUrl, timeouts, signal);
       checkAbort(signal);
       const probeState = buildSessionState(catalog, verifiedSource.thread);
-      applyInitialConfig(catalog, probeState, args.initialConfig);
+      applyInitialConfig(catalog, probeState, args.initialConfig, turnSelectionPolicy.requireExplicitSelection === true);
       const branchResult = await requestJson(
         baseUrl,
         'POST',
@@ -801,7 +799,7 @@ export function createAlmaBackend(options = {}) {
     let internalSession;
     const session = {
       get configOptions() {
-        return buildConfigOptions(catalog, state);
+        return buildConfigOptions(catalog, state, turnSelectionPolicy.requireExplicitSelection === true);
       },
       ...(action === 'load' ? { replay } : {}),
       async prompt(promptArgs) {
@@ -845,7 +843,7 @@ export function createAlmaBackend(options = {}) {
           throw almaError('setConfigOption requires string configId and value', 'ALMA_INVALID_PARAMS');
         }
         if (!catalog || catalog.models.length === 0) throw almaError('Alma model options are unavailable', 'ALMA_INVALID_PARAMS');
-        const options = buildConfigOptions(catalog, state);
+        const options = buildConfigOptions(catalog, state, turnSelectionPolicy.requireExplicitSelection === true);
         const option = options.find((item) => item.id === configOptions.configId);
         if (!option) throw almaError('Unknown config option: ' + configOptions.configId, 'ALMA_INVALID_PARAMS');
         if (!option.options.some((item) => item.value === configOptions.value)) {
@@ -853,13 +851,12 @@ export function createAlmaBackend(options = {}) {
         }
         if (configOptions.configId === 'model') {
           state.model = configOptions.value === '' ? null : configOptions.value;
-          state.confirmed = true;
           state.verified = true;
           normalizeSelection(catalog, state);
         } else if (configOptions.configId === 'reasoning_effort') {
           state.reasoningEffort = configOptions.value === '' ? null : configOptions.value;
         }
-        return { configOptions: buildConfigOptions(catalog, state) };
+        return { configOptions: buildConfigOptions(catalog, state, turnSelectionPolicy.requireExplicitSelection === true) };
       },
       async setTitle(titleArgs) {
         const titleOptions = titleArgs === undefined ? {} : titleArgs;
@@ -875,7 +872,7 @@ export function createAlmaBackend(options = {}) {
       timeouts,
       signal,
       ...(threadInfo ? { threadId: threadInfo.threadId, workspaceId: threadInfo.workspaceId, workspacePath: threadInfo.workspacePath } : {}),
-      getTurnOptions: () => ({ model: state.model, reasoningEffort: state.reasoningEffort, confirmed: state.confirmed, verified: state.model ? state.verified : true }),
+      getTurnOptions: () => ({ model: state.model, reasoningEffort: state.reasoningEffort, verified: state.model ? state.verified : true }),
       ...(stateDir && action === 'new'
         ? {
             ensureRecord: async (info) => {

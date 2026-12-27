@@ -164,17 +164,18 @@ Lody 的自定义 ACP 命令按 POSIX 风格分词后直接启动 argv，不经�
   经 configOptions 和 session/set_config_option 切换。真正发起回合前一次性固定本轮选择：
   新线程的 POST /api/threads 与随后的 generate_response 携带同一个完整 model
   （providerId:modelId）和同一个该模型支持的 reasoningEffort，首轮与后续回合因此一致。
-  适配器下发的模型下拉含一个空值 "Alma default" 选项，但线上的空串不是用户选择：Lody v1
-  会把每个 configOptions 的 currentValue（含空串）自动回填进 configOptionValues，所以
-  modelId、configOptionValues.model 与 reasoning_effort 的空串一律按未选或缺省处理，
-  不产生已确认选择，也不会因此建线程或生成；空占位不会覆盖已恢复的有效线程型号。
-  modelId 与 configOptionValues.model 都非空且不同时才报冲突，其余按单一有效来源或未选处理。
-  Lody 会话没有已确认的选择时，initialize、session/new 的 configOptions 探测和
-  session/set_config_option 都正常，但第一轮会在建线程和调用生成之前被拒绝（invalid params），
-  等用户选好模型后重试。真正显式改用 Alma 默认，只能由用户在已打开会话里触发
-  session/set_config_option(model, "")，那会记为已确认并被允许；非 Lody 的独立调用方不开启
-  该拦截：未提供型号（或只给空串）时不会被拒，新建会话按 Alma 默认工作，恢复或分支沿用
-  线程记录的有效型号（空串不会清掉它）。
+  适配器下发的模型下拉带一个空值选项。Lody v1 会把每个 configOptions 的 currentValue
+  （含空串）自动回填进 configOptionValues，所以 modelId、configOptionValues.model 与
+  reasoning_effort 的空串一律按未选或缺省处理，不产生选择，也不会因此建线程或生成；
+  空占位不会覆盖已恢复的有效线程型号；modelId 与 configOptionValues.model 都非空且不同时
+  才报冲突，其余按单一有效来源或未选处理。
+  在 Lody 会话里这个空选项显示为 "No model selected"，不是可直接生成的默认型号：选中它
+  只清空型号并清掉旧思考档位，下一轮仍会在建线程和调用生成之前被拒绝（invalid params，
+  ALMA_MODEL_REQUIRED），直到用户选出一个具体型号；initialize、session/new 的
+  configOptions 探测和 session/set_config_option 都正常，可先清空再重选。
+  非 Lody 的独立调用方不开启该拦截：未提供型号（或只给空串）时不会被拒，新建会话按
+  Alma 默认工作，恢复或分支沿用线程记录的有效型号（空串不会清掉它），空选项仍显示
+  "Alma default"。
   型号不在 /api/models 中、档位不属于所选模型、只给档位不给模型，或 modelId 与
   configOptionValues.model 给出两个不同型号时，都在建线程和生成之前返回明确错误，
   不会悄悄换成全局模型、第一项或另一个型号。
