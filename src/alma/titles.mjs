@@ -79,3 +79,11 @@ export function distillTitle(raw, max = 50) {
   if (dot >= 8) return shorten(line.slice(0, dot), max);
   return shorten(line, max);
 }
+
+export function shouldForwardTitleUpdate(update, locked) {
+  if (!locked) return true;
+  if (!update || typeof update !== 'object') return true;
+  if (update.sessionUpdate !== 'session_info_update') return true;
+  const source = update._meta && update._meta.lody && update._meta.lody.titleSource;
+  return source === 'explicit';
+}
