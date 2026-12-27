@@ -124,7 +124,7 @@ test('native tool fields keep only the four Alma fields and never carry model or
     userMessage: { role: 'user', parts: [] },
     reasoningEffort: 'high',
   });
-  assert.deepEqual(filtered.fields, { noTools: false, tools: ['Bash'], readOnly: true });
+  assert.deepEqual(filtered.fields, { noTools: false, tools: ['Bash'] });
   assert.deepEqual(filtered.rejected.sort(), ['model', 'reasoningEffort', 'threadId', 'userMessage']);
 });
 
@@ -139,6 +139,18 @@ test('native tool fields validate their types and default to noTools when nothin
   assert.throws(() => filterNativeToolFields([]), (err) => err.code === 'ALMA_INVALID_PARAMS');
 });
 
+test('native tool fields keep empty lists untouched and never add readOnly on their own', () => {
+  const kept = filterNativeToolFields({ noTools: false, tools: ['Bash', 'Read'], enabledMCPServerIds: [] });
+  assert.deepEqual(kept.fields, { noTools: false, tools: ['Bash', 'Read'], enabledMCPServerIds: [] });
+  assert.deepEqual(kept.rejected, []);
+  const explicitOn = filterNativeToolFields({ noTools: false, tools: ['Bash'], readOnly: true });
+  assert.deepEqual(explicitOn.fields, { noTools: false, tools: ['Bash'], readOnly: true });
+  const explicitOff = filterNativeToolFields({ tools: ['Bash'], readOnly: false });
+  assert.deepEqual(explicitOff.fields, { noTools: false, tools: ['Bash'], readOnly: false });
+  assert.deepEqual(filterNativeToolFields({ enabledMCPServerIds: [] }).fields, { noTools: false, enabledMCPServerIds: [] });
+  assert.equal('readOnly' in filterNativeToolFields({ tools: ['Bash'] }).fields, false);
+});
+
 test('the steer frame carries the thread, the live model and the user message only', () => {
   const frame = buildSteerFrame({ threadId: THREAD, model: 'provider:model', parts: [{ type: 'text', text: 'stop that' }] });
   assert.deepEqual(frame, {
@@ -151,14 +163,44 @@ test('the steer frame carries the thread, the live model and the user message on
   assert.throws(() => buildSteerFrame({ threadId: THREAD, model: 'm', parts: [{ text: 'x' }] }), (err) => err.code === 'ALMA_INVALID_PARAMS');
 });
 
-test('steering is refused without an active, running, uncancelled turn', () => {
+test('steering is refused without a confirmed live turn', () => {
   assert.equal(steerRefusal(null), 'no-active-turn');
   assert.equal(steerRefusal({ settled: true }), 'turn-settled');
   assert.equal(steerRefusal({ settled: false, cancelRequested: true }), 'turn-cancelled');
   assert.equal(steerRefusal({ settled: false, cancelRequested: false, sent: false }), 'turn-not-sent');
-  assert.equal(steerRefusal({ settled: false, cancelRequested: false, sent: true, sawStart: false }), 'turn-not-started');
-  assert.equal(steerRefusal({ settled: false, cancelRequested: false, sent: true, sawStart: true, pendingTerminal: { kind: 'completed' } }), 'turn-ending');
-  assert.equal(steerRefusal({ settled: false, cancelRequested: false, sent: true, sawStart: true, pendingTerminal: null }), null);
+  assert.equal(steerRefusal({ settled: false, cancelRequested: false, sent: true, generating: false }), 'turn-ended');
+  assert.equal(steerRefusal({ settled: false, cancelRequested: false, sent: true, activityState: 'idle' }), 'turn-ended');
+  assert.equal(steerRefusal({ settled: false, cancelRequested: false, sent: true, pendingTerminal: { kind: 'completed' } }), 'turn-ending');
+  assert.equal(steerRefusal({ settled: false, cancelRequested: false, sent: true, terminalCheck: true }), 'turn-ending');
+  assert.equal(steerRefusal({ settled: false, cancelRequested: false, sent: true }), null);
+});
+
+test('a confirmed terminal keeps a real error apart from a user stop', async () => {
+  const { classifyTerminal } = await import('../../src/alma/session.mjs');
+  assert.equal(typeof classifyTerminal, 'function');
+  assert.deepEqual(classifyTerminal({ cancelRequested: true }, { kind: 'stopped', data: {} }), { outcome: 'cancelled' });
+  assert.deepEqual(classifyTerminal({ cancelRequested: true }, { kind: 'completed', data: { turnEndReason: 'stopped' } }), { outcome: 'cancelled' });
+  assert.deepEqual(classifyTerminal({ cancelRequested: true }, { kind: 'completed', data: { turnEndReason: 'aborted' } }), { outcome: 'cancelled' });
+  const errorAfterStop = classifyTerminal({ cancelRequested: true }, { kind: 'error', data: { error: 'provider exploded' } });
+  assert.equal(errorAfterStop.outcome, 'error');
+  assert.equal(errorAfterStop.message, 'provider exploded');
+  assert.equal(classifyTerminal({ cancelRequested: false }, { kind: 'completed', data: { turnEndReason: 'error' } }).outcome, 'error');
+  assert.deepEqual(classifyTerminal({ cancelRequested: false }, { kind: 'completed', data: { turnEndReason: 'length' } }), { outcome: 'completed', stopReason: 'max_tokens' });
+  assert.deepEqual(classifyTerminal({ cancelRequested: false }, { kind: 'completed', data: {} }), { outcome: 'completed', stopReason: 'end_turn' });
+  assert.equal(classifyTerminal({ cancelRequested: false }, null), null);
+});
+
+test('the native tool handoff closes exactly once even after repeated exits', async () => {
+  const { closeHandoffValue } = await import('../../src/alma/session.mjs');
+  assert.equal(typeof closeHandoffValue, 'function');
+  let closes = 0;
+  const handle = { fields: {}, close: async () => { closes += 1; } };
+  await closeHandoffValue(handle);
+  await closeHandoffValue(handle);
+  await Promise.all([closeHandoffValue(handle), closeHandoffValue(handle)]);
+  await closeHandoffValue(undefined);
+  await closeHandoffValue({});
+  assert.equal(closes, 1);
 });
 
 test('subagent registry keeps real task ids, hierarchy and incremental seq dedupe', () => {
@@ -231,7 +273,7 @@ test('closeAll closes every running subagent and leaves finished ones untouched'
 });
 
 test('subagent support flags reflect what this Alma build really provides', () => {
-  assert.deepEqual(subagentSupport(), { stream: ['text', 'thought', 'tool', 'output'], progress: true, outputRead: 'final_tail', cancel: true });
+  assert.deepEqual(subagentSupport(), { stream: ['text', 'thought', 'tool'], progress: false, outputRead: 'final_tail', cancel: true });
 });
 
 test('subagent completion closes the task and marks it failed when the final parts errored', () => {

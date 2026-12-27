@@ -8,8 +8,8 @@ docs/work/ALMA-R3-TURN/（由编排者维护，不在本分支写入）。
 ------------
 - 负责文件：src/alma/session.mjs（回合实现）、src/alma/steering.mjs（插话结算）、
   src/alma/subagents.mjs（子任务登记）、test/alma/lody-turn.test.mjs、本文件。
-- 负责：把真实 Alma WebSocket 回合的文本、思考、工具开始/进度/结果/错误、计划、
-  活动、用量、子任务状态呈现给上层；实现插话、主动取消、子任务终止；终止判定。
+- 负责：真实 Alma WebSocket 回合的文本、思考、工具开始/进度/结果/错误、计划、活动、
+  用量、上下文事件与子任务状态；插话、主动取消、子任务终止；真正的终态判定。
 - 不负责：宿主协议与 MCP、会话配置与历史、原生工具实现与审批、提问交互。
 
 二、跨组接口（固定，均为 JS 对象；未支持时明确拒绝，不做空壳）
@@ -19,8 +19,8 @@ docs/work/ALMA-R3-TURN/（由编排者维护，不在本分支写入）。
      sessionId, cwd, baseUrl|host/port, timeouts, signal,
      threadId, workspaceId, workspacePath, initialTitle,
      getTurnOptions, ensureRecord, usageLedger, requireExplicitSelection,
-     openNativeTools        // TOOLS 组注入，见第四节
-     toolWaitMs             // 可选，工具等待上限，默认 300000
+     openNativeTools        // TOOLS 组注入，见第三节
+     toolWaitMs             // 可选，单次工具/审批等待上限，默认 300000
    }) -> { prompt, cancel, close, setTitle, getThreadInfo, steer, cancelSubagent }
 
 2. getTurnOptions 返回对象新增可读字段（BACKEND 组负责放行与校验）
@@ -29,91 +29,122 @@ docs/work/ALMA-R3-TURN/（由编排者维护，不在本分支写入）。
    TURN 在 prompt 开头与型号同一时刻只读一次，回合内不再变。
 
 3. 宿主交互对象：session.prompt({ text|parts, titleText, signal, onUpdate, onNotification, client })
-   client 必须是对象，可选提供 requestPermission / elicit；TURN 只做类型校验，
-   并把 client 原样交给 openNativeTools，绝不自行发起权限或提问 RPC。
+   client 必须是对象；TURN 只做类型校验，并原样交给 openNativeTools，绝不自行发起
+   权限或提问 RPC。
 
 4. 插话：session.steer({ steerId, parts, signal }) -> { outcome: 'injected' | 'failed', reason? }
-   - parts 只接受 text / image 块，其他类型以 ALMA_UNSUPPORTED 明确拒绝；未知入参键拒绝。
-   - 只有存在活跃回合（已发送、已开始、未取消、未进入终止核对）时才发送；否则返回
-     { outcome: 'failed', reason }，不发送、不排队、不重发。
-   - outcome 只表示"已在活跃回合内发出"，不表示被模型采纳；采纳证据见第五节。
+   只接受 text / image 块，其他类型以 ALMA_UNSUPPORTED 明确拒绝；未知入参键拒绝。
+   outcome 只表示"已确认回合仍在生成并在该回合内发出一次"，不表示被模型采纳。
 
 5. 子任务终止：session.cancelSubagent({ taskId, reason?, signal }) -> {}
-   - 只允许本会话当前线程登记过、且经真实 /subagents/live 复核仍在运行的 taskId；
-     其他线程、未登记、已结束一律 ALMA_NOT_FOUND 拒绝，绝不盲发停止请求。
-   - reason 只做记录，Alma 停止接口本身不接收原因。
+   只允许本会话当前线程登记过、且经真实 /subagents/live 复核仍在运行的 taskId；
+   其他线程、未登记、已结束一律 ALMA_NOT_FOUND 拒绝。reason 只做记录。
 
-三、原生工具交接（TOOLS 组实现 openNativeTools，BACKEND 组转交）
-------------------------------------------------------------
+三、原生工具交接（TOOLS 组实现 openNativeTools，BACKEND 组原样转交）
+-------------------------------------------------------------------
 openNativeTools({
   baseUrl, threadId, sessionId, cwd, model, permissionMode, planMode,
   client, signal, onUpdate
 }) -> { fields, close }
 
-规则：
-- 必须在会话线程确定之后、generate_response 发送之前调用一次；线程不存在或已取消则不调用。
-- 返回的 fields 只允许四个 Alma 字段：noTools、tools、enabledMCPServerIds、readOnly。
-  其他键一律丢弃并计入 rejected；类型不符按 ALMA_INVALID_PARAMS 拒绝。绝不允许覆盖
-  model、线程 ID 或用户消息内容。
-- close 必须是可 await、幂等、无参函数；回合任何结束路径（正常完成、取消、错误、
-  断线、超时、钩子调用后取消）都必须执行一次。
-- 没有钩子时以 noTools: true 发送，即"不启用不安全工具"，不得假装工具可用。
-- 钩子抛错或返回值不合约时以 ALMA_NATIVE_TOOLS 失败，不静默降级成无工具回合。
+字段规则：
+- fields 只允许四个 Alma 字段：noTools、tools、enabledMCPServerIds、readOnly。
+  其他键丢弃并计入 rejected；类型不符以 ALMA_INVALID_PARAMS 拒绝。
+- 空列表（tools: []、enabledMCPServerIds: []）原样保留，不吞成缺省键：是否走
+  Alma 的默认工具/MCP 解析由 Alma 与 TOOLS 决定，TURN 不改语义。
+- readOnly 只在交接显式给出时透传；TURN 绝不自动加只读，也绝不自动放开未知工具。
+  自动只读会让 Alma 把 Bash、Write、Edit 之类过滤掉，属权限篡改，禁止。
+- noTools 只在交接未给出时按"没有任何工具清单"补 true；绝不允许覆盖 model、
+  线程 ID 或用户消息内容。
 
-四、插话的真实协议（Alma 0.4.3076）
-----------------------------------
-- 客户端只在 WebSocket 上发送一次 { type: 'steer_generation', data: { threadId, model,
-  userMessage: { role: 'user', parts } } }；不使用 HTTP /send，不超时重发。
-- 服务器若判定该线程没有真正在生成，会把它当成一条普通新回合（静默续跑）。因此
-  客户端必须先确认回合活跃，否则宁可返回 failed。
+生命周期规则：
+- 只在会话线程确定之后、generate_response 发送之前调用一次；线程不存在或已取消则不调用。
+- close 必须可 await、幂等、无参；回合任何结束路径（完成、取消、错误、断线、超时、
+  钩子调用后取消）都执行且只执行一次。
+- 字段被拒、返回值不合约时同样关闭已取得的交接资源，并以 ALMA_NATIVE_TOOLS 失败，
+  不静默降级成无工具回合。
+- 没有钩子时以 noTools: true 发送：不启用不安全工具，如实呈现，不假装执行。
+
+四、插话准入与真实协议（Alma 0.4.3076）
+--------------------------------------
+发送形式：只在 WebSocket 上发送一次
+{ type: 'steer_generation', data: { threadId, model, userMessage: { role: 'user', parts } } }
+不使用 HTTP /send，不超时重发，不因失败重试。
+
+准入顺序（缺一不可）：
+1. 存在活跃回合（已发送、未取消、未进入终态核对）；
+2. 本地已明确空闲（isGenerating=false 已到、活动状态为 idle）时直接拒绝，不发送；
+3. 其余情况在发送前做一次有界的只读 /api/threads/:id/run-status 确认，必须读到
+   activity.generating === true 才算可证实仍在生成；确认失败或无证据一律拒绝；
+4. 确认返回后再核对同一回合仍在、signal 未中止、socket 仍可写，才发送一次；
+5. 发送后不再发第二次；同一个 steerId 不得重复登记。
+
+服务器行为与结算：
 - 服务器为每条被排队的插话分配 user-steer-<epoch ms> 行，metadata 为
-  { steering: true, steeringState: 'queued' }；折叠进活动回合后同一行被改成
-  'delivered'，被停止丢弃则改成 'dropped'；generation_stopped 另带 unprocessedSteerCount。
-- 结算规则：按发送顺序把服务器的行与本地 steerId 一一对应；同一行重复帧、迟到回放、
+  { steering: true, steeringState: 'queued' }；折叠进活动回合后同一行改为
+  'delivered'，被停止丢弃则改为 'dropped'；generation_stopped 另带 unprocessedSteerCount。
+- 结算按发送顺序把服务器的行与本地 steerId 一一对应；同一行重复帧、迟到回放、
   早于发送时刻的行都不参与匹配；每条 steerId 独立结算，已结算的不再改。
-  "socket 写成功"和"仅 queued"都不算应用。
+  "socket 写成功"与"仅 queued"都不算应用。
 
-五、向上层发出的事件（_lody 扩展）
----------------------------------
+剩余上游限制（如实保留）：Alma 在判定线程并未真正生成时，会把 steer_generation
+退化成一条普通新回合（见 server.mjs 的 steering fallback 日志）。本组用第 2、3 步把
+"回合已结束但终态帧未到"的窗口压到最小，但这仍是服务端决定的竞态，不能宣称已消除
+上游原子性限制；真机验收必须核对"不出现静默续跑"。
+
+五、向上层发出的通知（只发双方已协商且宿主已实现的结构）
+------------------------------------------------------
 - _lody/session/steer_applied   { sessionId, steerId }
-  Lody 宿主已有该通知与参数结构（AppliedParamsSchema），表示插话已被 Alma 折叠进活动回合。
-- _lody/session/steer_dropped   { sessionId, steerId, reason }
-  本组新增，用于不掩盖"被停止丢弃"的插话。ACP 应加入版本白名单后转发，或明确丢弃。
+  仅在可证实 delivered 且与该 steerId 正确关联时通知一次。宿主已有该通知与参数结构。
 - _lody/session/activity_update { version: 1, sessionId, state, backgroundTaskCount }
-  宿主已实现的会话活动通知（SessionActivityUpdateSchema）。state 取 idle / running /
-  requires_action；requires_action 用于工具等待用户审批，不用于普通慢工具。
+  宿主已实现的会话活动通知，state 取 idle / running / requires_action。
+  requires_action 只在工具等待用户审批时使用；审批一过立即回到 running；回合结束
+  发 idle（取消时也发，闭合用强制通道）。
 - _lody/subagents/event 沿用既有结构 { version: 1, sessionId, runId, type, ... }，
-  其中 runId 恒为真实 taskId，不再按名称或条数合并。
+  runId 恒为真实 taskId，不按名称或条数合并。
+
+明确不发：宿主与 ACP 都没有 _lody/session/steer_dropped。未应用的插话只在内部结算为
+失败，由回合结束时的 stopReason / 错误如实呈现，不另造通知，也不要求 ACP 加白名单。
 
 六、终止与超时规则
 ------------------
-- 主动取消：只发一次 stop_generation；已收到确认终态就按 cancelled 结束，否则在
-  cancelMs 内结束为 cancelled；取消后不再有新的回合被静默拉起。
-- 服务器 turnEndReason 为 abort / aborted / stopped / cancelled 时一律映射 cancelled，
-  不再误判成正常结束；error 才是真实故障，必须抛出 ALMA_TURN_ERROR。
-- 长时间工具或审批等待：存在未闭合工具调用时不按 idleMs 判死，改用 toolWaitMs 上限；
-  超出上限仍以 ALMA_TIMEOUT 结束，不使用无限取消超时。
-- 迟到帧：只认本回合的 messageId、本回合已见的开始信号；旧回合的完成/停止/错误帧
-  不得结束新回合，也不得把旧文本写进新回合。
+- 主动取消：只发一次 stop_generation；收到确认终态（Generation stopped、取消意图下
+  的完成帧）即在 cancelMs 内结束为 cancelled；取消后不再有新的回合被静默拉起。
+- 服务器 turnEndReason 为 abort / aborted / stopped / cancelled 一律映射 cancelled；
+  error 才是真实故障。
+- 取消意图下收到真实错误（generation_error / turnEndReason=error）时不得吞成
+  cancelled：仍以 ALMA_TURN_ERROR 抛出，错误文本单行脱敏，便于审计；用户主动停止
+  本身不会被重新报成模型失败。
+- 终态核验：run-status 读取有界重查（读取滞后不直接丢弃已声明的终态），仍读不到空闲
+  时按服务器已声明的终态收尾，不拖成 ALMA_TIMEOUT。
+- 启动期（已发送、尚无内容）到达的 generation_error 照样计入真实故障，不当作旧帧忽略。
+- 长时间工具或审批等待：存在未闭合工具调用时不按 idleMs 判死，改用 toolWaitMs 上限，
+  且每次新的等待重新计时；超出上限仍以 ALMA_TIMEOUT 结束，不使用无限取消超时。
+- 迟到帧：只认本回合的 messageId 与本回合的开始信号；旧回合的完成/停止帧不得结束
+  新回合，也不得把旧文本写进新回合。
+- 结束路径统一收回：socket 关闭、未完成请求中止、插话未结算的收尾、子任务与工具闭合、
+  交接连接关闭。
 
 七、子任务规则
 --------------
 - 以真实 taskId 登记，保留 parentToolCallId 层级与 model / reasoningEffort 归属信息。
-- 增量按 seq 去重并按序应用；无 seq 的帧按到达顺序应用（无法证明重复，不擅自丢弃）。
+- 增量按 seq 去重并按序应用；无 seq 的帧按到达顺序应用。
 - 工具调用按真实 toolCallId 登记；同状态重复帧不重发，状态变化出 update。
-- 子任务完成即闭合；最终 parts 带 output-error / output-denied 时闭合为 failed。
-- 回合失败、取消、超时会把仍在运行的子任务闭合，并把未闭合工具调用闭合为 failed，
-  不留悬挂工具。
-- 支持标记：允许流式 text / thought / tool / output，进度来自 /subagents/live，
-  允许终止（/api/subagents/:taskId/stop，0.4.3076 实装）。
+- 子任务完成即闭合；最终 parts 带 output-error / output-denied 时闭合为 failed；
+  未闭合的工具调用在闭合时统一补 failed。
+- 回合失败、取消、超时会把仍在运行的子任务闭合，闭合事件走强制通道，不被取消门挡掉。
+- 没有 added 帧、未登记过的 taskId 不产生任何事件：不发虚假 running 快照，也不输出
+  无法归属的内容。
+- 支持标记只宣告真实存在的事件：text / thought / tool 流式，progress 为 false
+  （不产生进度事件），outputRead 为 final_tail，cancel 为 true（/api/subagents/:taskId/stop）。
 
 八、已知未接点（本组不跨文件实现，交由对应组）
 --------------------------------------------
 - BACKEND 组需把 options.openNativeTools 原样传给 createAlmaSession，并在
   getTurnOptions 中补 permissionMode / planMode；否则原生工具保持关闭（noTools: true）。
-- ACP 组需把 client 注入 prompt，并把 _lody/session/steer 的块转换成 parts 后调用 steer；
-  同时把 steer_applied / activity_update 纳入版本白名单。
-- plan_update 的条目结构和 context_compaction_started / context_compacted 在宿主协议里
+- ACP 组需把 client 注入 prompt，把 _lody/session/steer 的块转换成 parts 后调用 steer，
+  并把 steer_applied / activity_update 纳入版本白名单。
+- plan_update 的条目结构与 context_compaction_started / context_compacted 在宿主协议里
   没有对应事件，本组不猜测、不发送；上下文用量仍以 usage_update 呈现。
 - generation_retry 不转发（宿主无对应结构），但会重置空闲计时；重试造成的重复工具或
   重复文本由 toolCallId / seq 去重保证不重复呈现。
@@ -124,9 +155,10 @@ openNativeTools({
 
   node --test --test-concurrency=1 --test-reporter=spec test/alma/lody-turn.test.mjs
 
-覆盖：插话顺序匹配与相邻同文、重复帧与迟到回放、独立结算与丢弃、不活跃回合拒绝、
-原生工具字段过滤与类型校验、插话帧形状、取消/终止判定、子任务层级、增量去重、
-终态闭合、失败闭合工具、跨线程归属、真实 session 对象在无回合时的拒绝。
+覆盖：插话顺序匹配与相邻同文、重复帧与迟到回放、独立结算与丢弃、空闲/已终止时拒绝
+插话、原生工具字段（空列表保留、不自动只读、显式 readOnly 透传、类型校验、拒绝覆盖）、
+插话帧形状、终止分类（主动停止 vs 真实错误）、交接连接只关闭一次、子任务层级、增量
+去重、终态闭合、失败闭合工具、跨线程归属，以及真实 session 对象在无回合时的拒绝。
 
 真实验收属于第二段：在真实 Lody + 真实 Alma 上核对长回合插话、取消、工具流与子任务，
 本文件不提供任何"已通过"结论。

@@ -52,10 +52,9 @@ export function filterNativeToolFields(raw) {
     if (!Array.isArray(value) || value.some((item) => typeof item !== 'string' || !item)) {
       throw almaError('Alma native tool field ' + key + ' must be an array of non-empty strings', 'ALMA_INVALID_PARAMS');
     }
-    if (value.length > 0) fields[key] = value;
+    fields[key] = value.slice();
   }
   if (fields.noTools === undefined) fields.noTools = fields.tools === undefined && fields.enabledMCPServerIds === undefined;
-  if (fields.tools !== undefined && fields.readOnly === undefined) fields.readOnly = true;
   return { fields, rejected };
 }
 
@@ -85,8 +84,9 @@ export function steerRefusal(turn) {
   if (turn.settled) return 'turn-settled';
   if (turn.cancelRequested) return 'turn-cancelled';
   if (!turn.sent) return 'turn-not-sent';
-  if (!turn.sawStart) return 'turn-not-started';
   if (turn.pendingTerminal || turn.terminalCheck) return 'turn-ending';
+  if (turn.generating === false) return 'turn-ended';
+  if (turn.activityState === 'idle') return 'turn-ended';
   return null;
 }
 
@@ -109,6 +109,53 @@ function resolveToolWaitMs(options) {
   if (raw === undefined) return DEFAULT_TOOL_WAIT_MS;
   if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) throw almaError('toolWaitMs must be a positive number', 'ALMA_INVALID_ARGUMENT');
   return raw;
+}
+
+const closedHandoffs = new WeakMap();
+
+export async function closeHandoffValue(value, token = 0) {
+  if (!value || typeof value !== 'object' || typeof value.close !== 'function') return;
+  if (closedHandoffs.has(value) && closedHandoffs.get(value) === token) return;
+  closedHandoffs.set(value, token);
+  try {
+    await value.close();
+  } catch {}
+}
+
+function mapTurnEndReason(reason) {
+  const value = typeof reason === 'string' ? reason.toLowerCase() : '';
+  if (value === 'abort' || value === 'aborted' || value === 'stopped' || value === 'cancelled') return 'cancelled';
+  return mapStopReason(reason);
+}
+
+export function classifyTerminal(turn, candidate) {
+  if (!candidate || typeof candidate !== 'object') return null;
+  if (candidate.kind === 'error') {
+    const message = candidate.data && typeof candidate.data.error === 'string' && candidate.data.error ? sanitizeSnippet(candidate.data.error, 300) : 'unknown error';
+    return { outcome: 'error', message };
+  }
+  if (candidate.kind === 'stopped') return { outcome: 'cancelled' };
+  if (candidate.kind === 'completed') {
+    const stopReason = mapTurnEndReason(candidate.data ? candidate.data.turnEndReason : undefined);
+    if (stopReason === undefined) return { outcome: 'error', message: 'Alma ended the turn with an error' };
+    if (stopReason === 'cancelled') return { outcome: 'cancelled' };
+    return { outcome: 'completed', stopReason };
+  }
+  return null;
+}
+
+function isThreadGeneratingNow(status) {
+  if (!status || typeof status !== 'object') return false;
+  if (status.activity && typeof status.activity === 'object' && typeof status.activity.generating === 'boolean') return status.activity.generating === true;
+  if (typeof status.busy === 'boolean') return status.busy === true;
+  return false;
+}
+
+function delayMs(ms) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    if (typeof timer.unref === 'function') timer.unref();
+  });
 }
 
 export function createAlmaSession(options = {}) {
@@ -187,8 +234,8 @@ export function createAlmaSession(options = {}) {
     });
   }
 
-  function pushNotification(turn, method, params) {
-    if (!turn.onNotification || turn.cancelRequested) return;
+  function pushNotification(turn, method, params, force) {
+    if (!turn.onNotification || (!force && turn.cancelRequested)) return;
     turn.queue = turn.queue.then(async () => {
       if (turn.updateError) return;
       try {
@@ -199,7 +246,7 @@ export function createAlmaSession(options = {}) {
     });
   }
 
-  function setActivity(turn, state) {
+  function setActivity(turn, state, force) {
     if (!turn.onNotification) return;
     if (turn.activityState === state) return;
     turn.activityState = state;
@@ -208,7 +255,7 @@ export function createAlmaSession(options = {}) {
       sessionId: options.sessionId,
       state,
       backgroundTaskCount: subagents.live().filter((task) => subagents.owns(task.taskId)).length,
-    });
+    }, force);
   }
 
   function emitChunk(turn, messageId, kind, text) {
@@ -253,7 +300,7 @@ export function createAlmaSession(options = {}) {
     const name = toolNameOf(part);
     const status = mapToolStatus(part.state);
     if (part.state === 'approval-requested') setActivity(turn, 'requires_action');
-    else if (part.state === 'approval-responded' || part.state === 'input-available') setActivity(turn, 'running');
+    else setActivity(turn, 'running');
     const record = state.toolCalls.get(toolCallId);
     if (!record) {
       state.toolCalls.set(toolCallId, { name, status });
@@ -396,42 +443,24 @@ export function createAlmaSession(options = {}) {
     if (update) pushNotification(turn, '_lody/session/usage_update', update);
   }
 
-  function mapTurnEndReason(reason) {
-    const value = typeof reason === 'string' ? reason.toLowerCase() : '';
-    if (value === 'abort' || value === 'aborted' || value === 'stopped' || value === 'cancelled') return 'cancelled';
-    return mapStopReason(reason);
-  }
-
   function applyConfirmedTerminal(turn, candidate) {
     if (!candidate || turn.settled) return;
-    turn.steers.failAll(turn.cancelRequested ? 'turn-cancelled' : 'turn-ended');
-    if (turn.cancelRequested) {
+    const verdict = classifyTerminal(turn, candidate);
+    turn.steers.failAll(verdict && verdict.outcome === 'cancelled' ? 'turn-cancelled' : 'turn-ended');
+    if (!verdict) return;
+    if (verdict.outcome === 'cancelled') {
       turn.confirmedEnd = true;
       finishTurn(turn, { stopReason: 'cancelled' });
       return;
     }
-    if (candidate.kind === 'completed') {
-      const stopReason = mapTurnEndReason(candidate.data ? candidate.data.turnEndReason : undefined);
-      if (stopReason === undefined) {
-        turn.confirmedEnd = true;
-        finishTurn(turn, null, almaError('Alma ended the turn with an error', 'ALMA_TURN_ERROR'));
-        return;
-      }
+    if (verdict.outcome === 'completed') {
       emitUsage(turn, candidate.data);
       turn.confirmedEnd = true;
-      finishTurn(turn, { stopReason });
+      finishTurn(turn, { stopReason: verdict.stopReason });
       return;
     }
-    if (candidate.kind === 'error') {
-      const message = candidate.data && typeof candidate.data.error === 'string' ? sanitizeSnippet(candidate.data.error, 300) : 'unknown error';
-      turn.confirmedEnd = true;
-      finishTurn(turn, null, almaError('Alma turn failed: ' + message, 'ALMA_TURN_ERROR'));
-      return;
-    }
-    if (candidate.kind === 'stopped') {
-      turn.confirmedEnd = true;
-      finishTurn(turn, { stopReason: 'cancelled' });
-    }
+    turn.confirmedEnd = true;
+    finishTurn(turn, null, almaError('Alma turn failed: ' + verdict.message, 'ALMA_TURN_ERROR'));
   }
 
   function terminalPriority(candidate) {
@@ -458,16 +487,23 @@ export function createAlmaSession(options = {}) {
     (async () => {
       let idle = false;
       let failure = null;
-      try {
-        idle = await fetchThreadIdle(turn);
-      } catch (err) {
-        failure = err;
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        if (attempt > 0) await delayMs(250);
+        if (turn.settled) return;
+        try {
+          idle = await fetchThreadIdle(turn);
+          failure = null;
+        } catch (err) {
+          failure = err;
+          idle = false;
+        }
+        if (idle) break;
       }
       turn.terminalCheck = false;
       const queued = turn.pendingTerminal;
       turn.pendingTerminal = null;
       if (turn.settled) return;
-      if (failure) {
+      if (failure && !idle) {
         turn.confirmedEnd = false;
         if (turn.cancelRequested) {
           finishTurn(turn, { stopReason: 'cancelled' });
@@ -476,13 +512,13 @@ export function createAlmaSession(options = {}) {
         finishTurn(turn, null, almaError('Could not verify Alma thread state: ' + sanitizeSnippet(failure && failure.message ? failure.message : String(failure)), 'ALMA_THREAD_STATE', failure));
         return;
       }
-      if (!idle) return;
       applyConfirmedTerminal(turn, queued);
     })();
   }
 
   function armIdleTimer(turn, delayMs) {
     if (turn.settled) return;
+    if (turn.toolWaitStart !== null && !hasOpenTools(turn)) turn.toolWaitStart = null;
     clearTimeout(turn.idleTimer);
     turn.idleTimer = setTimeout(() => {
       if (turn.settled) return;
@@ -506,23 +542,8 @@ export function createAlmaSession(options = {}) {
     if (turn.handoffClosing) return turn.handoffClosing;
     const handoff = turn.handoff;
     turn.handoff = null;
-    if (!handoff || typeof handoff.close !== 'function') {
-      turn.handoffClosing = Promise.resolve();
-      return turn.handoffClosing;
-    }
-    turn.handoffClosing = (async () => {
-      try {
-        await handoff.close();
-      } catch {}
-    })();
+    turn.handoffClosing = closeHandoffValue(handoff, turn.sequence);
     return turn.handoffClosing;
-  }
-
-  async function closeHandoffValue(value) {
-    if (!value || typeof value !== 'object' || typeof value.close !== 'function') return;
-    try {
-      await value.close();
-    } catch {}
   }
 
   function closeSubagentTasks(turn, state, reason) {
@@ -537,7 +558,7 @@ export function createAlmaSession(options = {}) {
           runId: task.taskId,
           type: 'output',
           update: { sessionUpdate: 'tool_call_update', toolCallId, status: 'failed' },
-        });
+        }, true);
       }
       pushNotification(turn, '_lody/subagents/event', {
         version: 1,
@@ -551,7 +572,7 @@ export function createAlmaSession(options = {}) {
           support: subagentSupport(),
           endedAtEpochSeconds: Math.floor(Date.now() / 1000),
         },
-      });
+      }, true);
     }
   }
 
@@ -567,6 +588,7 @@ export function createAlmaSession(options = {}) {
       turn.cancelTimer = null;
     }
     const cancelled = Boolean(result && result.stopReason === 'cancelled');
+    setActivity(turn, 'idle', true);
     turn.steers.failAll(cancelled ? 'turn-cancelled' : error ? 'turn-failed' : 'turn-ended');
     if (error || cancelled) closeSubagentTasks(turn, cancelled ? 'cancelled' : 'failed', error ? 'turn-error' : 'turn-cancelled');
     turn.cleanupSignals();
@@ -747,6 +769,7 @@ export function createAlmaSession(options = {}) {
     }
     if (type === 'subagent_message_delta') {
       if (!subagentMessageId) return;
+      if (!subagents.get(context.taskId)) return;
       const fresh = subagents.acceptDeltas(subagentMessageId, data.deltas);
       if (fresh.length === 0) return;
       let marks = subagentMarks.get(subagentMessageId);
@@ -758,24 +781,26 @@ export function createAlmaSession(options = {}) {
       return;
     }
     if (type === 'subagent_message_completed') {
+      const task = subagents.get(context.taskId);
+      if (!task) return;
       const marks = subagentMessageId ? subagentMarks.get(subagentMessageId) : null;
       if (subagentMessageId && data.finalMessage && Array.isArray(data.finalMessage.parts) && (!marks || !marks.textEmitted)) {
         emitSubagentParts(turn, context.taskId, subagentMessageId, data.finalMessage.parts, marks || { textEmitted: false });
       }
       const leftover = subagents.openTools(context.taskId);
-      const completed = subagents.observeCompleted(data);
+      subagents.observeCompleted(data);
       for (const toolCallId of leftover) {
         emitSubagentOutput(turn, context.taskId, { sessionUpdate: 'tool_call_update', toolCallId, status: 'failed' });
       }
       if (subagentMessageId) subagentMarks.delete(subagentMessageId);
-      const task = subagents.get(context.taskId);
+      const closedTask = subagents.get(context.taskId) || task;
       pushNotification(turn, '_lody/subagents/event', {
         version: 1,
         sessionId: options.sessionId,
         runId: context.taskId,
         type: 'snapshot',
         snapshot: {
-          state: task ? task.state : completed.closed ? 'completed' : 'running',
+          state: closedTask.state,
           ...(context.parentToolCallId ? { parentToolCallId: context.parentToolCallId } : {}),
           ...(context.model ? { modelId: context.model } : {}),
           support: subagentSupport(),
@@ -796,11 +821,8 @@ export function createAlmaSession(options = {}) {
     }
     if (type === 'message_updated') {
       const settled = turn.steers.observeState(data);
-      if (!settled) return true;
-      if (settled.state === 'applied') {
+      if (settled && settled.state === 'applied') {
         pushNotification(turn, '_lody/session/steer_applied', { sessionId: options.sessionId, steerId: settled.steerId });
-      } else {
-        pushNotification(turn, '_lody/session/steer_dropped', { sessionId: options.sessionId, steerId: settled.steerId, reason: 'dropped' });
       }
       return true;
     }
@@ -861,8 +883,9 @@ export function createAlmaSession(options = {}) {
     }
     armIdleTimer(turn);
     if (type === 'thread_generating') {
-      if (data.isGenerating === true) turn.sawStart = true;
-      setActivity(turn, data.isGenerating === true ? 'running' : 'idle');
+      turn.generating = data.isGenerating === true;
+      if (turn.generating) turn.sawStart = true;
+      setActivity(turn, turn.generating ? 'running' : 'idle');
       return;
     }
     if (type === 'message_added') {
@@ -942,7 +965,7 @@ export function createAlmaSession(options = {}) {
       return;
     }
     if (type === 'generation_error') {
-      if (!turn.sawStart && turn.messageIds.size === 0) return;
+      if (!turn.sent) return;
       queueTerminalVerification(turn, { kind: 'error', data });
       return;
     }
@@ -1052,14 +1075,18 @@ export function createAlmaSession(options = {}) {
         throw almaError('Alma native tools handoff failed: ' + sanitizeSnippet(err && err.message ? err.message : String(err)), 'ALMA_NATIVE_TOOLS', err);
       }
       if (turn.cancelRequested) {
-        await closeHandoffValue(handoff);
+        await closeHandoffValue(handoff, turn.sequence);
         return;
       }
       if (!handoff || typeof handoff !== 'object' || typeof handoff.close !== 'function') {
         throw almaError('Alma native tools handoff must resolve to { fields, close() }', 'ALMA_NATIVE_TOOLS');
       }
-      nativeFields = filterNativeToolFields(handoff.fields).fields;
       turn.handoff = handoff;
+      try {
+        nativeFields = filterNativeToolFields(handoff.fields).fields;
+      } catch (err) {
+        throw almaError('Alma native tools handoff was rejected: ' + sanitizeSnippet(err && err.message ? err.message : String(err)), 'ALMA_NATIVE_TOOLS', err);
+      }
     }
     const ws = await connectWebSocket(wsUrl, timeouts.connectMs, turn.abort.signal);
     if (turn.cancelRequested) {
@@ -1155,6 +1182,7 @@ export function createAlmaSession(options = {}) {
         steers: createSteerRegistry({ threadId }),
         toolWaitStart: null,
         activityState: null,
+        generating: null,
         usageEmitted: false,
         userParts,
         titleText,
@@ -1183,6 +1211,15 @@ export function createAlmaSession(options = {}) {
     await cancelTurn(turn);
   }
 
+  async function fetchThreadGenerating(turn, steerSignal) {
+    if (typeof threadId !== 'string' || !threadId) return false;
+    const status = await requestJson(baseUrl, 'GET', '/api/threads/' + encodeURIComponent(threadId) + '/run-status', undefined, {
+      timeoutMs: timeouts.requestMs,
+      signal: steerSignal || turn.abort.signal,
+    });
+    return isThreadGeneratingNow(status);
+  }
+
   async function steer(args = {}) {
     const steerArgs = args === undefined ? {} : args;
     if (!steerArgs || typeof steerArgs !== 'object' || Array.isArray(steerArgs)) throw almaError('steer requires an object argument', 'ALMA_INVALID_PARAMS');
@@ -1201,6 +1238,25 @@ export function createAlmaSession(options = {}) {
     const turn = activeTurn;
     const frame = buildSteerFrame({ threadId, model: turn.selection.model, parts: steerArgs.parts });
     turn.steers.register(steerArgs.steerId);
+    let live = false;
+    try {
+      live = await fetchThreadGenerating(turn, steerSignal);
+    } catch {
+      turn.steers.fail(steerArgs.steerId, 'liveness-unverified');
+      return { outcome: 'failed', reason: steerSignal && steerSignal.aborted ? 'aborted' : 'liveness-unverified' };
+    }
+    if (!live) {
+      turn.steers.fail(steerArgs.steerId, 'turn-ended');
+      return { outcome: 'failed', reason: 'turn-ended' };
+    }
+    if (activeTurn !== turn || turn.settled || turn.cancelRequested || turn.pendingTerminal || turn.terminalCheck || turn.generating === false || turn.activityState === 'idle') {
+      turn.steers.fail(steerArgs.steerId, 'turn-ended');
+      return { outcome: 'failed', reason: 'turn-ended' };
+    }
+    if (!turn.ws || turn.ws.readyState !== 1) {
+      turn.steers.fail(steerArgs.steerId, 'socket-closed');
+      return { outcome: 'failed', reason: 'socket-closed' };
+    }
     let written = false;
     try {
       turn.ws.send(JSON.stringify(frame));

@@ -2,7 +2,7 @@ const TERMINAL_STATES = new Set(['completed', 'failed', 'cancelled']);
 const TOOL_TERMINAL_STATUSES = new Set(['completed', 'failed']);
 
 export function subagentSupport() {
-  return { stream: ['text', 'thought', 'tool', 'output'], progress: true, outputRead: 'final_tail', cancel: true };
+  return { stream: ['text', 'thought', 'tool'], progress: false, outputRead: 'final_tail', cancel: true };
 }
 
 function partLooksFailed(parts) {
