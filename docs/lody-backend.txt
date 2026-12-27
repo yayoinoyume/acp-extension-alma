@@ -1,0 +1,103 @@
+ALMA-R3-BACKEND 使用说明（中文）
+===================================
+
+一、本组范围
+--------------
+本组负责适配器里的后端与会话层：会话配置（型号、推理档位、permission_mode、plan_mode 入参）、
+只读历史读取、常用命令、Alma 目标（goal）、标题提炼与标题来源，以及这些能力的 _meta.lody 声明。
+ACP 协议分发、MCP、回合与原生工具分别由 ACP / TURN / TOOLS 组负责；本组只在 backend.mjs 与三个新模块
+（history.mjs、commands.mjs、titles.mjs）内实现，不改其他人的文件。
+
+二、真实依据（本机安装版）
+--------------------------
+- Alma Server 0.4.3076，127.0.0.1:23001，代码 /home/user/.local/opt/alma-server/0.4.3076/lib/server.mjs。
+  实际存在：GET/PUT/DELETE /api/threads/:id/goal、POST /api/threads/:id/compact、
+  GET /api/threads/:threadId/run-status、GET /api/threads/:threadId/messages、/api/threads?ids=。
+  goal 存在线程 metadata.goal，字段为 condition、setAt、turnsEvaluated、achievedAt?、pausedAt?。
+  PUT 带 paused 时只切换暂停位、不产生回合；只有新建目标时才会用线程型号启动一个 goal 回合；
+  PUT 正文可显式带 model，本组只传会话已选定且经 /api/models 核实的型号。
+- Lody 0.125.0-nightly.4，安装目录 /data/.memoh/deps/node/current/lib/node_modules/lody/dist。
+  session/new 的响应可直接带 availableCommands（zSessionAvailableCommands 只接受 name、description、
+  kind=command|skill、inputHint、input.hint），另有 available_commands_update 通知路径。
+  _lody/session/history/read 契约：请求只有 {sessionId}，不得对已激活会话回放；
+  历史通过 session/update 逐条回放，JSON-RPC 结果为 {}（参考同目录 deepseek-acp.js 的实现）。
+  _lody/session/goal 契约：请求 {sessionId, action}，结果为 {goal}，goal 快照字段为
+  objective、status(active|paused|blocked|limited|complete)、tokenBudget?、tokensUsed? 等。
+  capability 的 goal 可声明 actions 以及 controlActions/promptActions；只有 controlActions 里的 pause/clear
+  走带外请求，其余由宿主改发 /goal 斜线命令文本。
+  标题：session/update 的 session_info_update 带 title 与 _meta.lody.titleSource（explicit|generated|fallback|unset）；
+  声明了 sessionTitle 能力后，不带来源标记的标题不被宿主采信。
+
+三、公开接口（JS 对象，按方法名稳定）
+--------------------------------------
+- backend.openSession({ action, sessionId, cwd, signal, sourceSessionId?, turnId?, initialConfig?,
+  additionalDirectories?, systemPrompt? })
+  initialConfig 允许 model、reasoning_effort（字符串）、permission_mode（ask|auto|deny）、plan_mode（布尔）。
+  additionalDirectories：绝对路径数组，最多 16 项，去重，必须是真实目录；只接受会话 cwd 之下或同一仓库根，
+  其余以 ALMA_UNSUPPORTED 明确拒绝，绝不当成第二个可访问根。
+  systemPrompt：Alma 线程接口没有逐会话系统提示通道，非空值以 ALMA_UNSUPPORTED 明确拒绝（列入上游限制）。
+- session.configOptions：model、按模型能力出现的 reasoning_effort，以及 permission_mode（category=_permission，
+  选项 Ask/Auto/Deny，默认 Ask）。plan_mode 不下发，因为无法核实只读机制。
+- session.setConfigOption({ configId, value, signal })：permission_mode 只接受字符串值；plan_mode 只做类型校验，
+  任何布尔值都以 ALMA_UNSUPPORTED 说明不可控。其它未知 configId 仍报错。
+- session.availableCommands：ACP AvailableCommand 数组，当前为 compact、status、goal（含 input.hint）。
+- session.prompt：整条文本恰好是本组声明的斜线命令时，在本地真实执行并把结果作为 agent_message_chunk 返回；
+  其它任何斜线命令原文照旧交给模型，不吞未知命令。带 blocks 的 prompt 一律按普通输入处理。
+- backend.readHistory({ sessionId, signal })：只读，结果是
+  { sessionId, threadId, title, updates, messageCount }，updates 与 load 的重放完全同形；
+  已打开的会话、非本端点、非本工作区或缺失记录一律拒绝（ALMA_NOT_FOUND / ALMA_INVALID_PARAMS）。
+- session.goal({ action, objective?, signal })：action=set|pause|resume|clear，返回 { goal: 快照|null }。
+  set 必须给非空 objective（≤4000 字符），其它动作不接受 objective。
+- backend.agentCapabilities._meta.lody：usage、sessionTitle、subagentEvents、
+  goal{version:1,actions,controlActions:[pause,clear]}、compaction{version:1}，
+  持久化开启时再加 forkAtTurn、sessionHistory、sessionArchive(mode=title-marker)。
+- 会话级 getTurnOptions() 返回 { model, reasoningEffort, verified, permissionMode, planMode, additionalDirectories }。
+
+四、命令语义（真实执行，不做样子）
+----------------------------------
+- /compact：POST /api/threads/:id/compact，输出“压缩完成: 合并 N 条消息, 节省 M tokens”；
+  Alma 返回 success=false 时输出具体 code，不谎报成功。
+- /status：GET /api/threads/:id/run-status，输出标题、是否生成中、排队插话、后台任务/命令、目标回合。
+- /goal：无参数显示当前目标；pause/resume 只切换暂停位；clear 删除目标；
+  其余文本视为 set，携带会话已核实型号，并如实说明 Alma 是否启动了新回合。
+- 命令执行前没有线程（还没发过消息）时明确报错，不会为了命令去建线程或调用模型。
+
+五、标题规则
+------------
+1. 标题输入（不是正文）先剥离可识别宿主包装：<project_context>、<context>、<instructions>、<system-reminder> 等
+   已知标签块、以 [Thread notice …] / [resource_link …] / [resource uri=…] 开头的宿主提示行，以及 .md 文件标题行。
+2. 正文原样进入 parts 发给 Alma，不受上述剥离影响。
+3. 本组用本地确定性提炼（首句优先、空白归一、50 字符上限、超长以省略号收尾），不调用任何辅助模型；
+   纯命令文本不当作标题。线程因此从一开始就有真实标题，Alma 的 title==="New Chat" 自动标题流程不会被触发。
+4. 宿主与 Alma 的既有标题事件仍以 session_info_update 推送并带 titleSource；人工改名的显式标题由
+   setTitle 写回 Alma，Alma 自身在标题生成后会保留“线程已被改名”的结果。
+5. setTitle 在线程尚未创建时写 pendingTitle，下一次建线程时应用；这是临时标题的后续重试路径。
+
+六、跨组接线点（本组已完成的部分之外）
+----------------------------------------
+- ACP：backendLodyCapabilities 目前白名单只认 promptSuggestions/subagentEvents/usage/sessionTitle/
+  forkAtTurn/sessionActivity/sessionArchive/rateLimits，需要加入 goal、compaction、sessionHistory 才会下发给宿主。
+  ACP 还需：session/new 结果与 available_commands_update 合并 session.availableCommands（保留原 /tools、/tool）；
+  把 _lody/session/history/read 分发到 backend.readHistory 并逐条发送 session/update、最后返回 {}；
+  把 _lody/session/goal 分发到 session.goal；把 session_info_update 从 prompt 的 onUpdate 透出。
+- TURN：在 prompt 开头与型号同一时刻取一次 getTurnOptions()，把 permissionMode/planMode 传给
+  options.openNativeTools 的入参，并对 deny 强制 noTools。
+- TOOLS：fields 只覆盖 noTools/tools/enabledMCPServerIds/readOnly，permission_mode=deny 时必须关闭工具。
+
+七、测试
+----------
+node --test --test-concurrency=1 --test-reporter=spec test/alma/lody-backend.test.mjs
+测试只用真实目录与纯数据边界：标题剥离与提炼、命令路由与输出、历史重放形状与拒绝、
+能力声明、归属拒绝、额外目录规则、permission_mode 与 goal 快照映射；不启动假服务、不建线程、不调用模型。
+
+八、未验证与上游限制
+----------------------
+- plan_mode 未开放：本机 generate_response 虽然接受 readOnly 字段，但没有可核实的只读工具集语义，
+  无法在不真机生成的前提下证明“只读”，因此不下发该选项、入参为 true 时明确拒绝。
+- permission_mode 的 ask/auto 需要 TOOLS 组的 openNativeTools 钩子承接；本分支未接线时 Alma 原生工具
+  仍是 noTools:true，deny 天然成立，ask/auto 的差别不会体现。
+- 逐会话工具审批在 Alma 只有全局 security.autoApproveToolRequests，本组不碰全局设置，也不假装改过它。
+- session/goal 的 set 会让 Alma 用线程型号启动一个 goal 回合（用户显式命令触发、非辅助生成）；
+  本轮建造未在真机执行任何目标或压缩动作，命令的真实闭环留待第二段真机验收。
+- additionalDirectories 只做校验与透传，Alma 线程仍是单工作区；不会因为传了目录就扩大模型可访问范围。
+- 额外目录与 systemPrompt 的宿主侧真实传参形态、goal/compact/history 在真实 Lody 界面的可见结果，均未真机验证。
