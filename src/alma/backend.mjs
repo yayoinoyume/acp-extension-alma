@@ -272,11 +272,7 @@ function createUsageLedger() {
 }
 
 function normalizeSelection(catalog, state) {
-  if (!catalog) {
-    state.model = null;
-    state.reasoningEffort = null;
-    return;
-  }
+  if (!catalog) return;
   if (state.model && !catalog.byValue.has(state.model)) state.model = null;
   const selected = state.model ? catalog.byValue.get(state.model) : null;
   const levels = selected && selected.reasoning ? selected.levels : [];
@@ -361,12 +357,9 @@ function applyInitialConfig(catalog, state, initialConfig) {
 
 function buildSessionState(catalog, threadRow) {
   const state = { model: null, reasoningEffort: null };
-  if (catalog && threadRow && typeof threadRow.model === 'string' && catalog.byValue.has(threadRow.model)) {
+  if (threadRow && typeof threadRow.model === 'string' && threadRow.model) {
     state.model = threadRow.model;
-    const model = catalog.byValue.get(threadRow.model);
-    if (model.reasoning && typeof threadRow.reasoningEffort === 'string' && model.levels.includes(threadRow.reasoningEffort)) {
-      state.reasoningEffort = threadRow.reasoningEffort;
-    }
+    if (typeof threadRow.reasoningEffort === 'string' && threadRow.reasoningEffort) state.reasoningEffort = threadRow.reasoningEffort;
   }
   normalizeSelection(catalog, state);
   return state;

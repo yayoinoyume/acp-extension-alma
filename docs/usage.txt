@@ -160,8 +160,15 @@ Lody 的自定义 ACP 命令按 POSIX 风格分词后直接启动 argv，不经�
   撤销视为无操作，不覆盖用户标题。写入后用 GET /api/threads?ids= 复核标题，未生效即报错。
   限制：title-marker 只标记标题，线程仍会出现在 Alma 自己的列表里，不是隐藏也不是删除；
   标题加标记后超过 500 字符时明确拒绝，不截断。
-- 模型与推理档位：从 GET /api/models 读取，经 configOptions 和
-  session/set_config_option 切换，下一轮 generate_response 携带 model / reasoningEffort。
+- 模型与推理档位：从 GET /api/models 读取可选模型与每个模型真实声明的 reasoning 档位，
+  经 configOptions 和 session/set_config_option 切换。真正发起回合前一次性固定本轮选择：
+  新线程的 POST /api/threads 与随后的 generate_response 携带同一个完整 model
+  （providerId:modelId）和同一个该模型支持的 reasoningEffort，首轮与后续回合因此一致。
+  未选模型时不发送 model，沿用 Alma 自己的默认模型；下拉里的 "Alma default" 就是这一含义。
+  选择不在 /api/models 中、档位不属于所选模型、或只给档位不给模型时，会在建线程和生成之前
+  返回明确错误（invalid params），不会悄悄换成全局模型、第一项或另一个型号，用户重新选择后可重试。
+  档位只来自 /api/models 的能力声明（例如本机 DeepSeek Flash 为 low/high/max），
+  不读取宿主私有设置，也不对模型名做字符串映射。
 - Lody 扩展：_lody/session/usage_update（多模型累计 modelUsage、delta、
   usageScopeId，历史回放不重计）、_lody/subagents/event（需要客户端能力协商）、
   session_info_update 标题来源标记。
@@ -186,9 +193,12 @@ Lody 的自定义 ACP 命令按 POSIX 风格分词后直接启动 argv，不经�
 - 不支持原生（真正隐藏的）归档：只宣告 title-marker，不修改 gtdStatus，也不级联任何线程；
   代价是已归档线程在 Alma 自己的列表里仍可能可见。
 - 不发布 npm 包、不部署、不合并生产分支。
-- 未在真实 Lody 界面或真实 Alma 上做端到端联调（本机未安装 Alma 可执行文件）；
-  已做的是真实命令入口 + 协议层 + Alma 后端 + 受控回环 HTTP/WebSocket 服务，
-  以及一次对默认回环地址的 --check 探测。
+- 尚未在真实 Lody 界面完成端到端验收；本批次只核对到本机真实 Alma 的 GET /api/models 与
+  适配器的选择逻辑（只读，不消费模型），真实会话里的模型回执需在真机验收中取得。
+- 会话中途改选的模型/档位只在后续回合生效：适配器只在建线程时把选择写进 Alma 线程。
+  恢复时以宿主重发的选择为准（Lody 在 session/new、load、resume、fork 都会重发
+  _meta.lody.sessionConfig），否则用线程自己记录的 model / reasoningEffort。
+  Alma 的分支接口只复制线程的 model、不复制 reasoningEffort，分支上的档位同样由宿主重发覆盖。
 
 九、常见错误
 ------------
@@ -213,6 +223,10 @@ Lody 的自定义 ACP 命令按 POSIX 风格分词后直接启动 argv，不经�
   npm test
   npm run verify
   node --test --test-concurrency=1 --test-reporter=spec test/integration/*.test.mjs
+  node --test --test-concurrency=1 --test-reporter=spec test/alma/model-selection.test.mjs
+
+model-selection.test.mjs 读本机真实 Alma（默认 http://127.0.0.1:23001）的 GET /api/models，
+并调用适配器自己的模型选择逻辑；不建线程、不发送消息、不启动模拟服务。Alma 未运行时该测试直接失败。
 
 npm run verify 会串行运行 ACP、Alma、集成测试，并执行 scripts/verify-package.mjs：
 后者在 .work/ 下独占临时目录中真实执行离线 npm pack、检查包清单、解包，并从独立

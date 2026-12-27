@@ -14,6 +14,8 @@ import {
   isToolPart,
   toolNameOf,
   makeTitle,
+  freezeTurnSelection,
+  turnSelectionFields,
 } from './shared.mjs';
 
 export async function probeAlma(options = {}) {
@@ -265,10 +267,7 @@ export function createAlmaSession(options = {}) {
     const providerId = typeof data.providerId === 'string' && data.providerId ? data.providerId : '';
     const modelId = typeof data.model === 'string' && data.model ? data.model : '';
     let modelKey = providerId && modelId ? providerId + ':' + modelId : modelId || providerId;
-    if (!modelKey) {
-      const turnOptions = options.getTurnOptions ? options.getTurnOptions() : null;
-      modelKey = turnOptions && typeof turnOptions.model === 'string' && turnOptions.model ? turnOptions.model : 'unknown';
-    }
+    if (!modelKey) modelKey = turn.selection.model || 'unknown';
     const operationId = typeof data.assistantMessageId === 'string' && data.assistantMessageId ? data.assistantMessageId : 'turn-' + turn.sequence;
     turn.usageEmitted = true;
     const update = options.usageLedger.update({ sessionId: options.sessionId, operationId, model: modelKey, usage: mapped });
@@ -760,7 +759,7 @@ export function createAlmaSession(options = {}) {
         baseUrl,
         'POST',
         '/api/threads',
-        { title: desiredTitle, workspaceId },
+        { title: desiredTitle, workspaceId, ...turnSelectionFields(turn.selection) },
         { timeoutMs: timeouts.requestMs, signal: turn.abort.signal }
       );
       if (turn.cancelRequested) return;
@@ -828,9 +827,6 @@ export function createAlmaSession(options = {}) {
     ws.addEventListener('message', turn.onWsMessage);
     ws.addEventListener('close', turn.onWsClose);
     ws.addEventListener('error', turn.onWsError);
-    const turnOptions = options.getTurnOptions ? options.getTurnOptions() : null;
-    const model = turnOptions && typeof turnOptions.model === 'string' && turnOptions.model ? turnOptions.model : null;
-    const reasoningEffort = turnOptions && typeof turnOptions.reasoningEffort === 'string' && turnOptions.reasoningEffort ? turnOptions.reasoningEffort : null;
     try {
       ws.send(
         JSON.stringify({
@@ -839,8 +835,7 @@ export function createAlmaSession(options = {}) {
             threadId,
             userMessage: { role: 'user', parts: turn.userParts },
             noTools: true,
-            ...(model ? { model } : {}),
-            ...(reasoningEffort ? { reasoningEffort } : {}),
+            ...turnSelectionFields(turn.selection),
           },
         })
       );
@@ -872,6 +867,7 @@ export function createAlmaSession(options = {}) {
     if (onNotification !== undefined && typeof onNotification !== 'function') throw almaError('onNotification must be a function', 'ALMA_INVALID_ARGUMENT');
     if (activeTurn) throw almaError('An Alma turn is already in progress for this session', 'ALMA_BUSY');
     if ((signal && signal.aborted) || (promptSignal && promptSignal.aborted)) return { stopReason: 'cancelled' };
+    const selection = freezeTurnSelection(options.getTurnOptions ? options.getTurnOptions() : null);
 
     return new Promise((resolve, reject) => {
       const turn = {
@@ -899,6 +895,7 @@ export function createAlmaSession(options = {}) {
         usageEmitted: false,
         userParts,
         titleText,
+        selection,
         sequence: ++turnSequence,
         cleanupSignals: () => {},
       };

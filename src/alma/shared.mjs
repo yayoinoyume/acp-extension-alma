@@ -273,6 +273,24 @@ export function toolNameOf(part) {
   return part.type.slice(5) || 'tool';
 }
 
+export function freezeTurnSelection(raw) {
+  if (raw === undefined || raw === null) return { model: null, reasoningEffort: null };
+  if (typeof raw !== 'object' || Array.isArray(raw)) throw almaError('Turn selection must be an object', 'ALMA_INVALID_PARAMS');
+  const model = raw.model === undefined || raw.model === null || raw.model === '' ? null : raw.model;
+  if (model !== null && (typeof model !== 'string' || !model)) throw almaError('Turn selection model must be a non-empty string', 'ALMA_INVALID_PARAMS');
+  const reasoningEffort = raw.reasoningEffort === undefined || raw.reasoningEffort === null || raw.reasoningEffort === '' ? null : raw.reasoningEffort;
+  if (reasoningEffort !== null && (typeof reasoningEffort !== 'string' || !reasoningEffort)) throw almaError('Turn selection reasoningEffort must be a non-empty string', 'ALMA_INVALID_PARAMS');
+  if (reasoningEffort !== null && model === null) throw almaError('reasoningEffort requires an explicit Alma model', 'ALMA_INVALID_PARAMS');
+  return { model, reasoningEffort };
+}
+
+export function turnSelectionFields(selection) {
+  const fields = {};
+  if (selection && typeof selection.model === 'string' && selection.model) fields.model = selection.model;
+  if (selection && typeof selection.reasoningEffort === 'string' && selection.reasoningEffort) fields.reasoningEffort = selection.reasoningEffort;
+  return fields;
+}
+
 export function makeTitle(text) {
   const line = String(text).replace(/\s+/g, ' ').trim();
   return line ? line.slice(0, 50) : 'ACP session';
