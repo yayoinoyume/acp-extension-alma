@@ -104,7 +104,7 @@ export function createHandoffState(input) {
     if (typeof requestThread !== 'string' || !requestThread) return false;
     if (requestThread !== input.threadId) return false;
     if (pending.has(requestId) || settled.has(requestId)) return false;
-    pending.set(requestId, { deadline: clock() + ttl, responding: false });
+    pending.set(requestId, { deadline: clock() + ttl, responding: false, attempted: false });
     return true;
   }
 
@@ -124,10 +124,18 @@ export function createHandoffState(input) {
     if (closed) return { ok: false, reason: 'closed' };
     const entry = typeof requestId === 'string' ? pending.get(requestId) : undefined;
     if (!entry) return { ok: false, reason: 'not-owned' };
-    if (entry.responding) return { ok: false, reason: 'duplicate' };
+    if (entry.responding || entry.attempted) return { ok: false, reason: 'duplicate' };
     if (clock() >= entry.deadline) return { ok: false, reason: 'expired' };
     entry.responding = true;
+    entry.attempted = true;
     return { ok: true };
+  }
+
+  function failReply(requestId) {
+    const entry = typeof requestId === 'string' ? pending.get(requestId) : undefined;
+    if (!entry || !entry.responding) return false;
+    entry.responding = false;
+    return true;
   }
 
   function resolve(requestId) {
@@ -160,6 +168,7 @@ export function createHandoffState(input) {
     kind,
     claim,
     claimReply,
+    failReply,
     resolve,
     expire,
     isOwned,
@@ -283,7 +292,7 @@ export function buildElicitParams(request) {
       type: 'string',
       title: CUSTOM_LABEL,
       description: '也可以直接输入自己的答案。',
-      _meta: { lody: { elicitation: { customAnswerFor: key } } },
+      _meta: { lody: { elicitation: { version: 1, customAnswerFor: key } } },
     };
   }
   const message = questions.length === 1 ? questions[0].question : QUESTION_MESSAGE + '（共 ' + questions.length + ' 个问题）';

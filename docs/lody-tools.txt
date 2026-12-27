@@ -48,13 +48,13 @@ resources/cli/alma 的实际行为为准，不引用未安装的上游版本。�
 - askQuestion：AskUserQuestion（需要提问通道与宿主 elicitation 能力）
 
 组合规则：
-- ask：readOnly + command（审批通道可用且宿主支持 permission）+ askQuestion（提问通道可用且宿主支持 elicit）
-- auto：readOnly + write + command（审批通道可用）+ askQuestion（同上）
+- ask：readOnly + command（审批通道已证实且宿主支持 permission）+ askQuestion（提问通道已证实且宿主支持 elicit）
+- auto：readOnly + write + command（审批通道已证实）+ askQuestion（同上）
 - planMode：readOnly
 - deny：无
 
-某个通道不可用时只关闭依赖它的那一组，不会因为提问通道故障而放开命令，也不会因为
-宿主缺少 permission 能力而丢掉提问表单。
+某个通道不可用或未证实时只关闭依赖它的那一组，不会因为提问通道故障而放开命令，也不会
+因为宿主缺少 permission 能力而丢掉提问表单。
 
 刻意排除（55 项里存在但不启用）：Browser* 与 ChromeRelay*（依赖浏览器中继，可能操作真实浏览器）、
 Presentation*/widget*/pieChart/barChart（产物类、作用面未核对）、Skill、SlashCommand（执行用户自定义脚本）、
@@ -93,57 +93,83 @@ ToolSearch（会把未核对的其他工具拉进本轮）。排除项是本轮�
 - 回执前必须通过同一次单次决策（按请求、通道、归属、截止时间校验）：
   请求已解决、已过期、已关闭、正在回执或不属于本会话时，迟到的允许或回答一律不 POST。
 - 同一 requestId 只允许一次回执；重复回答、重复 show、重复 resolved 都不会产生第二次 POST。
+  回执失败（非 409）时不会重新开放该请求，只在到期时补一次拒绝。
 - 到期时若请求仍归本会话所有且尚未回执，适配器最多发一次拒绝（审批 deny、提问 cancel），
   同时撤销挂起的客户端请求；对已解决、不可归属或已关闭的请求不补发。
 - 外部 resolved、回合中止、通道关闭都会撤销等待中的客户端请求并清理计时器；之后不再回执。
 - 不主动枚举 /api/handoff/* 的全局队列（GET 会列出其他会话的待处理请求），只消费实时推送。
 - 群发帧是广播：同进程内两个状态若同时收到同一请求，服务端只认第一条回执（另一条收到 409）。
-  本适配器的单进程路径已由单次决策挡住重复回执；跨进程（两个 Lody 会话各自起适配器）由
-  服务端 409 兜底。
+  跨进程（两个 Lody 会话各自起适配器）都会弹一次提示，服务端 409 只能防止双执行，不能防止双提示。
 
-六、什么时候降级，以及如何告知
+六、通道三态：不可用 / 已连接未证实 / 已证实
+--------------------------------------------
+交接通道只有推送。0.4.3076 在订阅建立时不发送 hello 或确认帧；Node 直连还要求
+ALMA_HEADLESS=1、开发模式 ALMA_DEV_LOCAL_HANDOFF=1，或 Go 前置代理（x-alma-go-secret）接管。
+因此“WebSocket 打开”不等于“Alma 会把审批/提问推给本进程”。适配器按三种状态判定：
+
+- unavailable：升级失败、被拒或连接后立即关闭。依赖交接的能力关闭。
+- unproven：升级成功，但本进程尚未收到任何合法交接帧。依赖交接的能力仍关闭，并给出
+  “通道未证实”的提示，不会假装启用。
+- confirmed：本进程至少收到过一个合法交接帧。适配器只使用“收到了合法帧”这一事实，
+  不接管、不回应其他线程的请求；该状态在进程内单调保留，之后同进程的回合直接可用。
+
+判定只用真实运行中的观测（连接结果与真实帧到达），不用版本号、端口或“连接成功”推断，
+也不读取进程环境、配置或凭据。上游没有可查询的握手接口，所以在从未收到真实帧之前，
+依赖交接的能力保持关闭；只读工具照常可用（不需要交接）。
+
+恢复/验证途径（按优先级）：
+1. 在真实 Alma 侧产生任一需要审批的命令或提问（例如桌面/网页上的真实操作），本进程收到帧后即转为 confirmed。
+2. 集成验收时由放行者用真实 Lody + 真实 Alma 走一次审批与提问，观察到 show 帧即证明通道可用。
+3. 若部署为纯 Electron 生产模式且无 Go 前置，上游本身不会注册监听器；此时只能保持只读，
+   需要改用 `alma-server serve`（该入口会设置 ALMA_HEADLESS=1）或加 Go 前置。
+
+七、什么时候降级，以及如何告知
 ------------------------------
 降级只影响相关的那一组工具，并在会话里给出一条 "⚠ 原生工具受限" 提示：
 
-- 审批订阅未建立或已关闭 → 关闭 command；提问通道正常时仍保留 AskUserQuestion
+- 审批订阅不可用 → 关闭 command；提问通道已证实时仍保留 AskUserQuestion
+- 审批通道未证实 → 关闭 command，并说明“已连接但未证实”
 - 宿主未协商 permission 能力（ask）→ 关闭 command；不影响提问表单
-- 提问订阅未建立、宿主未协商 elicitation → 关闭 AskUserQuestion；命令工具不受牵连，也不会因此放开
+- 提问订阅不可用或未证实、宿主未协商 elicitation → 关闭 AskUserQuestion；命令工具不受牵连，也不会因此放开
 - 计划只读 → 只留 readOnly
 - 目录为空 → noTools=true，不会假装执行
 
 WS 断开时适配器收尾：撤销在途请求、清掉计时器、关闭该通道状态，并提示“本回合不再弹出新的
 审批/提问”。只读工具不受影响；断开不会盲放行，也不会把命令工具换成别的能力。
 
-七、AskUserQuestion 的表单还原
+八、AskUserQuestion 的表单还原
 ------------------------------
 - 每题一个字段：question_0、question_1……；有选项时单选题用 oneOf、多选题用 array/anyOf。
-- 每题额外给一个 custom_N 自由输入字段（_meta.lody.elicitation.customAnswerFor 关联原题），
-  用户可以不选选项直接写自己的答案。
+- 每题额外给一个 custom_N 自由输入字段，字段级 _meta.lody.elicitation 带
+  version=1 + customAnswerFor（指向原题）；这是本机 Lody 解析器登记“自填字段”的必要条件，
+  缺 version 时该字段会被当成一道新题。
 - 表单头 _meta 同时声明 lody.elicitation.version=1 与 questions（question/header/options/
   multiSelect/allowCustomAnswer），与本机 Lody 的解析器一致。
 - 回执按题序还原成 {selected[], custom?}；accept 时缺题、选项越界、重复选择、单选同时给自定义
   一律视为无效，按 decline 回执（安全一侧）。
 
-八、已知限制（上游现状）
+九、已知限制（上游现状）
 ------------------------
 - 写文件、改文件没有审批通道：只有 auto 模式可用（见第三节）。
 - readOnly 字段在 Node 回合管线里只被透传、未被消费（server.mjs 中无读取点），因此计划只读
   由工具集合本身强制，不依赖该字段。本适配器不发送该字段。
-- 交接 WS 由上游按条件开放：ALMA_HEADLESS=1、开发模式的 ALMA_DEV_LOCAL_HANDOFF=1，或 Go 前置
-  代理转发（本机安装自带 go/alma-server）。条件不满足时订阅成功也收不到事件，只能由端到端
-  真机操作证明；本组不把“能连上”当成“能收到”。
+- 交接订阅没有客户端可见的确认帧，因此“已连接”无法自证；本适配器只在收到真实帧后启用依赖
+  交接的能力（见第六节）。
+- Go 前置代理与 Node 直连的推送路径不同：本机 Go 前置在 23001 监听，Node 侧门控条件不直接
+  适用于 Go 的转发实现；两者的差异未做真机对比。
 - 上游全局策略（security.autoApproveToolRequests、ALMA_HEADLESS 下的 ALMA_TOOL_APPROVAL、可信工作区等）
   会跳过审批；这些是用户自己的全局设置，本适配器只读不写，也不会去掩盖。
 
-九、未验证项
+十、未验证项
 ------------
 - 真实 Lody 会话中的审批展示、允许/拒绝的实际执行差异、表单回传与取消、双会话归属隔离、
   WS 断开后的收尾：需要在集成候选上用真实 Lody + 真实 Alma 逐项操作，本组只完成可离线复现的逻辑测试。
-- Go 前置代理与纯 Node 两种部署下交接推送与超时的差异：代码依据已核对，未做真机对比；
-  审查提到的 24 小时上限只覆盖 Node 直连路径。
+- 自填字段修复已用本机 Lody 解析器（只调用纯函数、不发消息）验证题数、customFieldKeys 与
+  allowCustomAnswer；真实表单渲染与交互未验。
+- 通道 confirmed 的进程内提升只由真实帧触发，本次没有连接真实通道、没有产生真实审批/提问。
 
-十、接线点（供编排者）
-----------------------
+十一、接线点（供编排者）
+------------------------
 - bin/alma-acp.mjs 把 openNativeTools 传入 createAlmaBackend。
 - BACKEND 把它原样传给 createAlmaSession；TURN 在拿到 threadId 后、发送 generate_response 前调用：
   await openNativeTools({baseUrl, threadId, sessionId, cwd, model, permissionMode, planMode, client, signal, onUpdate})

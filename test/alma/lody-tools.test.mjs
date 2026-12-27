@@ -16,7 +16,7 @@ const {
   parseHandoffFrame,
   parsePermissionOutcome,
 } = handoff;
-const { NATIVE_TOOL_SETS, autoApprovalAllowed, selectNativeToolFields } = nativeTools;
+const { NATIVE_TOOL_SETS, autoApprovalAllowed, channelStateOf, selectNativeToolFields } = nativeTools;
 
 const ALMA_0_4_3076_CATALOG_SNAPSHOT = [
   'Bash',
@@ -90,8 +90,8 @@ function selection(overrides) {
     catalog: ALMA_0_4_3076_CATALOG_SNAPSHOT,
     permissionMode: 'ask',
     planMode: false,
-    approvalsAvailable: true,
-    questionsAvailable: true,
+    approvalsState: 'confirmed',
+    questionsState: 'confirmed',
     canAsk: true,
     canElicit: true,
     ...overrides,
@@ -153,7 +153,7 @@ test('真实目录快照：deny 显式关闭全部原生工具与 MCP', () => {
 });
 
 test('审批通道缺失时降级为只读并如实告知', () => {
-  const result = selectNativeToolFields(selection({ permissionMode: 'ask', approvalsAvailable: false, questionsAvailable: false }));
+  const result = selectNativeToolFields(selection({ permissionMode: 'ask', approvalsState: 'unavailable', questionsState: 'unavailable' }));
   assert.deepEqual(result.fields, { noTools: false, tools: READ_ONLY_TOOLS, enabledMCPServerIds: [] });
   assert.match(result.note, /命令审批通道不可用/);
   assert.match(result.note, /只读/);
@@ -168,7 +168,7 @@ test('缺少 permission 能力只关命令，不影响提问表单', () => {
 });
 
 test('提问通道断开只关提问，不放大也不误伤命令', () => {
-  const result = selectNativeToolFields(selection({ permissionMode: 'ask', questionsAvailable: false }));
+  const result = selectNativeToolFields(selection({ permissionMode: 'ask', questionsState: 'unavailable' }));
   assert.deepEqual(result.fields, { noTools: false, tools: READ_ONLY_AND_COMMAND, enabledMCPServerIds: [] });
   assert.match(result.note, /提问表单通道不可用/);
   assert.ok(result.fields.tools.includes('Bash'));
@@ -179,7 +179,7 @@ test('提问通道断开只关提问，不放大也不误伤命令', () => {
 });
 
 test('auto 在审批通道断开时只关命令，保留不需要审批的写与任务工具', () => {
-  const result = selectNativeToolFields(selection({ permissionMode: 'auto', approvalsAvailable: false }));
+  const result = selectNativeToolFields(selection({ permissionMode: 'auto', approvalsState: 'unavailable' }));
   assert.deepEqual(result.fields, { noTools: false, tools: AUTO_WITHOUT_COMMANDS, enabledMCPServerIds: [] });
   assert.match(result.note, /命令审批通道不可用/);
   assert.ok(!result.fields.tools.includes('Bash'));
@@ -196,7 +196,7 @@ test('工具筛选拒绝非法入参', () => {
   assert.throws(() => selectNativeToolFields(selection({ permissionMode: 'allow_all' })));
   assert.throws(() => selectNativeToolFields({ ...selection({}), catalog: 'Read' }));
   assert.throws(() => selectNativeToolFields(selection({ planMode: 'yes' })));
-  assert.throws(() => selectNativeToolFields(selection({ approvalsAvailable: 'yes' })));
+  assert.throws(() => selectNativeToolFields(selection({ approvalsState: 'connected' })));
   assert.deepEqual(NATIVE_TOOL_SETS.readOnly, READ_ONLY_TOOLS);
   assert.deepEqual(NATIVE_TOOL_SETS.command, COMMAND_TOOLS);
   assert.deepEqual(NATIVE_TOOL_SETS.approvable, ASK_TOOLS);
@@ -415,7 +415,7 @@ test('提问请求映射为表单，选项与自定义字段可回答', () => {
   assert.deepEqual(first.oneOf.map((o) => o.const), ['main', 'dev']);
   const custom = params.requestedSchema.properties.custom_0;
   assert.equal(custom.type, 'string');
-  assert.deepEqual(custom._meta.lody.elicitation, { customAnswerFor: 'question_0' });
+  assert.deepEqual(custom._meta.lody.elicitation, { version: 1, customAnswerFor: 'question_0' });
   assert.equal(params.requestedSchema.properties.question_1.type, 'string');
   assert.deepEqual(params._meta.lody.elicitation.questions, [
     {
@@ -469,4 +469,49 @@ test('提问回执拒绝缺失线程或题目的请求', () => {
   assert.throws(() => buildElicitParams({ requestId: 'r' }));
   assert.throws(() => buildElicitParams({ requestId: 'r', threadId: 't', questions: [] }));
   assert.throws(() => buildQuestionResponse('', { action: 'decline' }, []));
+});
+
+test('通道三态：未连接、已连接未证实、已证实', () => {
+  assert.equal(channelStateOf({ connected: false, frames: false }), 'unavailable');
+  assert.equal(channelStateOf({ connected: false, frames: true }), 'unavailable');
+  assert.equal(channelStateOf({ connected: true, frames: false }), 'unproven');
+  assert.equal(channelStateOf({ connected: true, frames: true }), 'confirmed');
+  assert.throws(() => channelStateOf(null));
+  assert.throws(() => channelStateOf({ connected: 'yes' }));
+});
+
+test('通道已连接但未证实时不开放命令与提问，并如实提示', () => {
+  const result = selectNativeToolFields(selection({ approvalsState: 'unproven', questionsState: 'unproven' }));
+  assert.deepEqual(result.fields, { noTools: false, tools: READ_ONLY_TOOLS, enabledMCPServerIds: [] });
+  assert.match(result.note, /未证实/);
+  assert.match(result.note, /只读/);
+  assert.ok(!result.fields.tools.includes('Bash'));
+  assert.ok(!result.fields.tools.includes('AskUserQuestion'));
+});
+
+test('单题表单不会把自填字段当成第二题', () => {
+  const params = buildElicitParams({
+    requestId: 'user-question-single',
+    threadId: 'thread-1',
+    questions: [{ question: '选哪个分支？', header: '分支', options: [{ label: 'main' }, { label: 'dev' }], multiSelect: false }],
+  });
+  const keys = Object.keys(params.requestedSchema.properties);
+  assert.deepEqual(keys, ['question_0', 'custom_0']);
+  assert.equal(params._meta.lody.elicitation.questions.length, 1);
+  const custom = params.requestedSchema.properties.custom_0;
+  assert.equal(custom._meta.lody.elicitation.version, 1);
+  assert.equal(custom._meta.lody.elicitation.customAnswerFor, 'question_0');
+  assert.equal(custom.type, 'string');
+});
+
+test('失效回执不复活：失败后不能再回执，只在到期时补一次拒绝', () => {
+  let clock = 1000;
+  const state = createHandoffState({ kind: 'approvals', threadId: 'thread-ours', now: () => clock });
+  assert.equal(state.claim({ requestId: 'tool-approval-retry', threadId: 'thread-ours' }), true);
+  assert.deepEqual(state.claimReply('tool-approval-retry'), { ok: true });
+  assert.equal(state.failReply('tool-approval-retry'), true);
+  assert.deepEqual(state.claimReply('tool-approval-retry'), { ok: false, reason: 'duplicate' });
+  clock = 1000 + HANDOFF_TTL_MS.approvals;
+  assert.deepEqual(state.expire(clock), ['tool-approval-retry']);
+  assert.equal(state.failReply('tool-approval-retry'), false);
 });
