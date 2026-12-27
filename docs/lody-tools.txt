@@ -13,7 +13,7 @@ resources/cli/alma 的实际行为为准，不引用未安装的上游版本。�
 接到 Lody 的审批界面，把 Alma 的提问接到 Lody 的表单界面：
 
 - 文件：Read、Glob、Grep（只读）与 Write、Edit（仅 auto 模式）
-- 终端：Bash、BashOutput、KillShell（Bash 命令按 Alma 的风险分析触发审批）
+- 终端：Bash、BashOutput、KillShell（Bash 命令由 Alma 的风险分析决定是否弹审批）
 - 网络：WebSearch、WebFetch
 - 任务：Task、TaskOutput（仅 auto 模式）
 - 提问：AskUserQuestion（走 Lody 表单，可回答、可拒绝、可取消）
@@ -23,24 +23,38 @@ resources/cli/alma 的实际行为为准，不引用未安装的上游版本。�
 
 二、权限模式（配置项 ID：permission_mode）
 -------------------------------------------
-| 值    | 含义                         | 本适配器行为                                             |
-|-------|------------------------------|----------------------------------------------------------|
-| ask   | 默认值，逐次确认             | Bash 审批走 Lody 的 session/request_permission；只放一次性选项 |
-| auto  | 用户为本会话明确选择         | Bash 直接回执 allow_once，仅限本轮、本线程、已归属的请求   |
-| deny  | 明确关闭                     | noTools=true，tools=[]，enabledMCPServerIds=[]            |
+| 值    | 含义                     | 本适配器行为                                                       |
+|-------|--------------------------|--------------------------------------------------------------------|
+| ask   | 默认值                   | Bash 审批按 Alma 风险分析触发，经 Lody 的 permission 请求逐次确认   |
+| auto  | 用户为本会话明确选择     | 仅对本线程、来源为 bash、且命令工具已启用的请求直接回执 allow_once   |
+| deny  | 明确关闭                 | noTools=true，tools=[]，enabledMCPServerIds=[]                      |
 
 要点：
-- 任何模式都不发送 allow_always，不回执 deny_with_reason 以外的永久规则，也不修改 Alma 全局设置。
+- ask 不是“每条命令都问”：只有 Alma 的风险分析判定需要审批的 Bash 命令才走交接；被本地
+  安全判定放行的只读命令静默执行。Alma 对 Read/Glob/Grep/WebSearch/WebFetch 从不询问。
+- 任何模式都不发送 allow_always，不写入永久规则，不修改 Alma 全局设置，也不盲重试授权。
 - auto 只在会话明确选择时生效；缺失或非法值一律按 ask 处理。
-- 计划只读（planMode=true）优先于权限模式：无论 ask/auto/deny，都只启用只读工具集合。
+- auto 的自动放行有来源门槛：请求必须已归属本线程、来源为 bash（本适配器唯一启用的审批型
+  工具），且本轮命令工具确实启用。来源为 acp/ptc 或归属不确定的请求不会被自动放行。
+- deny 优先于计划模式：计划只读只在 ask/auto 下生效，deny 下始终是 noTools。
 
 三、实际启用的工具集合
 ----------------------
 集合按工具键与真实目录取交集，目录里没有的工具不会被启用，也不会补猜：
 
-- readOnly：Read、Glob、Grep、WebSearch、WebFetch
-- approvable（ask 且审批通道可用）：readOnly + Bash、BashOutput、KillShell、AskUserQuestion
-- auto（auto 且审批通道可用）：approvable + Write、Edit、Task、TaskOutput
+- readOnly：Read、Glob、Grep、WebSearch、WebFetch（不需要审批）
+- command：Bash、BashOutput、KillShell（需要审批通道；ask 下还要求宿主提供 permission 能力）
+- write：Write、Edit、Task、TaskOutput（Alma 侧没有审批通道，只在 auto 下启用）
+- askQuestion：AskUserQuestion（需要提问通道与宿主 elicitation 能力）
+
+组合规则：
+- ask：readOnly + command（审批通道可用且宿主支持 permission）+ askQuestion（提问通道可用且宿主支持 elicit）
+- auto：readOnly + write + command（审批通道可用）+ askQuestion（同上）
+- planMode：readOnly
+- deny：无
+
+某个通道不可用时只关闭依赖它的那一组，不会因为提问通道故障而放开命令，也不会因为
+宿主缺少 permission 能力而丢掉提问表单。
 
 刻意排除（55 项里存在但不启用）：Browser* 与 ChromeRelay*（依赖浏览器中继，可能操作真实浏览器）、
 Presentation*/widget*/pieChart/barChart（产物类、作用面未核对）、Skill、SlashCommand（执行用户自定义脚本）、
@@ -68,35 +82,47 @@ ToolSearch（会把未核对的其他工具拉进本轮）。排除项是本轮�
 - {type:"resolved", decision:{requestId, approved, reason, action, denyReason}}
 - 提问同形，request 内含 questions:[{question, header?, options:[{label, description?}], multiSelect}]
 
-上游超时（本适配器据此判定过期，过期后不再接管、不再回执）：审批 120 秒，提问 600 秒。
-上游无人接管时会自动拒绝（审批 no-window / 提问 decline），因此订阅失败不会导致静默放行。
+上游超时：显式传 timeoutMs 时审批上限 120 秒；Bash 的审批调用没有传 timeoutMs，服务端按默认
+24 小时挂起。本适配器不把 24 小时用于延长本地授权：本地回执窗口仍是审批 120 秒、提问 600 秒，
+到期后适配器主动拒绝（见第五节）。
 
-五、归属、去重、过期与中止
---------------------------
+五、归属、截止时间与回执唯一性
+------------------------------
 - 只接管 request.threadId 与本轮 threadId 完全相等的请求；其他线程的请求只忽略，不回执、不转发。
-- 同一 requestId 只解决一次；已解决、已过期、已关闭的请求再次出现时一律忽略。
-- resolved 帧用于清理待处理状态；关闭或中止时释放全部待处理状态与计时器，之后不再回执。
+- 每个请求在接管时记录精确截止时间；到达截止时间的同刻即失去归属，不需要等清扫。
+- 回执前必须通过同一次单次决策（按请求、通道、归属、截止时间校验）：
+  请求已解决、已过期、已关闭、正在回执或不属于本会话时，迟到的允许或回答一律不 POST。
+- 同一 requestId 只允许一次回执；重复回答、重复 show、重复 resolved 都不会产生第二次 POST。
+- 到期时若请求仍归本会话所有且尚未回执，适配器最多发一次拒绝（审批 deny、提问 cancel），
+  同时撤销挂起的客户端请求；对已解决、不可归属或已关闭的请求不补发。
+- 外部 resolved、回合中止、通道关闭都会撤销等待中的客户端请求并清理计时器；之后不再回执。
 - 不主动枚举 /api/handoff/* 的全局队列（GET 会列出其他会话的待处理请求），只消费实时推送。
+- 群发帧是广播：同进程内两个状态若同时收到同一请求，服务端只认第一条回执（另一条收到 409）。
+  本适配器的单进程路径已由单次决策挡住重复回执；跨进程（两个 Lody 会话各自起适配器）由
+  服务端 409 兜底。
 
-六、什么时候降级为只读
-----------------------
-以下任一条件不满足，就不启用需要审批的工具，并如实告知（会话里出现一条 "⚠ Alma 原生工具受限" 提示）：
+六、什么时候降级，以及如何告知
+------------------------------
+降级只影响相关的那一组工具，并在会话里给出一条 "⚠ 原生工具受限" 提示：
 
-- 审批通道订阅失败或连接已关闭；
-- Lody 未协商 permission 能力（ask 模式）；
-- 计划只读模式。
+- 审批订阅未建立或已关闭 → 关闭 command；提问通道正常时仍保留 AskUserQuestion
+- 宿主未协商 permission 能力（ask）→ 关闭 command；不影响提问表单
+- 提问订阅未建立、宿主未协商 elicitation → 关闭 AskUserQuestion；命令工具不受牵连，也不会因此放开
+- 计划只读 → 只留 readOnly
+- 目录为空 → noTools=true，不会假装执行
 
-只读工具不需要审批，因此降级后 Read、Glob、Grep、WebSearch、WebFetch 仍可用。
-如果连只读工具都不在目录里，则 noTools=true，不会假装执行。
+WS 断开时适配器收尾：撤销在途请求、清掉计时器、关闭该通道状态，并提示“本回合不再弹出新的
+审批/提问”。只读工具不受影响；断开不会盲放行，也不会把命令工具换成别的能力。
 
 七、AskUserQuestion 的表单还原
 ------------------------------
 - 每题一个字段：question_0、question_1……；有选项时单选题用 oneOf、多选题用 array/anyOf。
 - 每题额外给一个 custom_N 自由输入字段（_meta.lody.elicitation.customAnswerFor 关联原题），
   用户可以不选选项直接写自己的答案。
+- 表单头 _meta 同时声明 lody.elicitation.version=1 与 questions（question/header/options/
+  multiSelect/allowCustomAnswer），与本机 Lody 的解析器一致。
 - 回执按题序还原成 {selected[], custom?}；accept 时缺题、选项越界、重复选择、单选同时给自定义
   一律视为无效，按 decline 回执（安全一侧）。
-- 表单头 _meta 声明 lody.elicitation.version=1，与本机其他 ACP 适配器一致。
 
 八、已知限制（上游现状）
 ------------------------
@@ -105,15 +131,16 @@ ToolSearch（会把未核对的其他工具拉进本轮）。排除项是本轮�
   由工具集合本身强制，不依赖该字段。本适配器不发送该字段。
 - 交接 WS 由上游按条件开放：ALMA_HEADLESS=1、开发模式的 ALMA_DEV_LOCAL_HANDOFF=1，或 Go 前置
   代理转发（本机安装自带 go/alma-server）。条件不满足时订阅成功也收不到事件，只能由端到端
-  真机操作证明；本组不把"能连上"当成"能收到"。
-- 上游全局策略（security.autoApproveToolRequests、ALMA_HEADLESS 下的 ALMA_TOOL_APPROVAL 等）
+  真机操作证明；本组不把“能连上”当成“能收到”。
+- 上游全局策略（security.autoApproveToolRequests、ALMA_HEADLESS 下的 ALMA_TOOL_APPROVAL、可信工作区等）
   会跳过审批；这些是用户自己的全局设置，本适配器只读不写，也不会去掩盖。
 
 九、未验证项
 ------------
-- 真实 Lody 会话中的审批展示、允许/拒绝的实际执行差异、表单回传与取消、双会话归属隔离：
-  需要在集成候选上用真实 Lody + 真实 Alma 逐项操作，本组只完成可离线复现的逻辑测试。
-- Go 前置代理与纯 Node 两种部署下交接推送的差异：代码依据已核对，未做真机对比。
+- 真实 Lody 会话中的审批展示、允许/拒绝的实际执行差异、表单回传与取消、双会话归属隔离、
+  WS 断开后的收尾：需要在集成候选上用真实 Lody + 真实 Alma 逐项操作，本组只完成可离线复现的逻辑测试。
+- Go 前置代理与纯 Node 两种部署下交接推送与超时的差异：代码依据已核对，未做真机对比；
+  审查提到的 24 小时上限只覆盖 Node 直连路径。
 
 十、接线点（供编排者）
 ----------------------

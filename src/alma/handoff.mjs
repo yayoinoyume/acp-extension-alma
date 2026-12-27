@@ -10,11 +10,12 @@ export const HANDOFF_POST_PATHS = Object.freeze({
   questions: '/api/handoff/user-questions',
 });
 
-const HANDOFF_TTL_MS = { approvals: 120000, questions: 600000 };
+export const HANDOFF_TTL_MS = Object.freeze({ approvals: 120000, questions: 600000 });
+
 const SETTLED_LIMIT = 256;
 const DENY_TEXT = 'The Lody user denied this request';
 const INVALID_TEXT = 'Invalid ACP permission response';
-const QUESTION_LABEL = 'Alma 需要你的回答';
+const QUESTION_MESSAGE = 'Alma 需要你的回答';
 const CUSTOM_LABEL = '其他';
 
 function isPlainObject(value) {
@@ -79,7 +80,8 @@ export function createHandoffState(input) {
   if (typeof input.threadId !== 'string' || !input.threadId) throw almaError('Handoff state requires a threadId', 'ALMA_INVALID_PARAMS');
   const clock = input.now === undefined ? Date.now : input.now;
   if (typeof clock !== 'function') throw almaError('Handoff state now must be a function', 'ALMA_INVALID_PARAMS');
-  const ttl = HANDOFF_TTL_MS[kind];
+  const ttl = input.ttlMs === undefined ? HANDOFF_TTL_MS[kind] : input.ttlMs;
+  if (typeof ttl !== 'number' || !Number.isFinite(ttl) || ttl <= 0) throw almaError('Handoff state ttlMs must be a positive number', 'ALMA_INVALID_PARAMS');
   const pending = new Map();
   const settled = new Map();
   let closed = false;
@@ -102,14 +104,35 @@ export function createHandoffState(input) {
     if (typeof requestThread !== 'string' || !requestThread) return false;
     if (requestThread !== input.threadId) return false;
     if (pending.has(requestId) || settled.has(requestId)) return false;
-    pending.set(requestId, { deadline: clock() + ttl });
+    pending.set(requestId, { deadline: clock() + ttl, responding: false });
     return true;
+  }
+
+  function isOwned(requestId) {
+    if (closed || typeof requestId !== 'string' || !requestId) return false;
+    const entry = pending.get(requestId);
+    if (!entry) return false;
+    return clock() < entry.deadline;
+  }
+
+  function deadlineOf(requestId) {
+    const entry = pending.get(requestId);
+    return entry ? entry.deadline : null;
+  }
+
+  function claimReply(requestId) {
+    if (closed) return { ok: false, reason: 'closed' };
+    const entry = typeof requestId === 'string' ? pending.get(requestId) : undefined;
+    if (!entry) return { ok: false, reason: 'not-owned' };
+    if (entry.responding) return { ok: false, reason: 'duplicate' };
+    if (clock() >= entry.deadline) return { ok: false, reason: 'expired' };
+    entry.responding = true;
+    return { ok: true };
   }
 
   function resolve(requestId) {
     if (typeof requestId !== 'string' || !requestId) return false;
-    const entry = pending.get(requestId);
-    if (!entry) return false;
+    if (!pending.has(requestId)) return false;
     pending.delete(requestId);
     remember(requestId);
     return true;
@@ -117,14 +140,14 @@ export function createHandoffState(input) {
 
   function expire(at) {
     const limit = typeof at === 'number' ? at : clock();
-    let dropped = 0;
+    const expired = [];
     for (const [requestId, entry] of Array.from(pending.entries())) {
-      if (entry.deadline > limit) continue;
+      if (entry.deadline > limit || entry.responding) continue;
       pending.delete(requestId);
       remember(requestId);
-      dropped += 1;
+      expired.push(requestId);
     }
-    return dropped;
+    return expired;
   }
 
   function close() {
@@ -136,10 +159,13 @@ export function createHandoffState(input) {
   return {
     kind,
     claim,
+    claimReply,
     resolve,
     expire,
+    isOwned,
+    deadlineOf,
     close,
-    isOwned: (requestId) => pending.has(requestId),
+    pendingIds: () => Array.from(pending.keys()),
     get pendingCount() {
       return pending.size;
     },
@@ -165,7 +191,7 @@ export function buildApprovalResponse(requestId, outcome) {
   if (kind === 'allow') return { requestId, response: { action: 'allow_once' } };
   if (kind === 'deny') return { requestId, response: { action: 'deny_with_reason', reason: DENY_TEXT } };
   if (kind === 'cancel') return { requestId, response: { action: 'deny' } };
-  const reason = isPlainObject(outcome) ? sanitizeSnippet(outcome.reason, 200) : '';
+  const reason = isPlainObject(outcome) && typeof outcome.reason === 'string' ? sanitizeSnippet(outcome.reason, 200) : '';
   return { requestId, response: { action: 'deny_with_reason', reason: reason || INVALID_TEXT } };
 }
 
@@ -174,10 +200,10 @@ export function buildPermissionRequest(request) {
   if (typeof request.requestId !== 'string' || !request.requestId) throw almaError('Alma approval request needs a requestId', 'ALMA_INVALID_PARAMS');
   const rawSource = typeof request.source === 'string' ? request.source : '';
   const kind = rawSource === 'bash' || rawSource === 'ptc' ? 'execute' : 'other';
-  const title = sanitizeSnippet(request.title, 200) || 'Alma tool request';
+  const title = typeof request.title === 'string' ? sanitizeSnippet(request.title, 200) || 'Alma tool request' : 'Alma tool request';
   const message = typeof request.message === 'string' ? request.message.slice(0, 2000) : '';
-  const confirmLabel = sanitizeSnippet(request.confirmLabel, 60) || 'Allow once';
-  const cancelLabel = sanitizeSnippet(request.cancelLabel, 60) || 'Deny';
+  const confirmLabel = typeof request.confirmLabel === 'string' ? sanitizeSnippet(request.confirmLabel, 60) || 'Allow once' : 'Allow once';
+  const cancelLabel = typeof request.cancelLabel === 'string' ? sanitizeSnippet(request.cancelLabel, 60) || 'Deny' : 'Deny';
   return {
     toolCall: {
       toolCallId: request.requestId,
@@ -208,7 +234,7 @@ function normalizeQuestions(rawQuestions) {
     if (new Set(labels).size !== labels.length) throw almaError('Alma question options must be unique', 'ALMA_INVALID_PARAMS');
     return {
       question: entry.question,
-      header: typeof entry.header === 'string' && entry.header.trim() ? entry.header.trim() : null,
+      header: typeof entry.header === 'string' && entry.header.trim() ? entry.header.trim() : '',
       options: options.map((option, index) => ({
         label: labels[index],
         description: typeof option.description === 'string' && option.description ? option.description : null,
@@ -218,19 +244,32 @@ function normalizeQuestions(rawQuestions) {
   });
 }
 
+function questionMeta(questions) {
+  return questions.map((question) => ({
+    question: question.question,
+    header: question.header,
+    options: question.options.map((option) => ({
+      label: option.label,
+      ...(option.description ? { description: option.description } : {}),
+    })),
+    multiSelect: question.multiSelect,
+    allowCustomAnswer: true,
+  }));
+}
+
 export function buildElicitParams(request) {
   if (!isPlainObject(request)) throw almaError('Alma question request must be an object', 'ALMA_INVALID_PARAMS');
   if (typeof request.requestId !== 'string' || !request.requestId) throw almaError('Alma question request needs a requestId', 'ALMA_INVALID_PARAMS');
   const questions = normalizeQuestions(request.questions);
   const properties = Object.create(null);
-  const fields = questions.map((question, index) => {
+  for (const [index, question] of questions.entries()) {
     const key = 'question_' + index;
     const customKey = 'custom_' + index;
     const title = question.header || '问题 ' + (index + 1);
     const description = question.question;
     if (question.options.length === 0) {
       properties[key] = { title, description, type: 'string' };
-      return { key, customKey: null };
+      continue;
     }
     const choices = question.options.map((option) => ({
       const: option.label,
@@ -246,14 +285,13 @@ export function buildElicitParams(request) {
       description: '也可以直接输入自己的答案。',
       _meta: { lody: { elicitation: { customAnswerFor: key } } },
     };
-    return { key, customKey };
-  });
-  const message = questions.length === 1 ? questions[0].question : QUESTION_LABEL + '（共 ' + questions.length + ' 个问题）';
+  }
+  const message = questions.length === 1 ? questions[0].question : QUESTION_MESSAGE + '（共 ' + questions.length + ' 个问题）';
   return {
     mode: 'form',
     message,
     requestedSchema: { type: 'object', properties },
-    _meta: { lody: { elicitation: { version: 1, autoResolveAfterSeconds: null } } },
+    _meta: { lody: { elicitation: { version: 1, autoResolveAfterSeconds: null, questions: questionMeta(questions) } } },
   };
 }
 
@@ -284,17 +322,18 @@ function buildAnswers(content, questions) {
 
 export function buildQuestionResponse(requestId, raw, rawQuestions) {
   if (typeof requestId !== 'string' || !requestId) throw almaError('Question response requires a requestId', 'ALMA_INVALID_PARAMS');
+  const declined = { requestId, response: { action: 'decline', answers: [] } };
+  if (!isPlainObject(raw)) return declined;
+  if (raw.action === 'decline') return declined;
+  if (raw.action === 'cancel') return { requestId, response: { action: 'cancel', answers: [] } };
+  if (raw.action !== 'accept') return declined;
   let questions;
   try {
     questions = normalizeQuestions(rawQuestions);
   } catch {
-    return { requestId, response: { action: 'decline', answers: [] } };
+    return declined;
   }
-  if (!isPlainObject(raw)) return { requestId, response: { action: 'decline', answers: [] } };
-  if (raw.action === 'decline') return { requestId, response: { action: 'decline', answers: [] } };
-  if (raw.action === 'cancel') return { requestId, response: { action: 'cancel', answers: [] } };
-  if (raw.action !== 'accept') return { requestId, response: { action: 'decline', answers: [] } };
   const answers = buildAnswers(raw.content, questions);
-  if (!answers) return { requestId, response: { action: 'decline', answers: [] } };
+  if (!answers) return declined;
   return { requestId, response: { action: 'accept', answers } };
 }
