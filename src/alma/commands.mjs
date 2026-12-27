@@ -1,14 +1,29 @@
 export const AVAILABLE_COMMANDS = Object.freeze([
-  Object.freeze({ name: 'compact', description: 'Compact this Alma thread context' }),
   Object.freeze({ name: 'status', description: 'Show Alma thread run status' }),
   Object.freeze({
     name: 'goal',
     description: 'Show or control the Alma thread goal',
-    input: Object.freeze({ hint: '<objective> | pause | resume | clear' }),
+    input: Object.freeze({ hint: 'show | pause | resume | clear' }),
   }),
 ]);
 
 const LOCAL_COMMANDS = new Set(['compact', 'status', 'goal']);
+
+function singleTextBlockText(blocks) {
+  if (!Array.isArray(blocks) || blocks.length !== 1) return null;
+  const block = blocks[0];
+  if (!block || typeof block !== 'object' || block.type !== 'text' || typeof block.text !== 'string') return null;
+  return block.text;
+}
+
+export function planLocalCommand(args) {
+  const input = args === undefined || args === null ? {} : args;
+  const source = input.blocks === undefined
+    ? (typeof input.text === 'string' ? input.text : null)
+    : singleTextBlockText(input.blocks);
+  if (source === null) return null;
+  return parseLocalCommand(source);
+}
 const GOAL_CONTROLS = new Set(['pause', 'resume', 'clear']);
 const GOAL_STATUS_NAMES = { active: '进行中', paused: '已暂停', complete: '已完成', blocked: '受阻', limited: '受限' };
 
@@ -45,15 +60,4 @@ export function formatStatus(status) {
   if (activity.goalRunning === true) lines.push('目标回合: 运行中');
   if (typeof status.unanswered === 'boolean') lines.push('待回答: ' + (status.unanswered ? '是' : '否'));
   return lines.join('\n');
-}
-
-export function formatCompact(result) {
-  if (!result || typeof result !== 'object') return '压缩未返回结果。';
-  if (result.code === 'already-compacting' || result.success === false && typeof result.code === 'string') {
-    return '压缩未执行: ' + result.code;
-  }
-  if (result.success !== true) return '压缩未生效。';
-  const count = typeof result.compactedCount === 'number' ? result.compactedCount : 0;
-  const saved = typeof result.savedTokens === 'number' ? result.savedTokens : 0;
-  return '压缩完成: 合并 ' + count + ' 条消息, 节省 ' + saved + ' tokens';
 }

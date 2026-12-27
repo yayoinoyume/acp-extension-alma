@@ -11,7 +11,7 @@ import {
 import { createAlmaSession } from './session.mjs';
 import { orderActiveMessages as getActiveMessages, buildHistoryReplay as buildReplay, buildHistoryResult, buildHistoryResponse } from './history.mjs';
 import { distillTitle, shouldForwardTitleUpdate } from './titles.mjs';
-import { AVAILABLE_COMMANDS, parseLocalCommand, formatGoal, formatStatus, formatCompact } from './commands.mjs';
+import { AVAILABLE_COMMANDS, planLocalCommand, formatGoal, formatStatus } from './commands.mjs';
 
 const RECORD_VERSION = 1;
 const PAGE_SIZE = 50;
@@ -117,13 +117,23 @@ export async function resolveAdditionalDirectories(value, cwd) {
   if (value.length > MAX_ADDITIONAL_DIRECTORIES) {
     throw almaError('additionalDirectories supports at most ' + MAX_ADDITIONAL_DIRECTORIES + ' entries', 'ALMA_INVALID_PARAMS');
   }
-  const resolvedCwd = path.resolve(cwd);
+  let resolvedCwd;
+  try {
+    resolvedCwd = await fsp.realpath(path.resolve(cwd));
+  } catch {
+    throw almaError('additionalDirectories requires a readable session directory', 'ALMA_INVALID_PARAMS');
+  }
   const directories = [];
   for (const entry of value) {
     if (typeof entry !== 'string' || !entry.trim() || !path.isAbsolute(entry.trim())) {
       throw almaError('additionalDirectories entries must be absolute paths', 'ALMA_INVALID_PARAMS');
     }
-    const resolved = path.resolve(entry.trim());
+    let resolved;
+    try {
+      resolved = await fsp.realpath(path.resolve(entry.trim()));
+    } catch {
+      throw almaError('additionalDirectories entry is not readable: ' + entry.trim(), 'ALMA_INVALID_PARAMS');
+    }
     if (!isDescendant(resolvedCwd, resolved) && !workspacePathMatches(resolved, resolvedCwd)) {
       throw almaError('Alma threads share one workspace; directory is outside the session workspace: ' + resolved, 'ALMA_UNSUPPORTED');
     }
@@ -214,6 +224,28 @@ function resolveOpenNativeTools(value) {
   if (value === undefined || value === null) return undefined;
   if (typeof value !== 'function') throw almaError('openNativeTools must be a function', 'ALMA_INVALID_PARAMS');
   return value;
+}
+
+export function planGoalControl(goal, action) {
+  if (action === 'set') {
+    return {
+      allowed: false,
+      code: 'ALMA_UNSUPPORTED',
+      message: 'Alma starts a goal turn with its own thread tools and approvals; this adapter cannot constrain it, so goal set is unavailable',
+    };
+  }
+  if (action !== 'pause' && action !== 'resume') return { allowed: true };
+  if (!goal || typeof goal.objective !== 'string' || !goal.objective) {
+    return { allowed: false, code: 'ALMA_INVALID_PARAMS', message: 'This Alma thread has no goal to ' + action };
+  }
+  if (goal.status !== 'active' && goal.status !== 'paused') {
+    return {
+      allowed: false,
+      code: 'ALMA_UNSUPPORTED',
+      message: 'Only an unfinished goal can be paused or resumed; clear it instead',
+    };
+  }
+  return { allowed: true };
 }
 
 function resolveStateDir(options) {
@@ -493,7 +525,7 @@ function buildConfigOptions(catalog, state, requireExplicitSelection) {
   return options;
 }
 
-function applyInitialConfig(catalog, state, initialConfig, requireExplicitSelection) {
+export function applyInitialConfig(catalog, state, initialConfig, requireExplicitSelection) {
   if (initialConfig === undefined || initialConfig === null) return;
   if (!isPlainObject(initialConfig)) throw almaError('initialConfig must be an object', 'ALMA_INVALID_PARAMS');
   for (const key of Object.keys(initialConfig)) {
@@ -522,14 +554,12 @@ function applyInitialConfig(catalog, state, initialConfig, requireExplicitSelect
     const value = initialConfig.reasoning_effort;
     const option = buildConfigOptions(catalog, state, requireExplicitSelection).find((item) => item.id === 'reasoning_effort');
     if (!option) {
-      if (value === '') {
-        state.reasoningEffort = null;
-        return;
-      }
-      throw almaError('reasoning_effort is not available for the selected model', 'ALMA_INVALID_PARAMS');
+      if (value !== '') throw almaError('reasoning_effort is not available for the selected model', 'ALMA_INVALID_PARAMS');
+      state.reasoningEffort = null;
+    } else {
+      if (!option.options.some((item) => item.value === value)) throw almaError('Invalid reasoning_effort value: ' + value, 'ALMA_INVALID_PARAMS');
+      state.reasoningEffort = value === '' ? null : value;
     }
-    if (!option.options.some((item) => item.value === value)) throw almaError('Invalid reasoning_effort value: ' + value, 'ALMA_INVALID_PARAMS');
-    state.reasoningEffort = value === '' ? null : value;
   }
   if (Object.prototype.hasOwnProperty.call(initialConfig, 'permission_mode')) {
     state.permissionMode = resolvePermissionMode(initialConfig.permission_mode);
@@ -539,7 +569,7 @@ function applyInitialConfig(catalog, state, initialConfig, requireExplicitSelect
   }
 }
 
-function createSelectionState() {
+export function createSelectionState() {
   return { model: null, reasoningEffort: null, verified: true, permissionMode: PERMISSION_MODE_DEFAULT, planMode: false };
 }
 
@@ -739,7 +769,7 @@ function buildCapabilities(hasStateDir, turnSupport) {
         sessionTitle: { version: 1 },
         subagentEvents: { version: 1 },
         goal: { version: 1, actions: ['pause', 'clear'], controlActions: ['pause', 'clear'] },
-        compaction: { version: 1 },
+
         ...(turnSupport.steer ? { steering: { version: 1, transport: 'request', upstreamTurn: 'same', configPolicy: 'active' } } : {}),
         ...(turnSupport.cancelSubagent ? { subagents: { version: 1, lifecycle: true, cancel: true } } : {}),
         ...(hasStateDir ? { forkAtTurn: { version: 1 }, sessionHistory: { version: 1 }, sessionArchive: { version: 1, mode: 'title-marker' } } : {}),
@@ -954,7 +984,11 @@ export function createAlmaBackend(options = {}) {
       return goalSnapshot(payload.goal);
     }
 
-    async function applyGoal(action, objective, goalSignal) {
+    async function applyGoal(action, goalSignal) {
+      if (action === 'set') {
+        const denied = planGoalControl(null, action);
+        throw almaError(denied.message, denied.code);
+      }
       const thread = await currentThread(goalSignal);
       if (action === 'clear') {
         const cleared = await requestJson(
@@ -968,47 +1002,20 @@ export function createAlmaBackend(options = {}) {
         if (!isPlainObject(cleared)) throw almaError('Alma returned an invalid goal response', 'ALMA_BAD_RESPONSE');
         return { goal: null, started: false };
       }
-      if (action === 'pause' || action === 'resume') {
-        const current = await readGoalState(goalSignal);
-        if (!current) throw almaError('This Alma thread has no goal to ' + action, 'ALMA_INVALID_PARAMS');
-        const paused = await requestJson(
-          baseUrl,
-          'PUT',
-          '/api/threads/' + encodeURIComponent(thread.id) + '/goal',
-          { condition: current.objective, paused: action === 'pause' },
-          { timeoutMs: timeouts.requestMs, signal: goalSignal }
-        );
-        checkAbort(goalSignal);
-        if (!isPlainObject(paused)) throw almaError('Alma returned an invalid goal response', 'ALMA_BAD_RESPONSE');
-        return { goal: goalSnapshot(paused.goal), started: false };
-      }
-      assertCanGenerate(state, 'Alma goal set');
-      const body = { condition: objective };
-      if (typeof state.model === 'string' && state.model) body.model = state.model;
-      const created = await requestJson(
+      const current = await readGoalState(goalSignal);
+      const decision = planGoalControl(current, action);
+      if (!decision.allowed) throw almaError(decision.message, decision.code);
+      assertCanGenerate(state, 'Alma goal ' + action);
+      const paused = await requestJson(
         baseUrl,
         'PUT',
         '/api/threads/' + encodeURIComponent(thread.id) + '/goal',
-        body,
+        { condition: current.objective, paused: action === 'pause', model: state.model },
         { timeoutMs: timeouts.requestMs, signal: goalSignal }
       );
       checkAbort(goalSignal);
-      if (!isPlainObject(created)) throw almaError('Alma returned an invalid goal response', 'ALMA_BAD_RESPONSE');
-      return { goal: goalSnapshot(created.goal), started: created.started === true };
-    }
-
-    async function compactThread(compactSignal) {
-      assertCanGenerate(state, 'Alma compaction');
-      const thread = await currentThread(compactSignal);
-      const result = await requestJson(
-        baseUrl,
-        'POST',
-        '/api/threads/' + encodeURIComponent(thread.id) + '/compact',
-        { model: state.model },
-        { timeoutMs: timeouts.requestMs, signal: compactSignal }
-      );
-      checkAbort(compactSignal);
-      return isPlainObject(result) ? result : { success: false };
+      if (!isPlainObject(paused)) throw almaError('Alma returned an invalid goal response', 'ALMA_BAD_RESPONSE');
+      return { goal: goalSnapshot(paused.goal), started: paused.started === true };
     }
 
     async function readRunStatus(statusSignal) {
@@ -1036,24 +1043,24 @@ export function createAlmaBackend(options = {}) {
         return { stopReason: 'end_turn' };
       }
       if (command.name === 'compact') {
-        const compacted = await compactThread(commandSignal);
-        await emit(formatCompact(compacted));
-        if (compacted.success === true) await emit('注意：压缩由 Alma 自己的摘要模型执行，适配器不能绑定该型号。');
-        return { stopReason: 'end_turn' };
+        throw almaError('Alma picks its own summary model for compaction and this adapter cannot bind it, so /compact is unavailable', 'ALMA_UNSUPPORTED');
       }
       if (command.action === 'show') {
         await emit(formatGoal(await readGoalState(commandSignal)));
         return { stopReason: 'end_turn' };
       }
       if (command.action === 'clear') {
-        await applyGoal('clear', null, commandSignal);
+        await applyGoal('clear', commandSignal);
         await emit('目标已清除。');
         return { stopReason: 'end_turn' };
       }
-      const applied = await applyGoal(command.action, command.objective === undefined ? null : command.objective, commandSignal);
+      if (command.action === 'set') {
+        const denied = planGoalControl(null, 'set');
+        throw almaError(denied.message, denied.code);
+      }
+      const applied = await applyGoal(command.action, commandSignal);
       const lines = [formatGoal(applied.goal)];
-      if (command.action === 'set') lines.push(applied.started === true ? 'Alma 已开始执行这一目标。' : 'Alma 没有开始新的回合。');
-      if (applied.started === true) lines.push('注意：该目标回合由 Alma 直接运行，工具与审批沿用 Alma 线程设置，适配器的逐会话权限不参与仲裁。');
+      if (applied.started === true) lines.push('注意：Alma 在暂停位切换时启动了新的目标回合；该回合使用会话已选型号，但工具与审批仍由 Alma 决定。');
       await emit(lines.join('\n'));
       return { stopReason: 'end_turn' };
     }
@@ -1098,6 +1105,8 @@ export function createAlmaBackend(options = {}) {
         if (closed) throw almaError('Alma session is closed', 'ALMA_SESSION_CLOSED');
         if (promptOptions.signal !== undefined) checkAbort(promptOptions.signal);
         const client = resolvePromptClient(promptOptions.client);
+        const command = planLocalCommand({ text: promptOptions.text, blocks: promptOptions.blocks });
+        if (command) return runLocalCommand(command, promptOptions);
         let parts;
         let text;
         let titleText;
@@ -1110,10 +1119,6 @@ export function createAlmaBackend(options = {}) {
           if (typeof promptOptions.text !== 'string') throw almaError('prompt text must be a string', 'ALMA_INVALID_PARAMS');
           text = promptOptions.text;
           titleText = promptOptions.text;
-        }
-        if (parts === undefined) {
-          const command = parseLocalCommand(text);
-          if (command) return runLocalCommand(command, promptOptions);
         }
         const distilledTitle = distillTitle(titleText);
         const onUpdate = promptOptions.onUpdate === undefined
@@ -1220,17 +1225,12 @@ export function createAlmaBackend(options = {}) {
         if (signal !== undefined && (typeof signal !== 'object' || signal === null || typeof signal.aborted !== 'boolean')) {
           throw almaError('goal signal must be an AbortSignal', 'ALMA_INVALID_PARAMS');
         }
-        let objective = null;
         if (action === 'set') {
-          if (typeof args.objective !== 'string' || !args.objective.trim()) {
-            throw almaError('goal set requires a non-empty objective', 'ALMA_INVALID_PARAMS');
-          }
-          objective = args.objective.trim();
-          if (objective.length > 4000) throw almaError('goal objective must be at most 4000 characters', 'ALMA_INVALID_PARAMS');
-        } else if (args.objective !== undefined) {
-          throw almaError('objective is only valid for goal set', 'ALMA_INVALID_PARAMS');
+          const denied = planGoalControl(null, action);
+          throw almaError(denied.message, denied.code);
         }
-        const applied = await applyGoal(action, objective, signal);
+        if (args.objective !== undefined) throw almaError('objective is only valid for goal set', 'ALMA_INVALID_PARAMS');
+        const applied = await applyGoal(action, signal);
         return { goal: applied.goal };
       },
       async setTitle(titleArgs) {

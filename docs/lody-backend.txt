@@ -33,16 +33,19 @@ ACP 协议分发、MCP、回合与原生工具分别由 ACP / TURN / TOOLS 组�
 - backend.openSession({ action, sessionId, cwd, signal, sourceSessionId?, turnId?, initialConfig?,
   additionalDirectories?, systemPrompt? })
   initialConfig 允许 model、reasoning_effort（字符串）、permission_mode（ask|auto|deny）、plan_mode（布尔）。
-  additionalDirectories：绝对路径数组，最多 16 项，去重，必须是真实目录；只接受会话 cwd 之下或同一仓库根，
-  其余以 ALMA_UNSUPPORTED 明确拒绝，绝不当成第二个可访问根。
+  additionalDirectories：绝对路径数组，最多 16 项，去重，必须是真实目录；cwd 与每个条目都先做 realpath，
+  再按真实路径判定“cwd 之下或同一仓库根”，符号链接指向外部目录一律以 ALMA_UNSUPPORTED 拒绝，
+  绝不当成第二个可访问根（cwd 自身不可解析时报 ALMA_INVALID_PARAMS）。
   systemPrompt：Alma 线程接口没有逐会话系统提示通道，非空值以 ALMA_UNSUPPORTED 明确拒绝（列入上游限制）。
 - session.configOptions：model、按模型能力出现的 reasoning_effort，以及 permission_mode（category=_permission，
   选项 Ask/Auto/Deny，默认 Ask）。plan_mode 不下发，因为无法核实只读机制。
 - session.setConfigOption({ configId, value, signal })：permission_mode 只接受字符串值；plan_mode 只做类型校验，
   任何布尔值都以 ALMA_UNSUPPORTED 说明不可控。其它未知 configId 仍报错。
-- session.availableCommands：ACP AvailableCommand 数组，当前为 compact、status、goal（含 input.hint）。
-- session.prompt({…, client?})：整条文本恰好是本组声明的斜线命令时，在本地真实执行并把结果作为
-  agent_message_chunk 返回；其它任何斜线命令原文照旧交给模型，不吞未知命令。带 blocks 的 prompt 一律按普通输入处理。
+- session.availableCommands：ACP AvailableCommand 数组，当前为 status、goal（含 input.hint）；/compact 不宣告（见第四节）。
+- session.prompt({…, client?})：命令判定只看“授权来源”——无 blocks 时看 text，有 blocks 时只接受恰好一个
+  合法 text 块并用其文本判定；多块、附件、资源块一律不识别为命令，同时传 text 与 blocks 时 text 不能偷换指令
+  （块是 hello、text 是 /compact 时不会执行命令）。命中声明的命令即进入本地处理并把结果作为 agent_message_chunk
+  返回；已识别但不可用或参数错误时抛明确错误，绝不退成模型提示。未知斜线命令、一般消息原文照旧交给模型。
   client 只在 ACP 注入时接收：必须是对象、键只允许 requestPermission（必填函数）与 elicit（可选函数），
   校验通过后原样转交内部 prompt，后端不包装、不替代、不新增 RPC。
 - session.steer({ steerId, blocks, signal })：复用块转换成 parts 后转 internalSession.steer，
@@ -57,12 +60,16 @@ ACP 协议分发、MCP、回合与原生工具分别由 ACP / TURN / TOOLS 组�
   { sessionId, threadId, title?, updates, messageCount }，updates 与 load 的重放完全同形；
   title 只在线程标题是非空字符串时出现，否则整个键省略（绝不发 null，ACP 只接受字符串或省略）；
   已打开的会话、非本端点、非本工作区或缺失记录一律拒绝（ALMA_NOT_FOUND / ALMA_INVALID_PARAMS）。
-- session.goal({ action, objective?, signal })：action=set|pause|resume|clear，返回 { goal: 快照|null }。
-  set 必须给非空 objective（≤4000 字符），其它动作不接受 objective。
+- session.goal({ action, objective?, signal })：action=set|pause|resume|clear。
+  set 一律以 ALMA_UNSUPPORTED 拒绝（会启动 Alma 侧目标回合，工具与审批不经过本适配器的 permission_mode）。
+  pause/resume 先只读当前目标并做纯判定：目标缺失（ALMA_INVALID_PARAMS）或已完成/非未完成状态
+  （ALMA_UNSUPPORTED）都在任何写请求之前拒绝；通过后还要过生成门禁（deny、无型号、未核实型号均拒绝），
+  写入体显式带会话已核实 model，并按 Alma 真实响应返回 started（可能因读取与写入之间的状态变化而起回合，
+  出现这种竞态会如实报告，不假定 started:false）。其它动作不接受 objective。
 - backend.agentCapabilities._meta.lody：usage、sessionTitle、subagentEvents、
-  goal{version:1,actions:[pause,clear],controlActions:[pause,clear]}（不列 promptActions，也不把 set/resume 当作已支持按钮）、
-  compaction{version:1}，
+  goal{version:1,actions:[pause,clear],controlActions:[pause,clear]}（不列 promptActions，也不把 set/resume 当作已支持按钮），
   持久化开启时再加 forkAtTurn、sessionHistory、sessionArchive(mode=title-marker)。
+  不宣告 compaction：本版本无法证明摘要模型与会话已核实模型一致（见第四节）。
 - 会话级 getTurnOptions() 返回 { model, reasoningEffort, verified, permissionMode, planMode, additionalDirectories }。
 - backend.lodySupport = { permissionMode: true, planMode: false, client: true, extensions: [...] }；
   extensions 不是 _meta.lody 的键清单，而是“本轮新接线功能”的子集，只允许 steering、tasks、subagents、
@@ -78,19 +85,19 @@ ACP 协议分发、MCP、回合与原生工具分别由 ACP / TURN / TOOLS 组�
 
 四、命令语义（真实执行，不做样子）
 ----------------------------------
-- /compact：POST /api/threads/:id/compact，带会话已核实 model，输出
-  “压缩完成: 合并 N 条消息, 节省 M tokens”；Alma 返回 success=false 时输出具体 code，不谎报成功。
-  生成门禁：permission_mode=deny、没有选定型号、型号未在 /api/models 核实，三者任一都以明确错误拒绝，
-  不静默触发。POST 的 model 只影响 Alma 的窗口计算，**不保证摘要模型**：Alma 的 compactThread 先用它自己的
-  summaryModel（全局设置），没有才回退线程 model。因此成功后额外输出一行“压缩由 Alma 自己的摘要模型执行，
-  适配器不能绑定该型号”，并在文档与回执把它列为上游限制；不通过改全局设置来“解决”。
+- /compact：**不可用**。Alma 的 compactThread 先取自己的 summaryModel（全局设置），没有再回退线程 model，
+  POST 正文里的 model 只进窗口计算、选不到摘要型号；本版本没有能证明“实际摘要模型与会话已核实模型一致”的正规机制。
+  因此 /compact 在进入任何网络写之前就以 ALMA_UNSUPPORTED 拒绝（不触发摘要、不改设置、不换用别的模型），
+  它也不再出现在 availableCommands 与 _meta.lody 能力里；Lody 因此不会自动发 /compact。
+  替代：在 Alma 自己的界面里压缩，那里由用户直接看到它用的摘要模型。这是上游限制，需上游提供可绑定的摘要模型入口。
 - /status：GET /api/threads/:id/run-status，输出标题、是否生成中、排队插话、后台任务/命令、目标回合。
-- /goal：无参数显示当前目标；pause/resume 只切换暂停位；clear 删除目标。
-  能力声明只有 actions/controlActions = [pause, clear]，不列 promptActions，也不把 set/resume 宣称成按钮：
-  set/resume 会启动或继续 Alma 的 goal 回合，适配器无法按本会话权限仲裁它实际使用的工具与审批。
-  用户仍可显式输入 /goal <目标文本>：只有 deny / 无型号 / 未核实型号的门禁通过时才真正创建；
-  创建成功会额外输出“该目标回合由 Alma 直接运行，工具与审批沿用 Alma 线程设置，适配器的逐会话权限不参与仲裁”。
-  不通过改全局设置来“保证”这些行为。
+- /goal：无参数显示当前目标；clear 删除目标；pause/resume 只在目标仍“未完成”时切换暂停位。
+  能力声明只有 actions/controlActions = [pause, clear]，不列 promptActions，也不把 set/resume 宣称成按钮。
+  /goal <目标文本>（set）一律以 ALMA_UNSUPPORTED 拒绝：它会启动 Alma 侧目标回合，工具与审批不经过本适配器的
+  permission_mode，适配器无法约束，不能把事后提示当授权；替代是在 Alma 自己的界面里设目标。
+  pause/resume 的三道前置：目标缺失或已完成 → 写之前拒绝；deny / 无型号 / 未核实型号 → 写之前拒绝；
+  写入体显式带已核实 model，并按响应里的 started 如实报告（读取与写入之间目标若被 Alma 判为完成，
+  可能落进 Alma 的 startGoalTurn，这种情况会明确提示，不假定只是切换暂停位）。
 - 命令执行前没有线程（还没发过消息）时明确报错，不会为了命令去建线程或调用模型。
 
 五、标题规则
@@ -113,7 +120,8 @@ ACP 协议分发、MCP、回合与原生工具分别由 ACP / TURN / TOOLS 组�
 六、跨组接线点（本组已完成的部分之外）
 ----------------------------------------
 - ACP：backendLodyCapabilities 目前白名单只认 promptSuggestions/subagentEvents/usage/sessionTitle/
-  forkAtTurn/sessionActivity/sessionArchive/rateLimits，需要加入 goal、compaction、sessionHistory 才会下发给宿主。
+  forkAtTurn/sessionActivity/sessionArchive/rateLimits，需要加入 goal、sessionHistory 才会下发给宿主
+  （compaction 不再实现，故也不要加入）。
   ACP 还需：session/new 结果与 available_commands_update 合并 session.availableCommands（保留原 /tools、/tool）；
   把 _lody/session/history/read 分发到 backend.readHistory 并逐条发送 session/update、最后返回 {}；
   把 _lody/session/goal 分发到 session.goal；把 session_info_update 从 prompt 的 onUpdate 透出。
@@ -139,8 +147,11 @@ permission_mode 与 goal 快照映射；不启动假服务、不建线程、不�
 - permission_mode 的 ask/auto 需要 TOOLS 组的 openNativeTools 钩子承接；本分支未接线时 Alma 原生工具
   仍是 noTools:true，deny 天然成立，ask/auto 的差别不会体现。
 - 逐会话工具审批在 Alma 只有全局 security.autoApproveToolRequests，本组不碰全局设置，也不假装改过它。
-- session/goal 的 set 会让 Alma 用线程型号启动一个 goal 回合（用户显式命令触发、非辅助生成）；
-  本轮建造未在真机执行任何目标或压缩动作，命令的真实闭环留待第二段真机验收。
+- /goal set 与 /compact 一律不执行：前者会启动不经过本适配器权限的 Alma 目标回合，后者无法绑定摘要模型；
+  两者都只给明确错误与替代（在 Alma 自己界面里操作），并列为上游限制。pause/resume 仍可能因读取与写入之间的
+  状态变化落进 Alma 的 startGoalTurn；写入体已显式带会话已核实 model，响应 started=true 会如实提示。
+- additionalDirectories 现在按 realpath 判定，但仍只做校验与透传（Alma 线程是单工作区），
+  不把目录字符串当作已授予的访问权。
 - additionalDirectories 只做校验与透传，Alma 线程仍是单工作区；不会因为传了目录就扩大模型可访问范围。
 - 额外目录与 systemPrompt 的宿主侧真实传参形态、goal/compact/history 在真实 Lody 界面的可见结果，均未真机验证。
 - steering / subagents 本分支不宣告：当前相邻工厂 createAlmaSession 还没有这两个方法，能力探针因此返回 false。

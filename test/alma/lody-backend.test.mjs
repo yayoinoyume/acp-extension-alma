@@ -1,10 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, readFile, rm, rmdir, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, realpath, rm, rmdir, symlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import * as backendModule from '../../src/alma/backend.mjs';
 import {
   assertCanGenerate,
   createAlmaBackend,
@@ -19,7 +20,8 @@ import { buildHistoryResult } from '../../src/alma/history.mjs';
 import * as historyModule from '../../src/alma/history.mjs';
 import { createAlmaSession } from '../../src/alma/session.mjs';
 import { distillTitle, shouldForwardTitleUpdate, stripHostWrappers } from '../../src/alma/titles.mjs';
-import { AVAILABLE_COMMANDS, formatCompact, formatGoal, formatStatus, parseLocalCommand } from '../../src/alma/commands.mjs';
+import * as commandsModule from '../../src/alma/commands.mjs';
+import { AVAILABLE_COMMANDS, formatGoal, formatStatus, parseLocalCommand } from '../../src/alma/commands.mjs';
 
 const ENDPOINT = 'http://127.0.0.1:23001';
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -27,12 +29,13 @@ const WORK_ROOT = path.join(REPO_ROOT, '.work', 'lody-backend');
 
 async function workspace(t, label) {
   const root = path.join(WORK_ROOT, label + '-' + randomUUID().slice(0, 8));
-  const created = { files: [], dirs: [] };
+  const created = { files: [], dirs: [], links: [] };
   await mkdir(WORK_ROOT, { recursive: true });
   await mkdir(root);
   created.dirs.push(root);
   t.after(async () => {
     for (const file of created.files) await rm(file, { force: true });
+    for (const link of created.links) await rm(link, { force: true });
     for (const dir of created.dirs.slice().reverse()) await rmdir(dir).catch(() => {});
     await rmdir(WORK_ROOT).catch(() => {});
     await rmdir(path.join(REPO_ROOT, '.work')).catch(() => {});
@@ -119,16 +122,13 @@ test('local command routing keeps unknown slash commands for the model', () => {
   assert.equal(parseLocalCommand('/tool echo {}'), null);
   assert.equal(parseLocalCommand('普通消息'), null);
   assert.equal(parseLocalCommand(undefined), null);
-  assert.deepEqual(AVAILABLE_COMMANDS.map((command) => command.name), ['compact', 'status', 'goal']);
+  assert.deepEqual(AVAILABLE_COMMANDS.map((command) => command.name), ['status', 'goal']);
   for (const command of AVAILABLE_COMMANDS) assert.equal(typeof command.description, 'string');
 });
 
 test('command output is readable and reports real results', () => {
   assert.equal(formatGoal(null), '当前线程没有目标。');
   assert.equal(formatGoal({ objective: '过验收', status: 'active' }), '目标: 过验收' + '\n' + '状态: 进行中');
-  assert.equal(formatCompact({ success: true, compactedCount: 3, savedTokens: 120 }), '压缩完成: 合并 3 条消息, 节省 120 tokens');
-  assert.equal(formatCompact({ success: false, code: 'already-compacting' }), '压缩未执行: already-compacting');
-  assert.equal(formatCompact(null), '压缩未返回结果。');
   const status = formatStatus({ title: '线程 A', activity: { generating: true, queuedSteers: 1, backgroundTasks: 2 } });
   assert.ok(status.includes('线程: 线程 A'));
   assert.ok(status.includes('生成中: 是'));
@@ -199,7 +199,7 @@ test('capabilities and lodySupport advertise only wired features', async (t) => 
   const lody = backend.agentCapabilities._meta.lody;
   assert.deepEqual(lody.goal, { version: 1, actions: ['pause', 'clear'], controlActions: ['pause', 'clear'] });
   assert.equal(Object.hasOwn(lody.goal, 'promptActions'), false);
-  assert.deepEqual(lody.compaction, { version: 1 });
+  assert.equal(lody.compaction, undefined);
   assert.deepEqual(lody.sessionHistory, { version: 1 });
   assert.deepEqual(lody.sessionArchive, { version: 1, mode: 'title-marker' });
   assert.equal(lody.usage.version, 1);
@@ -298,6 +298,77 @@ test('history response omits an unknown title instead of sending null', () => {
     assert.equal(Object.hasOwn(response, 'sessionId'), true);
   }
 });
+
+test('declared commands enter through validated content blocks only', () => {
+  assert.deepEqual(commandsModule.planLocalCommand({ text: '/status' }), { name: 'status', args: '' });
+  assert.deepEqual(commandsModule.planLocalCommand({ text: '/goal' }), { name: 'goal', action: 'show' });
+  assert.deepEqual(commandsModule.planLocalCommand({ blocks: [{ type: 'text', text: '/compact' }] }), { name: 'compact', args: '' });
+  assert.deepEqual(commandsModule.planLocalCommand({ blocks: [{ type: 'text', text: '/compact' }], text: '普通消息' }), { name: 'compact', args: '' });
+  assert.equal(commandsModule.planLocalCommand({ blocks: [{ type: 'text', text: '普通消息' }], text: '/compact' }), null);
+  assert.equal(commandsModule.planLocalCommand({ blocks: [{ type: 'text', text: '/status' }, { type: 'text', text: '/goal' }] }), null);
+  assert.equal(commandsModule.planLocalCommand({ blocks: [{ type: 'text', text: '/status' }, { type: 'image', mimeType: 'image/png', data: 'AA==' }] }), null);
+  assert.equal(commandsModule.planLocalCommand({ blocks: [{ type: 'resource', resource: { uri: 'file:///x', text: '/status' } }] }), null);
+  assert.equal(commandsModule.planLocalCommand({ blocks: [{ type: 'text', text: '[resource_link name="/status"]' }], text: '/status' }), null);
+  assert.equal(commandsModule.planLocalCommand({ blocks: [] }), null);
+  assert.equal(commandsModule.planLocalCommand({ text: '/unknown-command' }), null);
+  assert.equal(commandsModule.planLocalCommand({ text: '普通消息' }), null);
+  assert.equal(commandsModule.planLocalCommand({}), null);
+});
+
+test('goal controls refuse missing and finished goals before any write', () => {
+  const missing = backendModule.planGoalControl(null, 'pause');
+  assert.equal(missing.allowed, false);
+  assert.equal(missing.code, 'ALMA_INVALID_PARAMS');
+  const finished = backendModule.planGoalControl({ objective: '已达成', status: 'complete' }, 'pause');
+  assert.equal(finished.allowed, false);
+  assert.equal(finished.code, 'ALMA_UNSUPPORTED');
+  assert.equal(backendModule.planGoalControl({ objective: '已达成', status: 'complete' }, 'resume').allowed, false);
+  assert.equal(backendModule.planGoalControl({ objective: 'x', status: 'paused' }, 'pause').allowed, true);
+  assert.equal(backendModule.planGoalControl({ objective: 'x', status: 'paused' }, 'resume').allowed, true);
+  assert.equal(backendModule.planGoalControl({ objective: 'x', status: 'active' }, 'pause').allowed, true);
+  assert.equal(backendModule.planGoalControl({ objective: 'x', status: 'active' }, 'resume').allowed, true);
+  const set = backendModule.planGoalControl({ objective: 'x', status: 'active' }, 'set');
+  assert.equal(set.allowed, false);
+  assert.equal(set.code, 'ALMA_UNSUPPORTED');
+  assert.equal(backendModule.planGoalControl(null, 'set').allowed, false);
+});
+
+test('compaction stays unavailable while the summary model cannot be bound', () => {
+  assert.equal(commandsModule.planLocalCommand({ blocks: [{ type: 'text', text: '/compact' }] }).name, 'compact');
+  assert.equal(AVAILABLE_COMMANDS.some((command) => command.name === 'compact'), false);
+  const backend = createAlmaBackend({});
+  assert.equal(backend.agentCapabilities._meta.lody.compaction, undefined);
+  assert.equal(backend.lodySupport.extensions.includes('compaction'), false);
+});
+
+test('permission mode survives an unavailable empty reasoning effort', () => {
+  const denied = backendModule.createSelectionState();
+  backendModule.applyInitialConfig(null, denied, { reasoning_effort: '', permission_mode: 'deny' }, false);
+  assert.equal(denied.permissionMode, 'deny');
+  assert.equal(denied.reasoningEffort, null);
+  const automatic = backendModule.createSelectionState();
+  backendModule.applyInitialConfig(null, automatic, { reasoning_effort: '', permission_mode: 'auto' }, false);
+  assert.equal(automatic.permissionMode, 'auto');
+  const plain = backendModule.createSelectionState();
+  backendModule.applyInitialConfig(null, plain, { permission_mode: 'ask' }, false);
+  assert.equal(plain.permissionMode, 'ask');
+});
+
+test('additional directories resolve symlinks before the workspace check', async (t) => {
+  const ws = await workspace(t, 'realpath');
+  const outside = await workspace(t, 'realpath-outside');
+  const inside = await makeDir(ws, 'inside');
+  const link = path.join(ws.root, 'escape');
+  await symlink(outside.root, link);
+  const linked = path.join(ws.root, 'inside-link');
+  await symlink(inside, linked);
+  ws.created.links.push(link);
+  ws.created.links.push(linked);
+  await assert.rejects(() => resolveAdditionalDirectories([link], ws.root), (err) => err.code === 'ALMA_UNSUPPORTED');
+  const expected = await realpath(inside);
+  assert.deepEqual(await resolveAdditionalDirectories([inside], ws.root), [expected]);
+  assert.deepEqual(await resolveAdditionalDirectories([linked], ws.root), [expected]);
+});
 test('history read rejects sessions this backend does not own', async (t) => {
   const ws = await workspace(t, 'history');
   const stateDir = path.join(ws.root, 'state');
@@ -357,9 +428,14 @@ test('additional directories must be real and inside the session workspace', asy
     () => resolveAdditionalDirectories(new Array(17).fill(inside), ws.root),
     (err) => err.code === 'ALMA_INVALID_PARAMS'
   );
+  const outside = await workspace(t, 'dirs-outside');
   await assert.rejects(
-    () => resolveAdditionalDirectories([inside], ws.root + '/nested'),
+    () => resolveAdditionalDirectories([outside.root], ws.root),
     (err) => err.code === 'ALMA_UNSUPPORTED'
+  );
+  await assert.rejects(
+    () => resolveAdditionalDirectories([inside], path.join(ws.root, 'missing')),
+    (err) => err.code === 'ALMA_INVALID_PARAMS'
   );
 });
 
