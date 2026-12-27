@@ -22,6 +22,9 @@ import {
   normalizeHistoryResult,
   createSteerRegistry,
   parseGoalControlMeta,
+  createSessionOpGate,
+  buildOpenInitialConfig,
+  sanitizeSteerApplied,
 } from "./extensions.mjs";
 
 const PROTOCOL_VERSION = 1;
@@ -340,6 +343,7 @@ function backendErrorOf(err) {
   if (err && err.code === "ALMA_INVALID_ARGUMENT") return new RpcError(ERROR_CODES.invalidParams, safeErrorMessage(err, "Invalid params"));
   if (err && err.code === "invalid_params") return new RpcError(ERROR_CODES.invalidParams, safeErrorMessage(err, "Invalid params"));
   if (err && err.code === "invalid_result") return new RpcError(ERROR_CODES.internal, safeErrorMessage(err, "Invalid result"));
+  if (err && err.code === "session_conflict") return new RpcError(ERROR_CODES.invalidRequest, safeErrorMessage(err, "Session is busy"));
   if (err && err.code === "cancelled") return new RpcError(ERROR_CODES.cancelled, "Request cancelled");
   return err;
 }
@@ -378,8 +382,7 @@ export function serveAcp(options) {
   const pendingClientRequests = new Map();
   const pendingServerRequests = new Map();
   const pendingOps = new Map();
-  const pendingOpens = new Map();
-  const historyReads = new Set();
+  const sessionOps = createSessionOpGate();
   const inFlightRequests = new Map();
   let clientCapabilities = readClientCapabilities(undefined);
   let negotiated = null;
@@ -890,10 +893,15 @@ export function serveAcp(options) {
     }
     if (typeof backend.readHistory !== "function") throw new RpcError(ERROR_CODES.methodNotFound, "Method not found: " + LODY_EXTENSION_METHODS.historyRead);
     const sessionId = parsed.sessionId;
-    if (sessions.has(sessionId) || pendingOpens.has(sessionId) || historyReads.has(sessionId)) {
-      throw new RpcError(ERROR_CODES.invalidParams, "history reader cannot replay an activated session");
+    if (sessions.has(sessionId)) {
+      throw new RpcError(ERROR_CODES.invalidRequest, "history reader cannot replay an activated session");
     }
-    historyReads.add(sessionId);
+    let readToken;
+    try {
+      readToken = sessionOps.beginHistory(sessionId);
+    } catch (err) {
+      throw backendErrorOf(err);
+    }
     const filter = createUpdateFilter({ clientCapabilities });
     try {
       let result;
@@ -921,7 +929,7 @@ export function serveAcp(options) {
       }
       return {};
     } finally {
-      historyReads.delete(sessionId);
+      sessionOps.end(readToken);
     }
   }
 
@@ -933,7 +941,7 @@ export function serveAcp(options) {
       throw backendErrorOf(err);
     }
     const goal = negotiated && negotiated.lody ? negotiated.lody.goal : null;
-    if (!isPlainObject(goal) || !Array.isArray(goal.actions) || !goal.actions.includes(parsed.action)) {
+    if (!isPlainObject(goal) || !Array.isArray(goal.controlActions) || !goal.controlActions.includes(parsed.action)) {
       throw new RpcError(ERROR_CODES.methodNotFound, "Method not found: " + LODY_EXTENSION_METHODS.goal);
     }
     const session = sessionRecordFor(parsed.sessionId);
@@ -1294,9 +1302,9 @@ export function serveAcp(options) {
     if (!negotiated || !negotiated.lody || !negotiated.lody[capability]) return Promise.resolve();
     let sanitized;
     if (method === LODY_EXTENSION_METHODS.steerApplied) {
-      if (typeof params.steerId !== "string" || !params.steerId || params.steerId.length > 512) return Promise.resolve();
-      if (!session.steers || !session.steers.takeApplied(params.steerId)) return Promise.resolve();
-      sanitized = { sessionId: session.id, steerId: params.steerId };
+      const applied = sanitizeSteerApplied(params, session.id, session.steers);
+      if (!applied) return Promise.resolve();
+      sanitized = applied;
     } else if (method === "_lody/session/prompt_suggestion") {
       const result = params.result;
       if (!isPlainObject(result)) return Promise.resolve();
@@ -1414,22 +1422,35 @@ export function serveAcp(options) {
     } catch (err) {
       throw new RpcError(ERROR_CODES.invalidParams, safeErrorMessage(err, "Invalid params: _meta.lody.sessionConfig"));
     }
+    let openInitialConfig;
+    try {
+      openInitialConfig = buildOpenInitialConfig(initialConfig, lodySupport);
+    } catch (err) {
+      throw backendErrorOf(err);
+    }
     const requestedTurnId = action === "fork" ? normalizeLodyForkAtTurn(lodyMeta.forkAtTurn) : null;
     const turnId = requestedTurnId && negotiated.lody && negotiated.lody.forkAtTurn ? requestedTurnId : null;
     if (closing || inputEnded) throw new RpcError(ERROR_CODES.cancelled, "Server is closing");
     if (action === "load" || action === "resume") {
       if (sessions.has(params.sessionId)) throw new RpcError(ERROR_CODES.invalidRequest, "Session is already active");
-      if (pendingOpens.has(params.sessionId)) throw new RpcError(ERROR_CODES.invalidRequest, "Session is already being opened");
+      if (sessionOps.isOpening(params.sessionId)) throw new RpcError(ERROR_CODES.invalidRequest, "Session is already being opened");
+      if (sessionOps.isReading(params.sessionId)) throw new RpcError(ERROR_CODES.invalidRequest, "Session is being read");
     }
     const sessionId = action === "new" || action === "fork" ? randomUUID() : params.sessionId;
-    const openToken = {};
     const tracksPendingOpen = action === "load" || action === "resume";
-    if (tracksPendingOpen) pendingOpens.set(params.sessionId, openToken);
+    let openToken = null;
+    if (tracksPendingOpen) {
+      try {
+        openToken = sessionOps.beginOpen(params.sessionId);
+      } catch (err) {
+        throw backendErrorOf(err);
+      }
+    }
     const abort = new AbortController();
     const creation = { abort, closed: false, cancelled: false, mcp: null, connectPromise: null, resourceClose: null, record: null };
     pendingCreations.add(creation);
     const releasePendingOpen = () => {
-      if (tracksPendingOpen && pendingOpens.get(params.sessionId) === openToken) pendingOpens.delete(params.sessionId);
+      sessionOps.end(openToken);
     };
     const discardRecord = (record) => {
       if (!record) return Promise.resolve();
@@ -1468,14 +1489,6 @@ export function serveAcp(options) {
         await closeCreationResources(creation);
         throw new RpcError(ERROR_CODES.cancelled, creation.cancelled ? "Request cancelled" : "Server is closing");
       }
-      if (initialConfig.plan_mode !== undefined && !lodySupport.planMode) {
-        throw new RpcError(ERROR_CODES.invalidParams, "Unsupported session parameter: plan_mode");
-      }
-      const openInitialConfig = {};
-      if (initialConfig.model !== undefined) openInitialConfig.model = initialConfig.model;
-      if (initialConfig.reasoning_effort !== undefined) openInitialConfig.reasoning_effort = initialConfig.reasoning_effort;
-      if (lodySupport.permissionMode) openInitialConfig.permission_mode = initialConfig.permission_mode || "ask";
-      if (lodySupport.planMode && initialConfig.plan_mode !== undefined) openInitialConfig.plan_mode = initialConfig.plan_mode;
       const openArgs = { action, sessionId, cwd: params.cwd, signal: abort.signal };
       if (Object.keys(openInitialConfig).length > 0) openArgs.initialConfig = openInitialConfig;
       if (additionalDirectories !== null && additionalDirectories.length > 0) openArgs.additionalDirectories = [...additionalDirectories];

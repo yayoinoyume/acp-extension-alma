@@ -49,24 +49,25 @@ _lody/subagents/cancel
 _lody/session/history/read
   请求: { sessionId }
   响应: {}
-  行为: 不要求会话在本连接打开。以下情况拒绝（-32602）：
-  会话已激活、正在打开、或同一 sessionId 正在被并发读取。
+  行为: 不要求会话在本连接打开。以下情况明确拒绝：
+  会话已激活（-32600）、正在打开或同一 sessionId 正在被并发读取（-32600）。
   调用 backend.readHistory({sessionId,signal})，只接受归属同一 sessionId 的返回：
   { sessionId, threadId, title, updates, messageCount }，其中 updates 为原始 ACP
-  update 数组。先整体校验（任何非法条目都会在发送前失败），再按原顺序经
+  update 数组。先校验结构（非对象或缺 sessionUpdate 字符串则整体失败），再按原顺序经
   createUpdateFilter 过滤后逐条发送 session/update，通知只带本次请求的 sessionId，
   完成后返回 {}。取消时停止后续回放并在 finally 释放读取锁；后端 notFound 映射 -32002。
 
 _lody/session/goal
   请求: { sessionId, action: "pause" | "clear" }（set/resume 走 promptActions）
   响应: { goal: null | { objective, status, tokenBudget?, tokensUsed?, ... } }
-  要求: 仅接受已宣告的动作；session.goal({action,objective,signal}) 存在。
+  要求: 仅接受已宣告的 controlActions（pause/clear）；session.goal({action,objective,signal}) 存在。
   执行后向宿主发送 session_info_update._meta.lody.goal = 目标快照（清除为 null），
   宿主据此更新目标状态。快照按本机 schema 过滤未知字段，非法响应映射 -32603。
 
   目标 set/resume（prompt 通道）：session/prompt._meta.lody.goalControl =
   { version: 1, action: "set"|"resume", objective? }，ACP 校验后直接调用
-  session.goal，不把该请求当普通对话，不触发任何模型生成；随后发送同样的目标快照更新。
+  session.goal，不把该请求交给普通 prompt 或普通对话；是否启动目标回合由 BACKEND 负责，
+  模型、权限与型号约束也由 BACKEND 保证。随后发送同样的目标快照更新。
 
 三、通知过滤
 ------------
@@ -75,6 +76,10 @@ _lody/session/goal
   payload 被裁剪为 {sessionId, steerId}。
 - 其余通知（prompt_suggestion、subagents/event、usage_update、activity_update、
   rate_limits/update）沿用原有校验；会话不匹配或未协商一律丢弃。
+- session_info_update 的 _meta.lody.goal 经 normalizeGoalSnapshot 统一校验后保留：
+  缺失表示不携带；显式 null 表示目标已清除；对象必须是 objective/status/可选数字字段，
+  未知字段裁掉，非法值丢弃该 goal；titleSource 与 goal 可共存。历史回放与普通更新共用
+  同一过滤器，不会直传任意元数据。
 
 四、客户端请求桥（只注入 prompt，不暴露给模型进程）
 ----------------------------------------------

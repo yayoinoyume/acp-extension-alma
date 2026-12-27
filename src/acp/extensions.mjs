@@ -42,6 +42,12 @@ function internalError(message) {
   return err;
 }
 
+function sessionConflict(message) {
+  const err = new Error(message);
+  err.code = "session_conflict";
+  return err;
+}
+
 function readId(value, field) {
   if (typeof value !== "string" || value.length === 0 || value.length > MAX_ID_CHARS) {
     throw invalidParams("Invalid params: " + field);
@@ -205,13 +211,7 @@ export function createSteerRegistry() {
 export function parseGoalParams(params) {
   if (!isPlainObject(params)) throw invalidParams("Invalid params");
   const sessionId = readId(params.sessionId, "sessionId");
-  if (typeof params.action !== "string" || !GOAL_ACTIONS.has(params.action)) throw invalidParams("Invalid params: action");
-  if (params.action === "set") {
-    if (typeof params.objective !== "string" || params.objective.trim().length === 0 || params.objective.length > 100000) {
-      throw invalidParams("Invalid params: objective");
-    }
-    return { sessionId, action: "set", objective: params.objective.trim() };
-  }
+  if (typeof params.action !== "string" || !GOAL_CONTROL_ACTIONS.has(params.action)) throw invalidParams("Invalid params: action");
   if (params.objective !== undefined && params.objective !== null) throw invalidParams("Invalid params: objective");
   return { sessionId, action: params.action };
 }
@@ -230,27 +230,86 @@ export function parseGoalControlMeta(raw) {
   return { action: raw.action };
 }
 
-export function normalizeGoalResult(raw) {
-  if (!isPlainObject(raw)) throw internalError("Invalid goal result from session");
-  if (raw.goal === undefined || raw.goal === null) return { goal: null };
-  if (!isPlainObject(raw.goal)) throw internalError("Invalid goal result from session");
-  const goal = raw.goal;
-  if (typeof goal.objective !== "string") throw internalError("Invalid goal result from session");
-  if (typeof goal.status !== "string" || !GOAL_STATUSES.has(goal.status)) throw internalError("Invalid goal result from session");
-  const out = { objective: goal.objective, status: goal.status };
-  if (goal.tokenBudget !== undefined && goal.tokenBudget !== null) {
-    if (typeof goal.tokenBudget !== "number" || !Number.isFinite(goal.tokenBudget) || goal.tokenBudget < 0) throw internalError("Invalid goal result from session");
-    out.tokenBudget = goal.tokenBudget;
-  } else if (goal.tokenBudget === null) {
+export function normalizeGoalSnapshot(raw) {
+  if (raw === undefined) return { present: false, valid: false, value: null };
+  if (raw === null) return { present: true, valid: true, value: null };
+  if (!isPlainObject(raw)) return { present: true, valid: false, value: null };
+  if (typeof raw.objective !== "string") return { present: true, valid: false, value: null };
+  if (typeof raw.status !== "string" || !GOAL_STATUSES.has(raw.status)) return { present: true, valid: false, value: null };
+  const out = { objective: raw.objective, status: raw.status };
+  if (raw.tokenBudget !== undefined && raw.tokenBudget !== null) {
+    if (typeof raw.tokenBudget !== "number" || !Number.isFinite(raw.tokenBudget) || raw.tokenBudget < 0) {
+      return { present: true, valid: false, value: null };
+    }
+    out.tokenBudget = raw.tokenBudget;
+  } else if (raw.tokenBudget === null) {
     out.tokenBudget = null;
   }
   for (const key of ["tokensUsed", "timeUsedSeconds", "createdAtEpochSeconds", "updatedAtEpochSeconds"]) {
-    const value = goal[key];
+    const value = raw[key];
     if (value === undefined) continue;
-    if (typeof value !== "number" || !Number.isFinite(value) || value < 0) throw internalError("Invalid goal result from session");
+    if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+      return { present: true, valid: false, value: null };
+    }
     out[key] = value;
   }
-  return { goal: out };
+  return { present: true, valid: true, value: out };
+}
+
+export function normalizeGoalResult(raw) {
+  if (!isPlainObject(raw)) throw internalError("Invalid goal result from session");
+  if (raw.goal === undefined || raw.goal === null) return { goal: null };
+  const normalized = normalizeGoalSnapshot(raw.goal);
+  if (!normalized.valid) throw internalError("Invalid goal result from session");
+  return { goal: normalized.value };
+}
+
+export function createSessionOpGate() {
+  const reading = new Map();
+  const opening = new Map();
+  return {
+    beginHistory(sessionId) {
+      if (reading.has(sessionId) || opening.has(sessionId)) throw sessionConflict("Session is already being read or opened");
+      const token = { kind: "history", sessionId };
+      reading.set(sessionId, token);
+      return token;
+    },
+    beginOpen(sessionId) {
+      if (reading.has(sessionId) || opening.has(sessionId)) throw sessionConflict("Session is already being read or opened");
+      const token = { kind: "open", sessionId };
+      opening.set(sessionId, token);
+      return token;
+    },
+    end(token) {
+      if (!isPlainObject(token) || typeof token.sessionId !== "string") return;
+      const map = token.kind === "history" ? reading : token.kind === "open" ? opening : null;
+      if (map && map.get(token.sessionId) === token) map.delete(token.sessionId);
+    },
+    isReading(sessionId) {
+      return reading.has(sessionId);
+    },
+    isOpening(sessionId) {
+      return opening.has(sessionId);
+    },
+  };
+}
+
+export function buildOpenInitialConfig(initialConfig, lodySupport) {
+  if (!isPlainObject(initialConfig)) throw invalidParams("Invalid params: initialConfig");
+  if (initialConfig.plan_mode !== undefined && !lodySupport.planMode) throw invalidParams("Unsupported session parameter: plan_mode");
+  const out = {};
+  if (initialConfig.model !== undefined) out.model = initialConfig.model;
+  if (initialConfig.reasoning_effort !== undefined) out.reasoning_effort = initialConfig.reasoning_effort;
+  if (lodySupport.permissionMode) out.permission_mode = initialConfig.permission_mode || "ask";
+  if (lodySupport.planMode && initialConfig.plan_mode !== undefined) out.plan_mode = initialConfig.plan_mode;
+  return out;
+}
+
+export function sanitizeSteerApplied(params, sessionId, registry) {
+  if (!isPlainObject(params) || params.sessionId !== sessionId) return null;
+  if (typeof params.steerId !== "string" || !params.steerId || params.steerId.length > 512) return null;
+  if (!registry || typeof registry.takeApplied !== "function" || !registry.takeApplied(params.steerId)) return null;
+  return { sessionId, steerId: params.steerId };
 }
 
 function normalizeToolCall(raw) {
@@ -261,6 +320,63 @@ function normalizeToolCall(raw) {
   if (typeof raw.kind === "string" && TOOL_KINDS.has(raw.kind)) out.kind = raw.kind;
   if (typeof raw.status === "string" && TOOL_STATUSES.has(raw.status)) out.status = raw.status;
   if (raw.rawInput !== undefined) out.rawInput = raw.rawInput;
+  if (raw.content !== undefined && raw.content !== null) out.content = normalizeToolContentList(raw.content);
+  if (raw.locations !== undefined && raw.locations !== null) out.locations = normalizeLocationList(raw.locations);
+  if (raw._meta !== undefined && raw._meta !== null) {
+    if (!isPlainObject(raw._meta)) throw invalidParams("Invalid params: toolCall._meta");
+    out._meta = raw._meta;
+  }
+  return out;
+}
+
+function normalizeToolContentList(raw) {
+  if (!Array.isArray(raw) || raw.length > 64) throw invalidParams("Invalid params: toolCall.content");
+  const out = [];
+  for (const item of raw) {
+    if (!isPlainObject(item) || typeof item.type !== "string") throw invalidParams("Invalid params: toolCall.content");
+    if (item.type === "content") {
+      if (!isPlainObject(item.content) || typeof item.content.type !== "string") throw invalidParams("Invalid params: toolCall.content");
+      const block = item.content;
+      if (block.type === "text") {
+        if (typeof block.text !== "string") throw invalidParams("Invalid params: toolCall.content");
+        out.push({ type: "content", content: { type: "text", text: block.text } });
+      } else if (block.type === "resource_link") {
+        if (typeof block.name !== "string" || typeof block.uri !== "string") throw invalidParams("Invalid params: toolCall.content");
+        out.push({ type: "content", content: { type: "resource_link", name: block.name, uri: block.uri } });
+      } else if (block.type === "image") {
+        if (typeof block.data !== "string" || !block.data || typeof block.mimeType !== "string") throw invalidParams("Invalid params: toolCall.content");
+        out.push({ type: "content", content: { type: "image", data: block.data, mimeType: block.mimeType } });
+      } else {
+        throw invalidParams("Invalid params: toolCall.content");
+      }
+      continue;
+    }
+    if (item.type === "diff") {
+      if (typeof item.path !== "string" || typeof item.newText !== "string") throw invalidParams("Invalid params: toolCall.content");
+      const diff = { type: "diff", path: item.path, newText: item.newText };
+      if (typeof item.oldText === "string") diff.oldText = item.oldText;
+      out.push(diff);
+      continue;
+    }
+    if (item.type === "terminal") {
+      if (typeof item.terminalId !== "string") throw invalidParams("Invalid params: toolCall.content");
+      out.push({ type: "terminal", terminalId: item.terminalId });
+      continue;
+    }
+    throw invalidParams("Invalid params: toolCall.content");
+  }
+  return out;
+}
+
+function normalizeLocationList(raw) {
+  if (!Array.isArray(raw) || raw.length > 64) throw invalidParams("Invalid params: toolCall.locations");
+  const out = [];
+  for (const item of raw) {
+    if (!isPlainObject(item) || typeof item.path !== "string") throw invalidParams("Invalid params: toolCall.locations");
+    const next = { path: item.path };
+    if (typeof item.line === "number" && Number.isSafeInteger(item.line) && item.line >= 0) next.line = item.line;
+    out.push(next);
+  }
   return out;
 }
 

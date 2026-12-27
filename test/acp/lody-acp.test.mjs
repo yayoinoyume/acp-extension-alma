@@ -17,6 +17,10 @@ import {
   normalizeElicitationResponse,
   projectAvailableCommands,
   createSteerRegistry,
+  normalizeGoalSnapshot,
+  createSessionOpGate,
+  buildOpenInitialConfig,
+  sanitizeSteerApplied,
 } from "../../src/acp/extensions.mjs";
 import { createUpdateFilter, normalizeLodySessionConfig, readClientCapabilities, PERMISSION_MODES } from "../../src/acp/updates.mjs";
 
@@ -189,8 +193,9 @@ test("subagent cancel and goal requests validate action-specific fields", () => 
   assert.equal(errorCode(() => parseSubagentCancelParams({ sessionId: "session-1", taskId: "task-1", reason: 5 })), "invalid_params");
 
   assert.deepEqual(parseGoalParams({ sessionId: "session-1", action: "clear" }), { sessionId: "session-1", action: "clear" });
-  assert.deepEqual(parseGoalParams({ sessionId: "session-1", action: "set", objective: "  ship it  " }), { sessionId: "session-1", action: "set", objective: "ship it" });
-  assert.equal(errorCode(() => parseGoalParams({ sessionId: "session-1", action: "set" })), "invalid_params");
+  assert.deepEqual(parseGoalParams({ sessionId: "session-1", action: "pause" }), { sessionId: "session-1", action: "pause" });
+  assert.equal(errorCode(() => parseGoalParams({ sessionId: "session-1", action: "set", objective: "x" })), "invalid_params");
+  assert.equal(errorCode(() => parseGoalParams({ sessionId: "session-1", action: "resume" })), "invalid_params");
   assert.equal(errorCode(() => parseGoalParams({ sessionId: "session-1", action: "pause", objective: "x" })), "invalid_params");
   assert.equal(errorCode(() => parseGoalParams({ sessionId: "session-1", action: "explode" })), "invalid_params");
 
@@ -217,7 +222,20 @@ test("prompt goal control meta maps set and resume to explicit goal actions", ()
 test("permission requests bind the ACP session and responses must use an offered option", () => {
   const request = normalizePermissionRequest(
     {
-      toolCall: { toolCallId: "tc-1", title: "Run", kind: "execute", status: "pending", rawInput: { cmd: "ls" }, evil: "drop" },
+      toolCall: {
+        toolCallId: "tc-1",
+        title: "Run",
+        kind: "execute",
+        status: "pending",
+        rawInput: { cmd: "ls" },
+        content: [
+          { type: "content", content: { type: "text", text: "output" } },
+          { type: "diff", path: "src/a.mjs", newText: "next", oldText: "prev" },
+        ],
+        locations: [{ path: "/work/src/a.mjs", line: 3, evil: "drop" }],
+        _meta: { lody: { subagentRunId: "run-1" } },
+        evil: "drop",
+      },
       options: [
         { optionId: "allow_once", name: "Allow once", kind: "allow_once", extra: "drop" },
         { optionId: "reject_once", name: "Reject once", kind: "reject_once" },
@@ -226,7 +244,19 @@ test("permission requests bind the ACP session and responses must use an offered
     "session-1"
   );
   assert.equal(request.sessionId, "session-1");
-  assert.deepEqual(request.toolCall, { toolCallId: "tc-1", title: "Run", kind: "execute", status: "pending", rawInput: { cmd: "ls" } });
+  assert.deepEqual(request.toolCall, {
+    toolCallId: "tc-1",
+    title: "Run",
+    kind: "execute",
+    status: "pending",
+    rawInput: { cmd: "ls" },
+    content: [
+      { type: "content", content: { type: "text", text: "output" } },
+      { type: "diff", path: "src/a.mjs", newText: "next", oldText: "prev" },
+    ],
+    locations: [{ path: "/work/src/a.mjs", line: 3 }],
+    _meta: { lody: { subagentRunId: "run-1" } },
+  });
   assert.deepEqual(request.options, [
     { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
     { optionId: "reject_once", name: "Reject once", kind: "reject_once" },
@@ -234,6 +264,9 @@ test("permission requests bind the ACP session and responses must use an offered
   assert.equal(errorCode(() => normalizePermissionRequest({ toolCall: { title: "x" }, options: [{ optionId: "a", name: "a", kind: "allow_once" }] }, "s")), "invalid_params");
   assert.equal(errorCode(() => normalizePermissionRequest({ toolCall: { toolCallId: "t", title: "x" }, options: [{ optionId: "a", name: "a", kind: "allow_once" }, { optionId: "a", name: "a", kind: "reject_once" }] }, "s")), "invalid_params");
   assert.equal(errorCode(() => normalizePermissionRequest({ toolCall: { toolCallId: "t", title: "x" }, options: [{ optionId: "a", name: "a", kind: "other" }] }, "s")), "invalid_params");
+  assert.equal(errorCode(() => normalizePermissionRequest({ toolCall: { toolCallId: "t", title: "x", content: [{ type: "bogus" }] }, options: [{ optionId: "a", name: "a", kind: "allow_once" }] }, "s")), "invalid_params");
+  assert.equal(errorCode(() => normalizePermissionRequest({ toolCall: { toolCallId: "t", title: "x", locations: [{ path: 1 }] }, options: [{ optionId: "a", name: "a", kind: "allow_once" }] }, "s")), "invalid_params");
+  assert.equal(errorCode(() => normalizePermissionRequest({ toolCall: { toolCallId: "t", title: "x", _meta: "bad" }, options: [{ optionId: "a", name: "a", kind: "allow_once" }] }, "s")), "invalid_params");
 
   const offered = new Set(["allow_once", "reject_once"]);
   assert.deepEqual(normalizePermissionResponse({ outcome: { outcome: "selected", optionId: "allow_once" } }, offered), { outcome: { outcome: "selected", optionId: "allow_once" } });
@@ -324,4 +357,99 @@ test("history read params reject missing or non-string session ids", () => {
   assert.equal(errorCode(() => parseHistoryReadParams({})), "invalid_params");
   assert.equal(errorCode(() => parseHistoryReadParams({ sessionId: 7 })), "invalid_params");
   assert.equal(errorCode(() => parseHistoryReadParams({ sessionId: "" })), "invalid_params");
+});
+
+test("goal snapshot metadata distinguishes missing, explicit clear and invalid values", () => {
+  assert.deepEqual(normalizeGoalSnapshot(undefined), { present: false, valid: false, value: null });
+  assert.deepEqual(normalizeGoalSnapshot(null), { present: true, valid: true, value: null });
+  const paused = normalizeGoalSnapshot({ objective: "ship it", status: "paused", tokenBudget: null, tokensUsed: 3, evil: "drop" });
+  assert.equal(paused.present, true);
+  assert.equal(paused.valid, true);
+  assert.deepEqual(paused.value, { objective: "ship it", status: "paused", tokenBudget: null, tokensUsed: 3 });
+  assert.equal(normalizeGoalSnapshot({ objective: "ship it", status: "bogus" }).valid, false);
+  assert.equal(normalizeGoalSnapshot({ objective: 5, status: "active" }).valid, false);
+  assert.equal(normalizeGoalSnapshot({ objective: "ship it", status: "active", tokensUsed: -1 }).valid, false);
+  assert.equal(normalizeGoalSnapshot([]).valid, false);
+  assert.equal(normalizeGoalSnapshot("goal").valid, false);
+});
+
+test("session_info_update keeps goal snapshots, clears and titleSource together without passing arbitrary metadata", () => {
+  const filter = createUpdateFilter({ clientCapabilities: readClientCapabilities({ session: { configOptions: { boolean: {} } } }) });
+  const paused = filter({
+    sessionUpdate: "session_info_update",
+    title: "Title",
+    _meta: { lody: { titleSource: "generated", goal: { objective: "ship it", status: "paused", tokensUsed: 2, evil: "drop" } } },
+  });
+  assert.deepEqual(paused._meta, { lody: { titleSource: "generated", goal: { objective: "ship it", status: "paused", tokensUsed: 2 } } });
+  assert.equal(paused.title, "Title");
+
+  const cleared = filter({ sessionUpdate: "session_info_update", _meta: { lody: { goal: null } } });
+  assert.deepEqual(cleared._meta, { lody: { goal: null } });
+
+  const invalid = filter({ sessionUpdate: "session_info_update", _meta: { lody: { titleSource: "generated", goal: { objective: "ship it", status: "bogus" } } } });
+  assert.deepEqual(invalid._meta, { lody: { titleSource: "generated" } });
+
+  const arbitrary = filter({ sessionUpdate: "session_info_update", _meta: { lody: { goal: { objective: "ship it", status: "active" }, evil: "x" } } });
+  assert.deepEqual(arbitrary._meta, { lody: { goal: { objective: "ship it", status: "active" } } });
+  const foreign = filter({ sessionUpdate: "session_info_update", _meta: { lody: { goal: null }, other: { goal: null } } });
+  assert.equal("_meta" in foreign, false);
+
+  const none = filter({ sessionUpdate: "session_info_update", title: "Title" });
+  assert.equal("_meta" in none, false);
+});
+
+test("session operation gate is bidirectional, token-owned and per-session", () => {
+  const gate = createSessionOpGate();
+  const readToken = gate.beginHistory("session-1");
+  assert.equal(errorCode(() => gate.beginOpen("session-1")), "session_conflict");
+  assert.equal(gate.isReading("session-1"), true);
+  assert.equal(gate.isOpening("session-1"), false);
+  gate.end(readToken);
+  assert.equal(gate.isReading("session-1"), false);
+
+  const openToken = gate.beginOpen("session-1");
+  assert.equal(errorCode(() => gate.beginHistory("session-1")), "session_conflict");
+  assert.equal(gate.isOpening("session-1"), true);
+  assert.equal(gate.isReading("session-1"), false);
+
+  const otherToken = gate.beginHistory("session-2");
+  assert.equal(gate.isReading("session-2"), true);
+  gate.end(openToken);
+  assert.equal(gate.isOpening("session-1"), false);
+  gate.end({ kind: "history", sessionId: "session-1" });
+  assert.equal(gate.isReading("session-2"), true);
+  gate.end(otherToken);
+  assert.equal(gate.isReading("session-2"), false);
+  assert.equal(gate.isReading("session-1"), false);
+});
+
+test("open initial config defaults permission to ask and rejects unsupported plan mode before side effects", () => {
+  const base = { permissionMode: true, planMode: false, client: false, extensions: new Set(), history: false };
+  assert.deepEqual(buildOpenInitialConfig({ model: "m-1", reasoning_effort: "high" }, base), {
+    model: "m-1",
+    reasoning_effort: "high",
+    permission_mode: "ask",
+  });
+  assert.deepEqual(buildOpenInitialConfig({ permission_mode: "deny" }, base), { permission_mode: "deny" });
+  assert.deepEqual(buildOpenInitialConfig({}, { permissionMode: false, planMode: false, client: false, extensions: new Set(), history: false }), {});
+  assert.equal(errorCode(() => buildOpenInitialConfig({ plan_mode: true }, base)), "invalid_params");
+  assert.equal(errorCode(() => buildOpenInitialConfig({ permission_mode: "auto", plan_mode: true }, base)), "invalid_params");
+  const withPlan = { ...base, planMode: true };
+  assert.deepEqual(buildOpenInitialConfig({ permission_mode: "auto", plan_mode: false }, withPlan), { permission_mode: "auto", plan_mode: false });
+});
+
+test("steer applied forwarding consumes only the owning session's registered steer", () => {
+  const registry = createSteerRegistry();
+  registry.register("steer-1");
+  assert.deepEqual(
+    sanitizeSteerApplied({ sessionId: "session-1", steerId: "steer-1", extra: "drop" }, "session-1", registry),
+    { sessionId: "session-1", steerId: "steer-1" }
+  );
+  assert.equal(sanitizeSteerApplied({ sessionId: "session-2", steerId: "steer-1" }, "session-1", registry), null);
+  assert.equal(sanitizeSteerApplied({ sessionId: "session-1", steerId: "steer-1" }, "session-1", registry), null);
+  registry.register("steer-2");
+  assert.equal(sanitizeSteerApplied({ sessionId: "session-1", steerId: "" }, "session-1", registry), null);
+  assert.equal(sanitizeSteerApplied({ sessionId: "session-1", steerId: 7 }, "session-1", registry), null);
+  assert.equal(sanitizeSteerApplied("bad", "session-1", registry), null);
+  assert.equal(sanitizeSteerApplied({ sessionId: "session-1", steerId: "steer-2" }, "session-1", null), null);
 });

@@ -1,3 +1,5 @@
+import { normalizeGoalSnapshot } from "./extensions.mjs";
+
 function isPlainObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
@@ -131,7 +133,7 @@ function normalizeLocations(list) {
 const TITLE_SOURCES = new Set(["explicit", "generated", "fallback", "unset"]);
 const MAX_TURN_ID_CHARS = 512;
 const CHUNK_META_KEYS = new Set(["turnId"]);
-const TITLE_META_KEYS = new Set(["titleSource"]);
+const SESSION_INFO_META_KEYS = new Set(["titleSource", "goal"]);
 
 function normalizeMeta(meta, allowed) {
   if (meta === undefined || meta === null) return undefined;
@@ -142,6 +144,10 @@ function normalizeMeta(meta, allowed) {
   if (!isPlainObject(lody)) return undefined;
   const out = {};
   if (allowed.has("titleSource") && typeof lody.titleSource === "string" && TITLE_SOURCES.has(lody.titleSource)) out.titleSource = lody.titleSource;
+  if (allowed.has("goal") && Object.prototype.hasOwnProperty.call(lody, "goal")) {
+    const goal = normalizeGoalSnapshot(lody.goal);
+    if (goal.present && goal.valid) out.goal = goal.value;
+  }
   if (allowed.has("turnId") && typeof lody.turnId === "string" && lody.turnId.length > 0 && lody.turnId.length <= MAX_TURN_ID_CHARS) out.turnId = lody.turnId;
   return Object.keys(out).length > 0 ? { lody: out } : undefined;
 }
@@ -272,7 +278,7 @@ export function createUpdateFilter(options) {
           if (!stringOrNull(raw.updatedAt)) return null;
           out.updatedAt = raw.updatedAt;
         }
-        const meta = normalizeMeta(raw._meta, TITLE_META_KEYS);
+        const meta = normalizeMeta(raw._meta, SESSION_INFO_META_KEYS);
         if (meta) out._meta = meta;
         return out;
       }
