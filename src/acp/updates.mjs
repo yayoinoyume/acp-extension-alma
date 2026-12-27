@@ -364,8 +364,10 @@ export function readClientCapabilities(raw) {
   const lody = isPlainObject(meta.lody) ? meta.lody : {};
   const configOptions = isPlainObject(session.configOptions) ? session.configOptions : {};
   const versionOne = (value) => isPlainObject(value) && value.version === 1;
+  const elicitation = isPlainObject(caps.elicitation) ? caps.elicitation : {};
   return {
     plan: isPlainObject(caps.plan),
+    elicitation: isPlainObject(elicitation.form) || versionOne(lody.elicitation),
     notices: isPlainObject(session.notices),
     compaction: isPlainObject(session.compaction),
     subagents: isPlainObject(caps.subagents),
@@ -374,6 +376,8 @@ export function readClientCapabilities(raw) {
     subagentEvents: versionOne(lody.subagentEvents),
   };
 }
+
+export const PERMISSION_MODES = new Set(["ask", "auto", "deny"]);
 
 export function normalizeLodySessionConfig(raw) {
   if (raw === undefined || raw === null) return {};
@@ -386,6 +390,8 @@ export function normalizeLodySessionConfig(raw) {
   const modelId = readSessionValue(raw.modelId, "modelId");
   const configModel = readSessionValue(values.model, "configOptionValues.model");
   const configEffort = readSessionValue(values.reasoning_effort, "configOptionValues.reasoning_effort");
+  const configPermission = readSessionValue(values.permission_mode, "configOptionValues.permission_mode");
+  const configPlan = readSessionBoolean(values.plan_mode, "configOptionValues.plan_mode");
   const explicitModel = modelId ? modelId : null;
   const explicitConfigModel = configModel ? configModel : null;
   const explicitEffort = configEffort ? configEffort : null;
@@ -396,7 +402,20 @@ export function normalizeLodySessionConfig(raw) {
   if (explicitModel !== null) initial.model = explicitModel;
   else if (explicitConfigModel !== null) initial.model = explicitConfigModel;
   if (explicitEffort !== null) initial.reasoning_effort = explicitEffort;
+  if (configPermission !== null) {
+    if (!PERMISSION_MODES.has(configPermission)) {
+      throw new Error("Invalid params: _meta.lody.sessionConfig permission_mode must be ask, auto or deny");
+    }
+    initial.permission_mode = configPermission;
+  }
+  if (configPlan !== null) initial.plan_mode = configPlan;
   return initial;
+}
+
+function readSessionBoolean(value, label) {
+  if (value === undefined) return null;
+  if (typeof value !== "boolean") throw new Error("Invalid params: _meta.lody.sessionConfig " + label + " must be a boolean");
+  return value;
 }
 
 function readSessionValue(value, label) {

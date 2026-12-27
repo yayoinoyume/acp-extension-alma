@@ -1,0 +1,121 @@
+ALMA ACP 适配器 · Lody 协议与工具交互（ACP 组）
+=================================================
+
+本文件说明本组（ACP）在 src/acp/ 内实现的 Lody v1 宿主协议、MCP 与客户端请求。
+BACKEND、TURN、TOOLS 组负责 src/alma/* 与 bin/alma-acp.mjs 的接线；本组只消费它们暴露的钩子。
+
+一、能力宣告（initialize）
+-------------------------
+initialize 返回的 agentCapabilities 由后端能力与客户端能力求交集：
+- 既有项：usage、sessionTitle、subagentEvents、forkAtTurn、sessionActivity、
+  sessionArchive（仅 mode 为 native/title-marker 且 backend.setArchived 存在）、
+  rateLimits、promptSuggestions（还需客户端声明）。
+- 新增项只在后端显式声明“已接线”时宣告，避免 advertises-but-missing：
+  backend.lodySupport = {
+    permissionMode: boolean,   // 支持 sessionConfig.permission_mode / 配置项
+    planMode: boolean,         // 支持 sessionConfig.plan_mode
+    client: boolean,           // 允许 ACP 向 prompt 注入 client 桥
+    extensions: ["steering" | "tasks" | "subagents" | "goal" | "sessionHistory"]
+  }
+- 同时要求 backend.agentCapabilities._meta.lody 中已有合法声明：
+  steering 仅实现 transport=request；tasks 只透传 background/scheduled 布尔；
+  subagents 仅在 lifecycle=true 且 cancel=true 时宣告；goal 只宣告本组可经
+  _lody/session/goal 请求通道执行的 pause/clear（set/resume 需要 prompt-meta 通道，未宣告）；
+  sessionHistory 还需 backend.readHistory 为函数。
+- 没有 lodySupport 时，上述新增项一律不宣告，相关方法返回 -32601。
+
+二、新增请求方法（参数与响应按本机 0.125.0-nightly.4 安装版核对）
+---------------------------------------------------------------
+_lody/session/steer
+  请求: { sessionId, steerId, prompt: ContentBlock[] }
+  响应: { outcome: "injected" | "failed" }
+  要求: 已协商 steering；会话已打开且存在活动 prompt；session.steer({steerId,blocks,signal})
+  由 BACKEND 提供。请求与 session/prompt 并发处理，不排在原 prompt 之后。
+  失败：参数非法 -32602；无活动回合 -32600；会话不存在 -32002；未接线 -32601。
+
+_lody/subagents/cancel
+  请求: { sessionId, taskId, reason? }
+  响应: {}
+  要求: 已协商 subagents.cancel；session.cancelSubagent({taskId,reason,signal}) 存在。
+
+_lody/session/history/read
+  请求: { sessionId }
+  响应: backend.readHistory 返回的对象（原样转发，仅校验为对象）
+  特点: 不要求会话在本连接打开；归属与不存在由 BACKEND 校验并映射 -32002。
+
+_lody/session/goal
+  请求: { sessionId, action: "pause" | "clear", objective?（仅 set 允许，当前未宣告） }
+  响应: { goal: null | { objective, status, tokenBudget?, tokensUsed?, ... } }
+  要求: 仅接受已宣告的动作；session.goal({action,objective,signal}) 存在。
+  后端返回的目标快照会按本机 schema 过滤未知字段，非法响应映射 -32603。
+
+三、通知过滤
+------------
+- _lody/session/steer_applied：仅当已协商 steering、sessionId 匹配当前会话，
+  且 steerId 属于本会话已发出的 steer 请求时转发；转发前移除该 steerId。
+  payload 被裁剪为 {sessionId, steerId}。
+- 其余通知（prompt_suggestion、subagents/event、usage_update、activity_update、
+  rate_limits/update）沿用原有校验；会话不匹配或未协商一律丢弃。
+
+四、客户端请求桥（只注入 prompt，不暴露给模型进程）
+----------------------------------------------
+仅当 backend.lodySupport.client 为 true 时，ACP 向 session.prompt 传入 client：
+- client.requestPermission({toolCall,options,signal})
+  由 ACP 强制补 sessionId，校验 toolCall/options，按唯一请求 id 发送
+  session/request_permission；响应必须是 {outcome:{outcome:"selected",optionId}} 或
+  {outcome:{outcome:"cancelled"}}，optionId 必须属于本次提供的选项。
+- client.elicit({params,signal})
+  仅在客户端声明 elicitation 能力时存在；请求固定 mode=form，强制补 sessionId，
+  发送 elicitation/create；响应 action 只接受 accept/decline/cancel，accept 的 content
+  仅保留字符串/数字/布尔/字符串数组。
+- 取消与超时：调用方 signal 与本轮 signal 合并；超时沿用 permissionMs（默认 60s）。
+- BACKEND 必须把 client 加入 PROMPT_KEYS 并转交内部 prompt，否则运行时拒绝（-32601/-32602），不会假装执行。
+
+五、会话配置与 openArgs 透传
+----------------------------
+_meta.lody.sessionConfig = { version: 1, modelId?, configOptionValues: { ... } }
+- 保留既有：modelId 与 configOptionValues.model 冲突拒绝；reasoning_effort 原样透传；
+  空字符串表示“未选择/默认”，仍由 BACKEND 的型号保护决定是否可开回合。
+- 新增：configOptionValues.permission_mode 只接受 ask / auto / deny，缺省按 ask；
+  非法值 -32602；backend.lodySupport.permissionMode 为 false 时不写入 initialConfig。
+  auto 只代表“用户在本会话显式选择”，ACP 不记忆、不扩大权限。
+- 新增：configOptionValues.plan_mode 必须是布尔；仅 backend.lodySupport.planMode 为 true
+  时写入 initialConfig，否则 -32602。
+- session/set_config_option 对 configId=permission_mode 额外校验枚举值。
+- additionalDirectories：仅当后端 sessionCapabilities.additionalDirectories 存在时接受，
+  每个必须是绝对路径，最多 64 个，写入 openArgs.additionalDirectories。
+- systemPrompt：仅当后端 sessionCapabilities.systemPrompt 存在时接受；
+  mode=append 允许；mode=override 还需 sessionCapabilities.systemPrompt.mode.override，
+  否则 -32602。内容按提示能力校验，不读取任何链接文件。
+- 未满足以上条件时保持原有“Unsupported session parameter”拒绝行为。
+
+六、可用命令
+------------
+会话打开后发送 available_commands_update：内置 /tools、/tool 在前，
+后端 session.availableCommands 经校验（name/description/input.hint）后追加，
+重名丢弃。未知斜线命令仍原样进入 prompt，由 BACKEND 处理。
+
+七、MCP 核实结论与限制
+----------------------
+- stdio：cwd 为会话 cwd；env 只注入显式列出的变量（既有产品测试要求，未改为继承宿主环境）；
+  工具分页最多 100 页，重复游标/协议异常报错；同名服务器与同名工具去重；关闭按
+  stdin 关闭 → 300ms → SIGTERM → SIGKILL 逐级回收。
+- Lody 下发的内置 MCP 只带 LODY_MCP_* 等附加变量；若宿主环境变量（PATH/HOME）被依赖，
+  由编排者决定是否放宽隔离，本组不擅自改变。
+- http/sse 仍未宣告（mcpCapabilities.http/sse=false）；Lody 侧因此只发送 stdio。
+  未发现可安全隔离的其它传输证据，故不实现。
+
+八、未宣告/未实现（明确限制）
+------------------------------
+- goal 的 set/resume 需要 prompt-meta（_meta.lody.goalControl）通道，未实现，故不宣告。
+- tasks.list、subagents.list/output、compaction 事件、worktreeProject、rate_limits/get
+  未在本组实现，不宣告。
+- 手工工具仍为 /tools 与 /tool；没有会话级模型工具注册机制，不把提示文本伪装成工具调用。
+
+九、本组测试与复测
+------------------
+node --test --test-concurrency=1 test/acp/lody-acp.test.mjs
+覆盖：能力开关与裁剪、steer 参数/并发/响应、steer_applied 归属与 steerId 登记、
+子任务取消归属、未打开会话历史读取、goal 动作与快照过滤、permission_mode/plan_mode
+透传、client 注入与 elicit 协商、additionalDirectories/systemPrompt 条件透传、
+可用命令合并。
