@@ -867,7 +867,7 @@ export function createAlmaSession(options = {}) {
     if (onNotification !== undefined && typeof onNotification !== 'function') throw almaError('onNotification must be a function', 'ALMA_INVALID_ARGUMENT');
     if (activeTurn) throw almaError('An Alma turn is already in progress for this session', 'ALMA_BUSY');
     if ((signal && signal.aborted) || (promptSignal && promptSignal.aborted)) return { stopReason: 'cancelled' };
-    const selection = freezeTurnSelection(options.getTurnOptions ? options.getTurnOptions() : null);
+    const selection = freezeTurnSelection(options.getTurnOptions ? options.getTurnOptions() : null, { requireExplicitSelection: options.requireExplicitSelection === true });
 
     return new Promise((resolve, reject) => {
       const turn = {

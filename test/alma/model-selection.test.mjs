@@ -3,11 +3,13 @@ import assert from 'node:assert/strict';
 import { createAlmaBackend } from '../../src/alma/backend.mjs';
 import { freezeTurnSelection, turnSelectionFields } from '../../src/alma/shared.mjs';
 
-const DEEPSEEK_FLASH = 'my3qodw0si3ojh05xlq:group/auto-deepseek-flash';
 const CWD = process.cwd();
+const ALMA = { host: '127.0.0.1', port: 23001 };
+let sequence = 0;
 
-function alma() {
-  return createAlmaBackend({ host: '127.0.0.1', port: 23001 });
+function nextSessionId(label) {
+  sequence += 1;
+  return 'model-selection-' + label + '-' + sequence;
 }
 
 function modelOption(session) {
@@ -18,28 +20,76 @@ function effortOption(session) {
   return session.configOptions.find((option) => option.id === 'reasoning_effort');
 }
 
-test('a turn selection is frozen before use and yields the same Alma fields everywhere', () => {
-  const live = { model: DEEPSEEK_FLASH, reasoningEffort: 'low' };
-  const frozen = freezeTurnSelection(live);
-  live.model = 'my3qodw0si3ojh05xlq:group/auto-glm-5-3-flash';
+async function realModels() {
+  const backend = createAlmaBackend(ALMA);
+  const session = await backend.openSession({ action: 'new', sessionId: nextSessionId('catalog'), cwd: CWD });
+  const options = modelOption(session).options;
+  await session.close();
+  return options.filter((option) => typeof option.value === 'string' && option.value !== '');
+}
+
+function deepSeekFlash(models) {
+  const flash = models.find((option) => option.value.endsWith(':group/auto-deepseek-flash'));
+  assert.ok(flash, 'the real Alma catalog must offer the group/auto-deepseek-flash model');
+  return flash;
+}
+
+test('a turn selection is frozen once and a Lody session cannot fall back to a model nobody picked', () => {
+  const live = { model: 'example-provider:example-model', reasoningEffort: 'low', confirmed: true, verified: true };
+  const frozen = freezeTurnSelection(live, { requireExplicitSelection: true });
+  live.model = 'example-provider:another-model';
   live.reasoningEffort = 'max';
-  assert.deepEqual(frozen, { model: DEEPSEEK_FLASH, reasoningEffort: 'low' });
-  assert.deepEqual(turnSelectionFields(frozen), { model: DEEPSEEK_FLASH, reasoningEffort: 'low' });
+  assert.deepEqual(frozen, { model: 'example-provider:example-model', reasoningEffort: 'low' });
+  assert.deepEqual(turnSelectionFields(frozen), { model: 'example-provider:example-model', reasoningEffort: 'low' });
   assert.deepEqual(turnSelectionFields(freezeTurnSelection(null)), {});
   assert.deepEqual(turnSelectionFields(freezeTurnSelection({ model: '', reasoningEffort: '' })), {});
-  assert.deepEqual(turnSelectionFields(freezeTurnSelection({ model: DEEPSEEK_FLASH })), { model: DEEPSEEK_FLASH });
-  assert.throws(() => freezeTurnSelection({ model: null, reasoningEffort: 'low' }), (err) => err.code === 'ALMA_INVALID_PARAMS');
-  assert.throws(() => freezeTurnSelection({ model: '', reasoningEffort: 'low' }), (err) => err.code === 'ALMA_INVALID_PARAMS');
+
+  assert.throws(
+    () => freezeTurnSelection({ model: null, reasoningEffort: null, confirmed: false }, { requireExplicitSelection: true }),
+    (err) => err.code === 'ALMA_MODEL_REQUIRED'
+  );
+  assert.deepEqual(
+    freezeTurnSelection({ model: null, reasoningEffort: null, confirmed: true }, { requireExplicitSelection: true }),
+    { model: null, reasoningEffort: null }
+  );
+  assert.deepEqual(freezeTurnSelection({ model: null, reasoningEffort: null }, {}), { model: null, reasoningEffort: null });
+
+  assert.throws(() => freezeTurnSelection({ reasoningEffort: 'low' }), (err) => err.code === 'ALMA_INVALID_PARAMS');
   assert.throws(() => freezeTurnSelection({ model: 42 }), (err) => err.code === 'ALMA_INVALID_PARAMS');
   assert.throws(() => freezeTurnSelection('model'), (err) => err.code === 'ALMA_INVALID_PARAMS');
+  assert.throws(
+    () => freezeTurnSelection({ model: 'example-provider:example-model', verified: false }),
+    (err) => err.code === 'ALMA_MODEL_UNVERIFIED'
+  );
 });
 
-test('the real Alma catalog keeps the chosen model and only its own reasoning levels', async () => {
-  const backend = alma();
-  const probe = await backend.openSession({ action: 'new', sessionId: 'model-selection-probe', cwd: CWD });
-  const models = modelOption(probe).options;
-  const flash = models.find((option) => option.value === DEEPSEEK_FLASH);
-  assert.ok(flash, 'real Alma catalog must offer ' + DEEPSEEK_FLASH);
+test('two conflicting explicit model ids are rejected instead of silently preferring one', async () => {
+  const { normalizeLodySessionConfig } = await import('../../src/acp/updates.mjs');
+  assert.equal(typeof normalizeLodySessionConfig, 'function', 'updates.mjs must expose the wire selection normalizer');
+  const models = await realModels();
+  assert.ok(models.length >= 2, 'the real Alma catalog must offer at least two models');
+  const first = models[0].value;
+  const second = models[1].value;
+  assert.deepEqual(normalizeLodySessionConfig({ version: 1, modelId: first }), { model: first });
+  assert.deepEqual(normalizeLodySessionConfig({ version: 1, configOptionValues: { model: first, reasoning_effort: 'low' } }), { model: first, reasoning_effort: 'low' });
+  assert.deepEqual(normalizeLodySessionConfig({ version: 1, modelId: first, configOptionValues: { model: first } }), { model: first });
+  assert.throws(() => normalizeLodySessionConfig({ version: 1, modelId: first, configOptionValues: { model: second } }), /conflict/i);
+  assert.throws(() => normalizeLodySessionConfig({ version: 1, modelId: first, configOptionValues: { model: '' } }), /conflict/i);
+  assert.deepEqual(normalizeLodySessionConfig({ version: 1, modelId: '' }), {});
+  assert.deepEqual(normalizeLodySessionConfig({ version: 1, modelId: '', configOptionValues: { model: '', reasoning_effort: '' } }), { model: '', reasoning_effort: '' });
+  assert.throws(() => normalizeLodySessionConfig({ version: 1, modelId: 1 }), /string/);
+  assert.throws(() => normalizeLodySessionConfig({ version: 1, configOptionValues: { model: true } }), /string/);
+  assert.throws(() => normalizeLodySessionConfig({ version: 1, configOptionValues: { reasoning_effort: 0 } }), /string/);
+  assert.throws(() => normalizeLodySessionConfig({ version: 1, configOptionValues: null }), /configOptionValues/);
+  assert.throws(() => normalizeLodySessionConfig({ version: 2 }), /sessionConfig/);
+  assert.deepEqual(normalizeLodySessionConfig(undefined), {});
+});
+
+test('the real catalog keeps the chosen model, its own levels, explicit defaults and independent sessions', async () => {
+  const models = await realModels();
+  const flash = deepSeekFlash(models);
+  const backend = createAlmaBackend(ALMA);
+  const probe = await backend.openSession({ action: 'new', sessionId: nextSessionId('probe'), cwd: CWD });
   assert.equal(modelOption(probe).currentValue, '');
   const selected = await probe.setConfigOption({ configId: 'model', value: flash.value });
   assert.equal(modelOption(selected).currentValue, flash.value);
@@ -55,53 +105,61 @@ test('the real Alma catalog keeps the chosen model and only its own reasoning le
   assert.equal(modelOption(cleared).currentValue, '');
   assert.equal(effortOption(cleared), undefined);
   await probe.close();
-});
 
-test('a selected model and its supported level survive session setup while unusable or conflicting ones fail', async () => {
-  const backend = alma();
-  const session = await backend.openSession({
-    action: 'new',
-    sessionId: 'model-selection-setup',
-    cwd: CWD,
-    initialConfig: { model: DEEPSEEK_FLASH, reasoning_effort: 'low' },
-  });
-  assert.equal(modelOption(session).currentValue, DEEPSEEK_FLASH);
-  assert.equal(effortOption(session).currentValue, 'low');
-  await session.close();
-  await assert.rejects(
-    () => backend.openSession({ action: 'new', sessionId: 'model-selection-bad-level', cwd: CWD, initialConfig: { model: DEEPSEEK_FLASH, reasoning_effort: 'medium' } }),
-    (err) => err.code === 'ALMA_INVALID_PARAMS'
-  );
-  await assert.rejects(
-    () => backend.openSession({ action: 'new', sessionId: 'model-selection-orphan-level', cwd: CWD, initialConfig: { reasoning_effort: 'low' } }),
-    (err) => err.code === 'ALMA_INVALID_PARAMS'
-  );
-  await assert.rejects(
-    () => backend.openSession({ action: 'new', sessionId: 'model-selection-unknown', cwd: CWD, initialConfig: { model: 'my3qodw0si3ojh05xlq:group/not-in-catalog' } }),
-    (err) => err.code === 'ALMA_INVALID_PARAMS'
-  );
-  await assert.rejects(
-    () => backend.openSession({ action: 'new', sessionId: 'model-selection-extra', cwd: CWD, initialConfig: { model: DEEPSEEK_FLASH, reasoning_effort: 'low', temperature: '1' } }),
-    (err) => err.code === 'ALMA_INVALID_PARAMS'
-  );
-});
-
-test('each open session keeps its own selection', async () => {
-  const backend = alma();
-  const first = await backend.openSession({ action: 'new', sessionId: 'model-selection-first', cwd: CWD });
-  const second = await backend.openSession({ action: 'new', sessionId: 'model-selection-second', cwd: CWD });
-  const other = modelOption(second).options.find((option) => option.value && option.value !== DEEPSEEK_FLASH);
+  const first = await backend.openSession({ action: 'new', sessionId: nextSessionId('first'), cwd: CWD });
+  const second = await backend.openSession({ action: 'new', sessionId: nextSessionId('second'), cwd: CWD });
   assert.equal(modelOption(first).currentValue, '');
   assert.equal(modelOption(second).currentValue, '');
-  await first.setConfigOption({ configId: 'model', value: DEEPSEEK_FLASH });
+  await first.setConfigOption({ configId: 'model', value: flash.value });
   await first.setConfigOption({ configId: 'reasoning_effort', value: 'low' });
-  assert.equal(modelOption(first).currentValue, DEEPSEEK_FLASH);
-  assert.equal(effortOption(first).currentValue, 'low');
-  assert.equal(modelOption(second).currentValue, '');
-  assert.equal(effortOption(second), undefined);
+  const other = models.find((option) => option.value !== flash.value);
   await second.setConfigOption({ configId: 'model', value: other.value });
+  assert.equal(modelOption(first).currentValue, flash.value);
+  assert.equal(effortOption(first).currentValue, 'low');
   assert.equal(modelOption(second).currentValue, other.value);
-  assert.equal(modelOption(first).currentValue, DEEPSEEK_FLASH);
   await first.close();
   await second.close();
+});
+
+test('setup accepts a real selection or an explicit Alma default and rejects unusable explicit values', async () => {
+  const models = await realModels();
+  const flash = deepSeekFlash(models);
+  const providerPrefix = flash.value.slice(0, flash.value.indexOf(':') + 1);
+  const backend = createAlmaBackend(ALMA);
+  backend.setTurnSelectionPolicy({ requireExplicitSelection: true });
+  const session = await backend.openSession({
+    action: 'new',
+    sessionId: nextSessionId('setup'),
+    cwd: CWD,
+    initialConfig: { model: flash.value, reasoning_effort: 'low' },
+  });
+  assert.equal(modelOption(session).currentValue, flash.value);
+  assert.equal(effortOption(session).currentValue, 'low');
+  await session.close();
+  const explicitDefault = await backend.openSession({
+    action: 'new',
+    sessionId: nextSessionId('default'),
+    cwd: CWD,
+    initialConfig: { model: '' },
+  });
+  assert.equal(modelOption(explicitDefault).currentValue, '');
+  await explicitDefault.close();
+  await assert.rejects(
+    () => backend.openSession({ action: 'new', sessionId: nextSessionId('bad-level'), cwd: CWD, initialConfig: { model: flash.value, reasoning_effort: 'medium' } }),
+    (err) => err.code === 'ALMA_INVALID_PARAMS'
+  );
+  await assert.rejects(
+    () => backend.openSession({ action: 'new', sessionId: nextSessionId('orphan-level'), cwd: CWD, initialConfig: { reasoning_effort: 'low' } }),
+    (err) => err.code === 'ALMA_INVALID_PARAMS'
+  );
+  await assert.rejects(
+    () => backend.openSession({ action: 'new', sessionId: nextSessionId('unknown'), cwd: CWD, initialConfig: { model: providerPrefix + 'group/not-in-catalog' } }),
+    (err) => err.code === 'ALMA_INVALID_PARAMS'
+  );
+  await assert.rejects(
+    () => backend.openSession({ action: 'new', sessionId: nextSessionId('extra'), cwd: CWD, initialConfig: { model: flash.value, reasoning_effort: 'low', temperature: '1' } }),
+    (err) => err.code === 'ALMA_INVALID_PARAMS'
+  );
+  assert.throws(() => backend.setTurnSelectionPolicy({ requireExplicitSelection: 'yes' }), (err) => err.code === 'ALMA_INVALID_PARAMS');
+  assert.throws(() => backend.setTurnSelectionPolicy({ requireExplicitSelection: true, extra: 'x' }), (err) => err.code === 'ALMA_INVALID_PARAMS');
 });

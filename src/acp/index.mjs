@@ -3,7 +3,7 @@ import { isAbsolute } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { connectMcpServers, McpError } from "./mcp.mjs";
 import { parsePromptBlocks } from "./blocks.mjs";
-import { createUpdateFilter, normalizeConfigOptions, readClientCapabilities } from "./updates.mjs";
+import { createUpdateFilter, normalizeLodySessionConfig, normalizeConfigOptions, readClientCapabilities } from "./updates.mjs";
 
 const PROTOCOL_VERSION = 1;
 const DEFAULT_TIMEOUTS = { toolMs: 30000, permissionMs: 60000, mcpMs: 10000, closeMs: 1000 };
@@ -300,32 +300,12 @@ function backendErrorOf(err) {
   if (err && err.code === "ALMA_SESSION_CLOSED") return new RpcError(ERROR_CODES.notFound, safeErrorMessage(err, "Session not found"));
   if (err && err.code === "ALMA_UNSUPPORTED") return new RpcError(ERROR_CODES.methodNotFound, safeErrorMessage(err, "Method not found"));
   if (err && err.code === "ALMA_INVALID_PARAMS") return new RpcError(ERROR_CODES.invalidParams, safeErrorMessage(err, "Invalid params"));
+  if (err && err.code === "ALMA_MODEL_REQUIRED") return new RpcError(ERROR_CODES.invalidParams, safeErrorMessage(err, "No Alma model has been selected"));
+  if (err && err.code === "ALMA_MODEL_UNVERIFIED") return new RpcError(ERROR_CODES.invalidParams, safeErrorMessage(err, "The selected Alma model is not confirmed"));
   if (err && err.code === "ALMA_INVALID_ARGUMENT") return new RpcError(ERROR_CODES.invalidParams, safeErrorMessage(err, "Invalid params"));
   if (err && err.code === "invalid_params") return new RpcError(ERROR_CODES.invalidParams, safeErrorMessage(err, "Invalid params"));
   if (err && err.code === "cancelled") return new RpcError(ERROR_CODES.cancelled, "Request cancelled");
   return err;
-}
-
-function normalizeLodySessionConfig(raw) {
-  if (raw === undefined || raw === null) return {};
-  if (!isPlainObject(raw) || raw.version !== 1) throw new RpcError(ERROR_CODES.invalidParams, "Invalid params: _meta.lody.sessionConfig");
-  const values = raw.configOptionValues === undefined ? {} : raw.configOptionValues;
-  if (!isPlainObject(values)) throw new RpcError(ERROR_CODES.invalidParams, "Invalid params: _meta.lody.sessionConfig.configOptionValues");
-  if (raw.modelId !== undefined && (typeof raw.modelId !== "string" || raw.modelId.length === 0)) {
-    throw new RpcError(ERROR_CODES.invalidParams, "Invalid params: _meta.lody.sessionConfig.modelId");
-  }
-  for (const value of Object.values(values)) {
-    if (typeof value !== "string" && typeof value !== "boolean") {
-      throw new RpcError(ERROR_CODES.invalidParams, "Invalid params: _meta.lody.sessionConfig.configOptionValues");
-    }
-  }
-  const initial = {};
-  const model = typeof raw.modelId === "string" && raw.modelId ? raw.modelId : undefined;
-  const configModel = typeof values.model === "string" && values.model ? values.model : undefined;
-  if (model !== undefined) initial.model = model;
-  else if (configModel !== undefined) initial.model = configModel;
-  if (typeof values.reasoning_effort === "string" && values.reasoning_effort) initial.reasoning_effort = values.reasoning_effort;
-  return initial;
 }
 
 function normalizeLodyForkAtTurn(raw) {
@@ -541,6 +521,11 @@ export function serveAcp(options) {
       throw new RpcError(ERROR_CODES.invalidParams, "Invalid params: protocolVersion");
     }
     clientCapabilities = readClientCapabilities(params.clientCapabilities);
+    const clientInfo = isPlainObject(params.clientInfo) ? params.clientInfo : {};
+    const clientInfoName = typeof clientInfo.name === "string" ? clientInfo.name.trim().toLowerCase() : "";
+    if (useBackend && typeof backend.setTurnSelectionPolicy === "function") {
+      backend.setTurnSelectionPolicy({ requireExplicitSelection: clientInfoName === "lody" });
+    }
     initialized = true;
     const capabilities = useBackend ? backendCapabilities(backend, clientCapabilities) : legacyCapabilities();
     negotiated = { capabilities, promptCapabilities: capabilities.promptCapabilities, lody: capabilities._meta ? capabilities._meta.lody : undefined };
@@ -1110,7 +1095,12 @@ export function serveAcp(options) {
       throw new RpcError(ERROR_CODES.invalidParams, "Invalid params: _meta");
     }
     const lodyMeta = isPlainObject(params._meta) && isPlainObject(params._meta.lody) ? params._meta.lody : {};
-    const initialConfig = normalizeLodySessionConfig(lodyMeta.sessionConfig);
+    let initialConfig;
+    try {
+      initialConfig = normalizeLodySessionConfig(lodyMeta.sessionConfig);
+    } catch (err) {
+      throw new RpcError(ERROR_CODES.invalidParams, safeErrorMessage(err, "Invalid params: _meta.lody.sessionConfig"));
+    }
     const requestedTurnId = action === "fork" ? normalizeLodyForkAtTurn(lodyMeta.forkAtTurn) : null;
     const turnId = requestedTurnId && negotiated.lody && negotiated.lody.forkAtTurn ? requestedTurnId : null;
     if (closing || inputEnded) throw new RpcError(ERROR_CODES.cancelled, "Server is closing");

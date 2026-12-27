@@ -17,6 +17,7 @@ const RECORD_VERSION = 1;
 const PAGE_SIZE = 50;
 const KNOWN_REASONING_EFFORTS = new Set(['off', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']);
 const OPEN_SESSION_KEYS = new Set(['action', 'sessionId', 'cwd', 'signal', 'sourceSessionId', 'turnId', 'initialConfig']);
+const TURN_POLICY_KEYS = new Set(['requireExplicitSelection']);
 const PROMPT_KEYS = new Set(['text', 'blocks', 'signal', 'onUpdate', 'onNotification']);
 const CONFIG_KEYS = new Set(['configId', 'value', 'signal']);
 const TITLE_KEYS = new Set(['title', 'signal']);
@@ -273,8 +274,11 @@ function createUsageLedger() {
 
 function normalizeSelection(catalog, state) {
   if (!catalog) return;
-  if (state.model && !catalog.byValue.has(state.model)) state.model = null;
-  const selected = state.model ? catalog.byValue.get(state.model) : null;
+  if (!state.model) {
+    state.reasoningEffort = null;
+    return;
+  }
+  const selected = catalog.byValue.get(state.model);
   const levels = selected && selected.reasoning ? selected.levels : [];
   if (!selected || !state.reasoningEffort || !levels.includes(state.reasoningEffort)) state.reasoningEffort = null;
 }
@@ -332,11 +336,15 @@ function applyInitialConfig(catalog, state, initialConfig) {
     const value = initialConfig.model;
     if (value === '') {
       state.model = null;
+      state.confirmed = true;
+      state.verified = true;
       normalizeSelection(catalog, state);
     } else {
       if (!catalog || catalog.models.length === 0) throw almaError('Alma model options are unavailable', 'ALMA_INVALID_PARAMS');
       if (!catalog.byValue.has(value)) throw almaError('Unknown Alma model option: ' + value, 'ALMA_INVALID_PARAMS');
       state.model = value;
+      state.confirmed = true;
+      state.verified = true;
       normalizeSelection(catalog, state);
     }
   }
@@ -355,13 +363,22 @@ function applyInitialConfig(catalog, state, initialConfig) {
   }
 }
 
+function createSelectionState() {
+  return { model: null, reasoningEffort: null, confirmed: false, verified: true };
+}
+
 function buildSessionState(catalog, threadRow) {
-  const state = { model: null, reasoningEffort: null };
+  const state = createSelectionState();
   if (threadRow && typeof threadRow.model === 'string' && threadRow.model) {
     state.model = threadRow.model;
-    if (typeof threadRow.reasoningEffort === 'string' && threadRow.reasoningEffort) state.reasoningEffort = threadRow.reasoningEffort;
+    state.confirmed = true;
+    const selected = catalog ? catalog.byValue.get(threadRow.model) : null;
+    state.verified = Boolean(selected);
+    const levels = selected && selected.reasoning ? selected.levels : [];
+    if (state.verified && typeof threadRow.reasoningEffort === 'string' && levels.includes(threadRow.reasoningEffort)) {
+      state.reasoningEffort = threadRow.reasoningEffort;
+    }
   }
-  normalizeSelection(catalog, state);
   return state;
 }
 
@@ -627,6 +644,7 @@ export function createAlmaBackend(options = {}) {
   const timeouts = resolveTimeouts(options.timeouts);
   const stateDir = resolveStateDir(options);
   const endpointKey = baseUrl.origin;
+  let turnSelectionPolicy = { requireExplicitSelection: false };
   const openSessions = new Map();
   const recordChains = new Map();
   const usageLedgers = new Map();
@@ -638,6 +656,15 @@ export function createAlmaBackend(options = {}) {
       usageLedgers.set(sessionId, ledger);
     }
     return ledger;
+  }
+
+  function setTurnSelectionPolicy(rawPolicy) {
+    assertAllowedKeys(rawPolicy, TURN_POLICY_KEYS, 'setTurnSelectionPolicy');
+    if (typeof rawPolicy.requireExplicitSelection !== 'boolean') {
+      throw almaError('setTurnSelectionPolicy requires a boolean requireExplicitSelection', 'ALMA_INVALID_PARAMS');
+    }
+    turnSelectionPolicy = { requireExplicitSelection: rawPolicy.requireExplicitSelection };
+    return {};
   }
 
   async function openSession(rawArgs) {
@@ -680,7 +707,7 @@ export function createAlmaBackend(options = {}) {
       checkAbort(signal);
       catalog = await fetchModelCatalog(baseUrl, timeouts, signal);
       checkAbort(signal);
-      state = { model: null, reasoningEffort: null };
+      state = createSelectionState();
       applyInitialConfig(catalog, state, args.initialConfig);
     } else if (action === 'load' || action === 'resume') {
       const record = await readRecord(stateDir, sessionId);
@@ -768,8 +795,7 @@ export function createAlmaBackend(options = {}) {
         threadId: branchResult.id,
       });
       await saveRecord(stateDir, newRecord, recordChains);
-      state = buildSessionState(catalog, threadRow);
-      applyInitialConfig(catalog, state, args.initialConfig);
+      state = probeState;
     }
     checkAbort(signal);
 
@@ -830,6 +856,8 @@ export function createAlmaBackend(options = {}) {
         }
         if (configOptions.configId === 'model') {
           state.model = configOptions.value === '' ? null : configOptions.value;
+          state.confirmed = true;
+          state.verified = true;
           normalizeSelection(catalog, state);
         } else if (configOptions.configId === 'reasoning_effort') {
           state.reasoningEffort = configOptions.value === '' ? null : configOptions.value;
@@ -850,7 +878,7 @@ export function createAlmaBackend(options = {}) {
       timeouts,
       signal,
       ...(threadInfo ? { threadId: threadInfo.threadId, workspaceId: threadInfo.workspaceId, workspacePath: threadInfo.workspacePath } : {}),
-      getTurnOptions: () => ({ model: state.model, reasoningEffort: state.reasoningEffort }),
+      getTurnOptions: () => ({ model: state.model, reasoningEffort: state.reasoningEffort, confirmed: state.confirmed, verified: state.model ? state.verified : true }),
       ...(stateDir && action === 'new'
         ? {
             ensureRecord: async (info) => {
@@ -866,6 +894,7 @@ export function createAlmaBackend(options = {}) {
             },
           }
         : {}),
+      requireExplicitSelection: turnSelectionPolicy.requireExplicitSelection === true,
       initialTitle: threadRow && typeof threadRow.title === 'string' ? threadRow.title : undefined,
       usageLedger: ledger,
     });
@@ -1054,5 +1083,6 @@ export function createAlmaBackend(options = {}) {
     listSessions,
     setTitle,
     setArchived,
+    setTurnSelectionPolicy,
   };
 }

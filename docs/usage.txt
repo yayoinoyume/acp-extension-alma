@@ -164,9 +164,16 @@ Lody 的自定义 ACP 命令按 POSIX 风格分词后直接启动 argv，不经�
   经 configOptions 和 session/set_config_option 切换。真正发起回合前一次性固定本轮选择：
   新线程的 POST /api/threads 与随后的 generate_response 携带同一个完整 model
   （providerId:modelId）和同一个该模型支持的 reasoningEffort，首轮与后续回合因此一致。
-  未选模型时不发送 model，沿用 Alma 自己的默认模型；下拉里的 "Alma default" 就是这一含义。
-  选择不在 /api/models 中、档位不属于所选模型、或只给档位不给模型时，会在建线程和生成之前
-  返回明确错误（invalid params），不会悄悄换成全局模型、第一项或另一个型号，用户重新选择后可重试。
+  下拉里的 "Alma default"（空值选项）是显式选择：照旧沿用 Alma 自己的默认模型，并记为已选择。
+  Lody 会话没有已确认的选择（既没下发型号，也没选 "Alma default"）时，initialize、
+  session/new 的 configOptions 探测和 session/set_config_option 都正常，但第一轮会在建线程和
+  调用生成之前被拒绝（invalid params），等用户选好模型后重试；非 Lody 的独立调用方仍可有意
+  使用 Alma 默认模型。
+  型号不在 /api/models 中、档位不属于所选模型、只给档位不给模型，或 modelId 与
+  configOptionValues.model 给出两个不同型号时，都在建线程和生成之前返回明确错误，
+  不会悄悄换成全局模型、第一项或另一个型号。
+  /api/models 不可用时不会把任何选择当成已验证：显式型号在打开会话时即报错；线程记录里的
+  旧型号会保留但拒绝生成，直到目录恢复或用户重新选择。
   档位只来自 /api/models 的能力声明（例如本机 DeepSeek Flash 为 low/high/max），
   不读取宿主私有设置，也不对模型名做字符串映射。
 - Lody 扩展：_lody/session/usage_update（多模型累计 modelUsage、delta、
@@ -193,12 +200,16 @@ Lody 的自定义 ACP 命令按 POSIX 风格分词后直接启动 argv，不经�
 - 不支持原生（真正隐藏的）归档：只宣告 title-marker，不修改 gtdStatus，也不级联任何线程；
   代价是已归档线程在 Alma 自己的列表里仍可能可见。
 - 不发布 npm 包、不部署、不合并生产分支。
-- 尚未在真实 Lody 界面完成端到端验收；本批次只核对到本机真实 Alma 的 GET /api/models 与
-  适配器的选择逻辑（只读，不消费模型），真实会话里的模型回执需在真机验收中取得。
-- 会话中途改选的模型/档位只在后续回合生效：适配器只在建线程时把选择写进 Alma 线程。
-  恢复时以宿主重发的选择为准（Lody 在 session/new、load、resume、fork 都会重发
-  _meta.lody.sessionConfig），否则用线程自己记录的 model / reasoningEffort。
-  Alma 的分支接口只复制线程的 model、不复制 reasoningEffort，分支上的档位同样由宿主重发覆盖。
+- 尚未在真实 Lody 界面完成端到端验收；本批次核对到本机真实 Alma 的 GET /api/models、
+  线程记录字段与适配器的选择逻辑（只读，不消费模型），真实会话里的模型回执需在真机验收中取得。
+- 恢复与分支只沿用可核实的线程选择：Lody 只在有 modelId 或非空配置项时才生成
+  _meta.lody.sessionConfig，所以它在 load、resume、fork 时既可能重发选择，也可能不发送；
+  适配器不用 sessionConfig 是否存在来判断宿主身份，也不假定它一定重发。没有重发时使用
+  线程自己记录的 model / reasoningEffort，且该型号必须仍在本机 /api/models 中，
+  否则拒绝生成，而不是退回默认模型。
+- 会话中途改选的模型由 Alma 自己写回线程记录：Alma 每次非 ephemeralModel 的生成都会更新
+  thread.model，适配器不额外写；reasoningEffort 不在每次生成时回写，恢复时以宿主重发
+  或线程记录为准。Alma 的分支接口会复制线程的 model 和非空 reasoningEffort。
 
 九、常见错误
 ------------

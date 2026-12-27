@@ -374,3 +374,30 @@ export function readClientCapabilities(raw) {
     subagentEvents: versionOne(lody.subagentEvents),
   };
 }
+
+export function normalizeLodySessionConfig(raw) {
+  if (raw === undefined || raw === null) return {};
+  if (!isPlainObject(raw) || raw.version !== 1) throw new Error("Invalid params: _meta.lody.sessionConfig");
+  const values = raw.configOptionValues === undefined ? {} : raw.configOptionValues;
+  if (!isPlainObject(values)) throw new Error("Invalid params: _meta.lody.sessionConfig.configOptionValues");
+  for (const value of Object.values(values)) {
+    if (typeof value !== "string" && typeof value !== "boolean") throw new Error("Invalid params: _meta.lody.sessionConfig.configOptionValues must hold strings or booleans");
+  }
+  const modelId = readSessionValue(raw.modelId, "modelId") || null;
+  const configModel = readSessionValue(values.model, "configOptionValues.model");
+  const configEffort = readSessionValue(values.reasoning_effort, "configOptionValues.reasoning_effort");
+  if (modelId !== null && configModel !== null && modelId !== configModel) {
+    throw new Error("Invalid params: _meta.lody.sessionConfig modelId " + modelId + " conflicts with configOptionValues.model " + JSON.stringify(configModel));
+  }
+  const initial = {};
+  if (modelId !== null) initial.model = modelId;
+  else if (configModel !== null) initial.model = configModel;
+  if (configEffort !== null) initial.reasoning_effort = configEffort;
+  return initial;
+}
+
+function readSessionValue(value, label) {
+  if (value === undefined) return null;
+  if (typeof value !== "string") throw new Error("Invalid params: _meta.lody.sessionConfig " + label + " must be a string");
+  return value;
+}

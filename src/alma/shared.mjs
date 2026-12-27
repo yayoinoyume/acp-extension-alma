@@ -273,14 +273,20 @@ export function toolNameOf(part) {
   return part.type.slice(5) || 'tool';
 }
 
-export function freezeTurnSelection(raw) {
-  if (raw === undefined || raw === null) return { model: null, reasoningEffort: null };
+export function freezeTurnSelection(raw, policy) {
+  const required = policy !== undefined && policy !== null && policy.requireExplicitSelection === true;
+  if (raw === undefined || raw === null) {
+    if (required) throw almaError('No Alma model has been selected for this session; choose a model and retry', 'ALMA_MODEL_REQUIRED');
+    return { model: null, reasoningEffort: null };
+  }
   if (typeof raw !== 'object' || Array.isArray(raw)) throw almaError('Turn selection must be an object', 'ALMA_INVALID_PARAMS');
   const model = raw.model === undefined || raw.model === null || raw.model === '' ? null : raw.model;
   if (model !== null && (typeof model !== 'string' || !model)) throw almaError('Turn selection model must be a non-empty string', 'ALMA_INVALID_PARAMS');
   const reasoningEffort = raw.reasoningEffort === undefined || raw.reasoningEffort === null || raw.reasoningEffort === '' ? null : raw.reasoningEffort;
   if (reasoningEffort !== null && (typeof reasoningEffort !== 'string' || !reasoningEffort)) throw almaError('Turn selection reasoningEffort must be a non-empty string', 'ALMA_INVALID_PARAMS');
   if (reasoningEffort !== null && model === null) throw almaError('reasoningEffort requires an explicit Alma model', 'ALMA_INVALID_PARAMS');
+  if (model !== null && raw.verified === false) throw almaError('The selected Alma model is not confirmed by /api/models: ' + model, 'ALMA_MODEL_UNVERIFIED');
+  if (model === null && required && raw.confirmed !== true) throw almaError('No Alma model has been selected for this session; choose a model and retry', 'ALMA_MODEL_REQUIRED');
   return { model, reasoningEffort };
 }
 
