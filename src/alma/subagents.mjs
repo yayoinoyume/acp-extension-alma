@@ -1,8 +1,25 @@
+import { isToolPart, mapToolStatus, toolNameOf } from './shared.mjs';
+
 const TERMINAL_STATES = new Set(['completed', 'failed', 'cancelled']);
 const TOOL_TERMINAL_STATUSES = new Set(['completed', 'failed']);
 
 export function subagentSupport() {
   return { stream: ['text', 'thought', 'tool'], progress: false, outputRead: 'final_tail', cancel: true };
+}
+
+export function selectFinalParts(parts, alreadyStreamedText) {
+  if (!Array.isArray(parts)) return [];
+  if (!alreadyStreamedText) return parts;
+  return parts.filter((part) => isToolPart(part));
+}
+
+function outputMarker(value) {
+  if (typeof value === 'string') return value.slice(0, 1200);
+  try {
+    return JSON.stringify(value).slice(0, 1200);
+  } catch {
+    return '';
+  }
 }
 
 function partLooksFailed(parts) {
@@ -57,6 +74,7 @@ export function createSubagentRegistry(options = {}) {
         state: 'running',
         reason: null,
         tools: new Map(),
+        parts: new Map(),
       };
     if (typeof context.parentToolCallId === 'string' && context.parentToolCallId) task.parentToolCallId = context.parentToolCallId;
     if (typeof context.subagentMessageId === 'string' && context.subagentMessageId) task.subagentMessageId = context.subagentMessageId;
@@ -100,6 +118,7 @@ export function createSubagentRegistry(options = {}) {
     existing.state = failed ? 'failed' : 'completed';
     existing.reason = failed ? 'subagent-error' : null;
     existing.tools.clear();
+    if (typeof context.subagentMessageId === 'string' && context.subagentMessageId) existing.parts.delete(context.subagentMessageId);
     seenSeq.delete(existing.subagentMessageId);
     return { task: snapshot(existing), closed: true };
   }
@@ -111,15 +130,78 @@ export function createSubagentRegistry(options = {}) {
     const fresh = !previous;
     const changed = !previous || previous.status !== status;
     if (!fresh && !changed) return { fresh: false, changed: false };
-    if (TOOL_TERMINAL_STATUSES.has(status)) task.tools.delete(toolCallId);
-    else task.tools.set(toolCallId, { status });
+    task.tools.set(toolCallId, TOOL_TERMINAL_STATUSES.has(status) ? { status, closed: true } : { status });
     return { fresh, changed };
+  }
+
+  function partMap(task, messageId) {
+    let map = task.parts.get(messageId);
+    if (!map) {
+      map = new Map();
+      task.parts.set(messageId, map);
+    }
+    return map;
+  }
+
+  function observeToolPart(taskId, messageId, partIndex, part) {
+    const task = tasks.get(taskId);
+    if (!task || TERMINAL_STATES.has(task.state)) return null;
+    if (typeof messageId !== 'string' || !messageId) return null;
+    if (!part || typeof part !== 'object' || !isToolPart(part)) return null;
+    const explicit = typeof part.toolCallId === 'string' && part.toolCallId ? part.toolCallId : null;
+    const index = Number.isInteger(partIndex) && partIndex >= 0 ? partIndex : null;
+    let toolCallId = explicit;
+    if (index !== null) {
+      const map = partMap(task, messageId);
+      if (!map.has(index)) map.set(index, explicit || messageId + ':' + index);
+      if (!toolCallId) toolCallId = map.get(index) || null;
+    }
+    if (!toolCallId) return null;
+    const status = mapToolStatus(part.state);
+    const observed = observeTool(taskId, toolCallId, status);
+    return { toolCallId, name: toolNameOf(part), status, fresh: observed.fresh, changed: observed.changed, output: part.output, errorText: part.errorText };
+  }
+
+  function observeToolDelta(taskId, messageId, delta) {
+    const task = tasks.get(taskId);
+    if (!task || TERMINAL_STATES.has(task.state)) return null;
+    if (!delta || typeof delta !== 'object') return null;
+    if (typeof messageId !== 'string' || !messageId) return null;
+    const explicit = typeof delta.toolCallId === 'string' && delta.toolCallId ? delta.toolCallId : null;
+    let toolCallId = explicit;
+    if (!toolCallId) {
+      const index = Number.isInteger(delta.partIndex) && delta.partIndex >= 0 ? delta.partIndex : null;
+      if (index === null) return null;
+      const map = task.parts.get(messageId);
+      if (!map) return null;
+      toolCallId = map.get(index) || null;
+      if (!toolCallId) return null;
+    }
+    const updates = delta.updates && typeof delta.updates === 'object' ? delta.updates : null;
+    const rawState = typeof delta.state === 'string' ? delta.state : updates && typeof updates.state === 'string' ? updates.state : null;
+    if (!rawState) return null;
+    const status = mapToolStatus(rawState);
+    const output = delta.output !== undefined ? delta.output : updates && updates.output !== undefined ? updates.output : undefined;
+    const errorText = typeof delta.errorText === 'string' ? delta.errorText : updates && typeof updates.errorText === 'string' ? updates.errorText : null;
+    const marker = output === undefined ? null : outputMarker(output);
+    const observed = observeTool(taskId, toolCallId, status);
+    const record = task.tools.get(toolCallId);
+    const outputChanged = marker !== null && (!record || record.marker !== marker);
+    if (record && marker !== null) record.marker = marker;
+    const changed = observed.changed || outputChanged;
+    if (!changed) return null;
+    return { toolCallId, status, fresh: observed.fresh, changed, output, errorText };
   }
 
   function openTools(taskId) {
     const task = tasks.get(taskId);
     if (!task) return [];
-    return [...task.tools.keys()];
+    const open = [];
+    for (const [toolCallId, record] of task.tools) {
+      if (record && record.closed === true) continue;
+      open.push(toolCallId);
+    }
+    return open;
   }
 
   function owns(taskId) {
@@ -137,6 +219,7 @@ export function createSubagentRegistry(options = {}) {
     task.state = state;
     task.reason = typeof reason === 'string' && reason ? reason : null;
     task.tools.clear();
+    task.parts.clear();
     return true;
   }
 
@@ -147,6 +230,7 @@ export function createSubagentRegistry(options = {}) {
       task.state = state;
       task.reason = typeof reason === 'string' && reason ? reason : null;
       task.tools.clear();
+      task.parts.clear();
       closed.push(task.taskId);
     }
     return closed;
@@ -165,5 +249,5 @@ export function createSubagentRegistry(options = {}) {
     return out;
   }
 
-  return { setThread, observeAdded, acceptDeltas, observeCompleted, observeTool, openTools, owns, close, closeAll, get, live };
+  return { setThread, observeAdded, acceptDeltas, observeCompleted, observeTool, observeToolPart, observeToolDelta, openTools, owns, close, closeAll, get, live };
 }

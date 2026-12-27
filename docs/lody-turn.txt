@@ -129,9 +129,19 @@ openNativeTools({
 --------------
 - 以真实 taskId 登记，保留 parentToolCallId 层级与 model / reasoningEffort 归属信息。
 - 增量按 seq 去重并按序应用；无 seq 的帧按到达顺序应用。
-- 工具调用按真实 toolCallId 登记；同状态重复帧不重发，状态变化出 update。
-- 子任务完成即闭合；最终 parts 带 output-error / output-denied 时闭合为 failed；
-  未闭合的工具调用在闭合时统一补 failed。
+- 工具归属按"taskId + 子任务消息"的独立作用域维护 partIndex → toolCallId：已有 parts 与
+  增量 part_add 两处都登记（含位置 0）；显式 toolCallId 始终优先，只有位置的结果/状态
+  增量按本条消息的映射解析；未知位置与互相矛盾的位置输入一律不匹配、不新建工具；
+  绝不按工具名、文本或出现次数合并。
+- 工具的输入、结果与错误通过 _lody/subagents/event 里宿主实际校验通过的结构回传：
+  tool_call / tool_call_update 的 status 与 content 文本块（该通道的校验器不含 rawOutput，
+  故输出与错误统一放进 content）；同状态且无新输出的重复帧不重发。
+- 子任务完成即闭合；最终 parts 里带 output-error / output-denied 的工具闭合为 failed；
+  只有真正仍未收到终态的工具才在收尾补 failed，已成功的工具不会被补报失败。
+  最终 parts 的文本若已流式呈现就不再重复输出，但仍逐条对账其中的工具，避免误判。
+- 取消子任务成功后（宿主发起 _lody/subagents/cancel）补发 cancelled 快照并闭合其未完成
+  工具；只在当前回合的通知通道可用时发送，不跨回合臆造事件。
+- 回合结束的 idle 活动快照在子任务闭合之后发送，backgroundTaskCount 反映真实剩余数量。
 - 回合失败、取消、超时会把仍在运行的子任务闭合，闭合事件走强制通道，不被取消门挡掉。
 - 没有 added 帧、未登记过的 taskId 不产生任何事件：不发虚假 running 快照，也不输出
   无法归属的内容。
@@ -157,7 +167,9 @@ openNativeTools({
 
 覆盖：插话顺序匹配与相邻同文、重复帧与迟到回放、独立结算与丢弃、空闲/已终止时拒绝
 插话、原生工具字段（空列表保留、不自动只读、显式 readOnly 透传、类型校验、拒绝覆盖）、
-插话帧形状、终止分类（主动停止 vs 真实错误）、交接连接只关闭一次、子任务层级、增量
+插话帧形状、终止分类（主动停止 vs 真实错误）、交接连接只关闭一次、子任务层级、
+子任务工具位置映射（仅 partIndex 的成功与失败结果、同位置跨任务与跨消息复用、重复帧、
+未知位置、取消后迟到）、最终 parts 对账（已流式文本不重复但工具仍逐条对账）、增量
 去重、终态闭合、失败闭合工具、跨线程归属，以及真实 session 对象在无回合时的拒绝。
 
 真实验收属于第二段：在真实 Lody + 真实 Alma 上核对长回合插话、取消、工具流与子任务，

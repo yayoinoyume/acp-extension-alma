@@ -296,3 +296,107 @@ test('a real session refuses steering and subagent cancellation without a runnin
   await assert.rejects(session.cancelSubagent({ taskId: 'task-a' }), (err) => err.code === 'ALMA_NOT_FOUND');
   await session.close();
 });
+
+
+test('subagent tools resolve partIndex-only output deltas and close on success', () => {
+  const registry = createSubagentRegistry();
+  registry.setThread(THREAD);
+  assert.equal(typeof registry.observeToolPart, 'function');
+  assert.equal(typeof registry.observeToolDelta, 'function');
+  registry.observeAdded({
+    context: { taskId: 'task-a', threadId: THREAD, subagentMessageId: 'msg-a' },
+    message: { id: 'msg-a', role: 'assistant', parts: [{ type: 'tool-Bash', toolCallId: 'call-1', state: 'input-available' }] },
+  });
+  const registered = registry.observeToolPart('task-a', 'msg-a', 0, { type: 'tool-Bash', toolCallId: 'call-1', state: 'input-available' });
+  assert.equal(registered.toolCallId, 'call-1');
+  const completed = registry.observeToolDelta('task-a', 'msg-a', { type: 'tool_output_set', partIndex: 0, state: 'output-available', output: { stdout: 'ok' } });
+  assert.equal(completed.toolCallId, 'call-1');
+  assert.equal(completed.status, 'completed');
+  assert.equal(completed.changed, true);
+  assert.deepEqual(completed.output, { stdout: 'ok' });
+  assert.deepEqual(registry.openTools('task-a'), []);
+});
+
+test('subagent tools close as failed from a partIndex-only error delta', () => {
+  const registry = createSubagentRegistry();
+  registry.setThread(THREAD);
+  registry.observeAdded({ context: { taskId: 'task-a', threadId: THREAD, subagentMessageId: 'msg-a' }, message: {} });
+  registry.observeToolPart('task-a', 'msg-a', 1, { type: 'tool-Bash', toolCallId: 'call-2', state: 'input-available' });
+  const failed = registry.observeToolDelta('task-a', 'msg-a', { type: 'tool_output_set', partIndex: 1, state: 'output-error', errorText: 'boom' });
+  assert.equal(failed.toolCallId, 'call-2');
+  assert.equal(failed.status, 'failed');
+  assert.equal(failed.errorText, 'boom');
+  assert.deepEqual(registry.openTools('task-a'), []);
+});
+
+test('the same part index resolves per task and per subagent message', () => {
+  const registry = createSubagentRegistry();
+  registry.setThread(THREAD);
+  registry.observeAdded({ context: { taskId: 'task-a', threadId: THREAD, subagentMessageId: 'msg-a' }, message: {} });
+  registry.observeAdded({ context: { taskId: 'task-b', threadId: THREAD, subagentMessageId: 'msg-b' }, message: {} });
+  registry.observeToolPart('task-a', 'msg-a', 0, { type: 'tool-Bash', toolCallId: 'call-a' });
+  registry.observeToolPart('task-a', 'msg-a-2', 0, { type: 'tool-Bash', toolCallId: 'call-a-2' });
+  registry.observeToolPart('task-b', 'msg-b', 0, { type: 'tool-Bash', toolCallId: 'call-b' });
+  assert.equal(registry.observeToolDelta('task-a', 'msg-a', { type: 'tool_output_set', partIndex: 0, state: 'output-available' }).toolCallId, 'call-a');
+  assert.equal(registry.observeToolDelta('task-a', 'msg-a-2', { type: 'tool_output_set', partIndex: 0, state: 'output-available' }).toolCallId, 'call-a-2');
+  assert.equal(registry.observeToolDelta('task-b', 'msg-b', { type: 'tool_output_set', partIndex: 0, state: 'output-available' }).toolCallId, 'call-b');
+  assert.deepEqual(registry.openTools('task-a'), []);
+  assert.deepEqual(registry.openTools('task-b'), []);
+});
+
+test('duplicate partIndex-only frames stay silent and unknown positions stay unknown', () => {
+  const registry = createSubagentRegistry();
+  registry.setThread(THREAD);
+  registry.observeAdded({ context: { taskId: 'task-a', threadId: THREAD, subagentMessageId: 'msg-a' }, message: {} });
+  registry.observeToolPart('task-a', 'msg-a', 0, { type: 'tool-Bash', toolCallId: 'call-1' });
+  const first = registry.observeToolDelta('task-a', 'msg-a', { type: 'tool_output_set', partIndex: 0, state: 'output-available' });
+  assert.equal(first.changed, true);
+  const duplicate = registry.observeToolDelta('task-a', 'msg-a', { type: 'tool_output_set', partIndex: 0, state: 'output-available' });
+  assert.equal(duplicate, null);
+  assert.equal(registry.observeToolDelta('task-a', 'msg-a', { type: 'tool_output_set', partIndex: 9, state: 'output-available' }), null);
+  registry.observeToolPart('task-a', 'msg-a', 1, { type: 'tool-Bash', toolCallId: 'call-3', state: 'input-available' });
+  assert.equal(registry.observeToolDelta('task-a', 'msg-a', { type: 'tool_output_set', partIndex: 1, state: 'output-available', output: { stdout: 'same' } }).changed, true);
+  assert.equal(registry.observeToolDelta('task-a', 'msg-a', { type: 'tool_output_set', partIndex: 1, state: 'output-available', output: { stdout: 'same' } }), null);
+  assert.deepEqual(registry.openTools('task-a'), []);
+});
+
+test('a tool part without an explicit id keeps a message-scoped positional id', () => {
+  const registry = createSubagentRegistry();
+  registry.setThread(THREAD);
+  registry.observeAdded({ context: { taskId: 'task-a', threadId: THREAD, subagentMessageId: 'msg-a' }, message: {} });
+  assert.equal(registry.observeToolPart('task-a', 'msg-a', 0, { type: 'tool-Bash', state: 'input-streaming' }).toolCallId, 'msg-a:0');
+  assert.equal(registry.observeToolDelta('task-a', 'msg-a', { type: 'tool_output_set', partIndex: 0, state: 'output-available' }).toolCallId, 'msg-a:0');
+  assert.deepEqual(registry.openTools('task-a'), []);
+});
+
+test('an explicit tool id wins for its event while the positional mapping stays bound', () => {
+  const registry = createSubagentRegistry();
+  registry.setThread(THREAD);
+  registry.observeAdded({ context: { taskId: 'task-a', threadId: THREAD, subagentMessageId: 'msg-a' }, message: {} });
+  registry.observeToolPart('task-a', 'msg-a', 0, { type: 'tool-Bash', toolCallId: 'call-1' });
+  assert.equal(registry.observeToolPart('task-a', 'msg-a', 0, { type: 'tool-Bash', toolCallId: 'call-2' }).toolCallId, 'call-2');
+  assert.equal(registry.observeToolDelta('task-a', 'msg-a', { type: 'tool_output_set', partIndex: 0, state: 'output-available' }).toolCallId, 'call-1');
+});
+
+test('a cancelled subagent ignores late partIndex-only frames', () => {
+  const registry = createSubagentRegistry();
+  registry.setThread(THREAD);
+  registry.observeAdded({ context: { taskId: 'task-a', threadId: THREAD, subagentMessageId: 'msg-a' }, message: {} });
+  registry.observeToolPart('task-a', 'msg-a', 0, { type: 'tool-Bash', toolCallId: 'call-1' });
+  assert.equal(registry.close('task-a', 'cancelled', 'host-cancelled'), true);
+  assert.equal(registry.observeToolDelta('task-a', 'msg-a', { type: 'tool_output_set', partIndex: 0, state: 'output-error', errorText: 'late' }), null);
+  assert.deepEqual(registry.openTools('task-a'), []);
+});
+
+test('final parts keep their tools even when the text was already streamed', async () => {
+  const { selectFinalParts } = await import('../../src/alma/subagents.mjs');
+  assert.equal(typeof selectFinalParts, 'function');
+  const parts = [
+    { type: 'text', text: 'done' },
+    { type: 'reasoning', text: 'thought' },
+    { type: 'tool-Bash', toolCallId: 'call-1', state: 'output-available' },
+  ];
+  assert.deepEqual(selectFinalParts(parts, false), parts);
+  assert.deepEqual(selectFinalParts(parts, true), [parts[2]]);
+  assert.deepEqual(selectFinalParts(null, true), []);
+});
