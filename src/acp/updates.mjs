@@ -26,7 +26,7 @@ function normalizeContentBlock(block) {
     return out;
   }
   if (block.type === "image" || block.type === "audio") {
-    if (typeof block.data !== "string" || typeof block.mimeType !== "string") return null;
+    if (typeof block.data !== "string" || block.data.length === 0 || typeof block.mimeType !== "string") return null;
     const out = { type: block.type, data: block.data, mimeType: block.mimeType };
     if (typeof block.uri === "string") out.uri = block.uri;
     return out;

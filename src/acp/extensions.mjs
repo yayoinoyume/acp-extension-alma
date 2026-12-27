@@ -14,6 +14,7 @@ const STEER_UPSTREAM_TURNS = new Set(["same", "handoff"]);
 const STEER_CONFIG_POLICIES = new Set(["active", "apply"]);
 const GOAL_ACTIONS = new Set(["set", "pause", "resume", "clear"]);
 const GOAL_CONTROL_ACTIONS = new Set(["pause", "clear"]);
+const GOAL_PROMPT_ACTIONS = new Set(["set", "resume"]);
 const GOAL_STATUSES = new Set(["active", "paused", "blocked", "limited", "complete"]);
 const PERMISSION_OPTION_KINDS = new Set(["allow_once", "allow_always", "reject_once", "reject_always"]);
 const TOOL_KINDS = new Set(["read", "edit", "delete", "move", "search", "execute", "think", "fetch", "switch_mode", "other"]);
@@ -111,7 +112,15 @@ export function projectLodyExtensions(declared, support) {
     const control = Array.isArray(declared.goal.controlActions)
       ? declared.goal.controlActions.filter((action) => GOAL_CONTROL_ACTIONS.has(action) && actions.includes(action))
       : [];
-    if (control.length > 0) out.goal = { version: 1, actions: control, controlActions: control };
+    const prompt = Array.isArray(declared.goal.promptActions)
+      ? declared.goal.promptActions.filter((action) => GOAL_PROMPT_ACTIONS.has(action) && actions.includes(action))
+      : [];
+    const advertised = actions.filter((action) => control.includes(action) || prompt.includes(action));
+    if (advertised.length > 0) {
+      out.goal = { version: 1, actions: advertised };
+      if (control.length > 0) out.goal.controlActions = control;
+      if (prompt.length > 0) out.goal.promptActions = prompt;
+    }
   }
   if (support.extensions.has("sessionHistory") && support.history && versionOne(declared.sessionHistory)) {
     out.sessionHistory = { version: 1 };
@@ -150,6 +159,49 @@ export function parseHistoryReadParams(params) {
   return { sessionId: readId(params.sessionId, "sessionId") };
 }
 
+export function normalizeHistoryResult(raw, sessionId) {
+  if (!isPlainObject(raw)) throw internalError("Invalid history result from backend");
+  if (raw.sessionId !== sessionId) throw internalError("History result does not belong to the requested session");
+  if (raw.threadId !== undefined && (typeof raw.threadId !== "string" || !raw.threadId)) throw internalError("Invalid history result from backend");
+  if (raw.title !== undefined && typeof raw.title !== "string") throw internalError("Invalid history result from backend");
+  if (raw.messageCount !== undefined) {
+    if (typeof raw.messageCount !== "number" || !Number.isSafeInteger(raw.messageCount) || raw.messageCount < 0) {
+      throw internalError("Invalid history result from backend");
+    }
+  }
+  if (!Array.isArray(raw.updates)) throw internalError("Invalid history result from backend");
+  const updates = [];
+  for (const update of raw.updates) {
+    if (!isPlainObject(update) || typeof update.sessionUpdate !== "string") throw internalError("Invalid history result from backend");
+    updates.push(update);
+  }
+  return { updates };
+}
+
+export function createSteerRegistry() {
+  const pending = new Set();
+  return {
+    register(steerId) {
+      if (pending.has(steerId)) throw invalidParams("Invalid params: steerId is already pending");
+      pending.add(steerId);
+    },
+    release(steerId) {
+      pending.delete(steerId);
+    },
+    takeApplied(steerId) {
+      if (!pending.has(steerId)) return false;
+      pending.delete(steerId);
+      return true;
+    },
+    has(steerId) {
+      return pending.has(steerId);
+    },
+    clear() {
+      pending.clear();
+    },
+  };
+}
+
 export function parseGoalParams(params) {
   if (!isPlainObject(params)) throw invalidParams("Invalid params");
   const sessionId = readId(params.sessionId, "sessionId");
@@ -162,6 +214,20 @@ export function parseGoalParams(params) {
   }
   if (params.objective !== undefined && params.objective !== null) throw invalidParams("Invalid params: objective");
   return { sessionId, action: params.action };
+}
+
+export function parseGoalControlMeta(raw) {
+  if (raw === undefined || raw === null) return null;
+  if (!isPlainObject(raw) || raw.version !== 1) throw invalidParams("Invalid params: _meta.lody.goalControl");
+  if (typeof raw.action !== "string" || !GOAL_ACTIONS.has(raw.action)) throw invalidParams("Invalid params: _meta.lody.goalControl action");
+  if (raw.action === "set") {
+    if (typeof raw.objective !== "string" || raw.objective.trim().length === 0 || raw.objective.length > 100000) {
+      throw invalidParams("Invalid params: _meta.lody.goalControl objective");
+    }
+    return { action: "set", objective: raw.objective.trim() };
+  }
+  if (raw.objective !== undefined && raw.objective !== null) throw invalidParams("Invalid params: _meta.lody.goalControl objective");
+  return { action: raw.action };
 }
 
 export function normalizeGoalResult(raw) {
