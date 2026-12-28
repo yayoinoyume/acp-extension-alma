@@ -81,6 +81,8 @@ ACP 协议分发、MCP、回合与原生工具分别由 ACP / TURN / TOOLS 组�
   持久化开启时再加 forkAtTurn、sessionHistory、sessionArchive(mode=title-marker)。
   不宣告 compaction：本版本无法证明摘要模型与会话已核实模型一致（见第四节）。
 - 会话级 getTurnOptions() 返回 { model, reasoningEffort, verified, permissionMode, planMode }。
+- backend.shouldForwardPromptUpdate(update, locked)：prompt 转交使用的判断；只有真正带 title 字段的
+  session_info_update 才走原 shouldForwardTitleUpdate 标题锁，其它更新直接放行；不修改 update 本身。
 - backend.lodySupport = { permissionMode: true, planMode: false, client: true, extensions: [...] }；
   extensions 不是 _meta.lody 的键清单，而是“本轮新接线功能”的子集，只允许 steering、tasks、subagents、
   goal、sessionHistory 这五个名字（ACP 侧 extensions 白名单）。当前实际输出：
@@ -117,16 +119,24 @@ ACP 协议分发、MCP、回合与原生工具分别由 ACP / TURN / TOOLS 组�
   适配器用与查询相同的 goalSnapshot 转换 data.goal，再经 pushUpdate 发 session_info_update，只带
   _meta.lody.goal（不带 title、不带正文）：不会改标题，也不会把目标内容当成聊天消息。发送前仍经过
   ACP 的 normalizeGoalSnapshot 过滤，宿主按目标快照消费。
-- 字段映射：condition → objective；pausedAt / achievedAt → status（active / paused / complete，achieved 优先）；
+- 字段映射：condition → objective（不改写有效文本、不裁剪首尾空白；纯空白 condition 视为无效：查询返回
+  无目标，事件直接忽略，不会转成清空）；pausedAt / achievedAt → status（active / paused / complete，achieved 优先）；
   setAt（毫秒）→ createdAtEpochSeconds（向下取整到秒）；tokensSpent 仅在非负安全整数（包括 0）时映射为
   tokensUsed，其它值不映射该字段，但目标仍然有效。
 - 只认完整有效目标与明确的 null：
   · data.goal 是有效目标对象 → 发送目标快照（objective、status，以及可用时的 tokensUsed、createdAtEpochSeconds）。
   · data.goal === null → 发送 _meta.lody.goal = null，表示宿主清空目标显示。
-  · 缺少 goal 字段、目标不完整（无 condition，或 condition 为空/非字符串）、错线程（data.threadId 不等于
+  · 缺少 goal 字段、目标不完整（无 condition，或 condition 为空/纯空白/非字符串）、错线程（data.threadId 不等于
     当前线程）、已取消回合或已结束回合的迟到帧 → 直接忽略，不产生伪清空，也不影响其它会话。
-- 复用现有连接与既有取消/结束守卫：不新开 WebSocket、不轮询、不延长连接。只覆盖活跃回合的现有连接
-  生命周期；空闲时（没有回合连接）不会收到或推送更新。
+- 后端转交只对真正含 title 的 session_info_update 执行标题锁（shouldForwardPromptUpdate）：只带目标或其它
+  非标题元数据的通知在手动改名的锁定期仍照常转交，不改写标题、不伪造 titleSource；同时带自动标题与目标的
+  混合更新在锁定时仍整条拦截，不会放行自动标题；空标题（title 为 null 或空字符串）也受标题锁保护；
+  显式 titleSource=explicit 的人工标题更新照常转交。
+- 复用现有连接与既有取消/结束守卫：不新开 WebSocket、不轮询、不延长连接，不新增生成或目标控制。
+  只转发现有活动连接（活跃回合）里收到的事件：Alma 在回合结束后评估，连接关闭后才写入或广播的结果会错过，
+  之后可用 /goal show 查询已有目标。时序结论只核对过本机 Node 0.4.3076：server.mjs 第 11846 行 vns 的
+  第三个参数默认 0，第 14825 行评估调用为 vns(n, s)（不传第三个参数），所以该评估调用不增加计数，
+  已有的非零 tokensSpent 仍保留；不据此推广到 Go 路径或其他时序。
 - 只读既有目标：不开放 set、pause、resume 等会触发回合的新控制；原有 /goal、/goal show、/goal clear、
   目标查询与 backend.goalSnapshot 导出保持不变（backend 只重导出 commands.mjs 的同一函数）。
 
@@ -144,8 +154,11 @@ ACP 协议分发、MCP、回合与原生工具分别由 ACP / TURN / TOOLS 组�
    后端只读回该线程标题；与本地提炼一致时发一条 session_info_update 并带
    _meta.lody.titleSource=generated（宿主只采信带来源标记的标题）。读取失败不猜、不伪造，留到下一轮重试；
    一旦读了却与提炼不一致（Alma 自动标题或用户改了名），不覆盖、不再重试。
-7. 人工改名后锁定：setTitle 成功后置 explicit 锁，此后迟到或异来源的 session_info_update 被丢弃，
-   只保留 titleSource=explicit 的更新，避免异步覆盖人工标题。
+7. 人工改名后锁定：setTitle 成功后置 explicit 锁，此后迟到或异来源的标题更新（带 title 的
+   session_info_update）被丢弃，只保留 titleSource=explicit 的标题更新，避免异步覆盖人工标题。
+8. 后端转交由 shouldForwardPromptUpdate(update, locked) 判断（backend.mjs 导出，prompt 实际使用）：
+   只有真正带 title 字段的 session_info_update 才走原有 shouldForwardTitleUpdate 标题锁规则；
+   不带 title 的目标或其他元数据通知直接转交，不改写 update、不补 titleSource。
 
 七、跨组接线点（本组已完成的部分之外）
 ----------------------------------------
@@ -170,9 +183,9 @@ node --test --test-concurrency=1 --test-reporter=spec test/alma/lody-goal.test.m
 历史重放形状与拒绝、能力与 lodySupport 投影、工厂缺钩子的退化、归属拒绝、额外目录规则、
 permission_mode 与 goal 快照映射；不启动假服务、不建线程、不调用模型。
 临时目录由测试自己逐个创建，结束逐个删除文件和空目录，不在仓库留下产物。
-lody-goal.test.mjs 只做纯数据断言：直接导入生产的 goalSnapshot、goalUpdateFromFrame 与 ACP 的
-normalizeGoalSnapshot、createUpdateFilter，覆盖真实 Alma 字段、用量/0/非法值、暂停/达成、清空与无效帧；
-不启动服务、不建线程、不调用模型。
+lody-goal.test.mjs 只做纯数据断言：直接导入生产的 goalSnapshot、goalUpdateFromFrame、shouldForwardPromptUpdate 与
+ACP 的 normalizeGoalSnapshot、createUpdateFilter，覆盖真实 Alma 字段、用量/0/非法值、暂停/达成、清空、无效帧、
+纯空白 condition、标题锁（生成/手动/空标题/混合更新）与未锁定行为；不启动服务、不建线程、不调用模型。
 
 九、未验证与上游限制
 ----------------------
@@ -188,7 +201,8 @@ normalizeGoalSnapshot、createUpdateFilter，覆盖真实 Alma 字段、用量/0
   不把目录字符串当作已授予的访问权；本组已撤销该能力宣告，ACP 对非空输入明确拒绝。
 - 额外目录与 systemPrompt 的宿主侧真实传参形态、goal/compact/history 在真实 Lody 界面的可见结果，均未真机验证。
 - 目标实时状态与用量的真实 Lody 实聊观察（同线程目标更新、清空、跨会话隔离、实际型号显示）尚未验证，
-  待第二段真机验收；空闲（没有活跃回合连接）期间不会收到或推送更新。
+  待第二段真机验收；仅现有活动连接收到的目标事件可转发，空闲时与回合结束、连接关闭后的评估结果收不到，
+  已有目标可用 /goal show 查询。
 - steering 已由 CLI 入口传 turnCapabilities: { steer: true } 接线：后端用无副作用探针确认
   createAlmaSession 真的暴露 steer 后才宣告；cancelSubagent 仍为 false，因为原生 Task 停用，
   不凭方法存在宣称可发起或可读子任务。

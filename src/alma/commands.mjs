@@ -56,7 +56,7 @@ function isPlainObject(value) {
 }
 
 export function goalSnapshot(goal) {
-  if (!isPlainObject(goal) || typeof goal.condition !== 'string' || !goal.condition) return null;
+  if (!isPlainObject(goal) || typeof goal.condition !== 'string' || !goal.condition.trim()) return null;
   const status = goal.achievedAt ? 'complete' : goal.pausedAt ? 'paused' : 'active';
   const snapshot = { objective: goal.condition, status };
   if (typeof goal.setAt === 'number' && Number.isFinite(goal.setAt) && goal.setAt > 0) {

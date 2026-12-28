@@ -95,6 +95,12 @@ function buildPermissionOption(state) {
 
 export { goalSnapshot };
 
+export function shouldForwardPromptUpdate(update, locked) {
+  if (!isPlainObject(update) || update.sessionUpdate !== 'session_info_update') return true;
+  if (!Object.prototype.hasOwnProperty.call(update, 'title')) return true;
+  return shouldForwardTitleUpdate(update, locked);
+}
+
 function isDescendant(root, candidate) {
   const resolvedRoot = path.resolve(root);
   const resolvedCandidate = path.resolve(candidate);
@@ -1078,7 +1084,7 @@ export function createAlmaBackend(options = {}) {
         const distilledTitle = distillTitle(titleText);
         const onUpdate = promptOptions.onUpdate === undefined
           ? undefined
-          : (update) => (shouldForwardTitleUpdate(update, titleState.explicit) ? promptOptions.onUpdate(update) : Promise.resolve());
+          : (update) => (shouldForwardPromptUpdate(update, titleState.explicit) ? promptOptions.onUpdate(update) : Promise.resolve());
         const result = await internalSession.prompt({
           ...(parts !== undefined ? { parts, titleText: distilledTitle } : { text, titleText: distilledTitle }),
           ...(client ? { client } : {}),
