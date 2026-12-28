@@ -1,0 +1,167 @@
+Alma 原生工具与交互提问（Lody ACP 适配器）
+==========================================
+
+版本依据
+--------
+本文以本机安装的 Alma Server 0.4.3076（127.0.0.1:23001，lib/server.mjs）与随包 CLI
+resources/cli/alma 的实际行为为准，不引用未安装的上游版本。工具目录取自本机
+`alma tool list`（同一接口 GET /api/tools/list），实测 55 项。
+
+当前可用能力（如实）
+--------------------
+- 只读文件与搜索：Read、Glob、Grep
+- 网络读取：WebSearch、WebFetch
+- 交互提问：AskUserQuestion（宿主协商了 elicitation 且本轮提问订阅已建立时）
+- auto 模式额外可用：Write、Edit（用户为本会话显式选择，且 Alma 侧本来就不经过审批）
+
+已停用能力与原因
+----------------
+- Bash、BashOutput、KillShell：本机 Alma 0.4.3076 在执行命令前可能先由上游策略放行
+  （server.mjs 第 7243 行 wci/GSa、第 9162 行 rQ/bci；另有第 9160 行附近的命令风险分析模型
+  与全局工具分析模型路径）。适配器无法强制每条命令都进入本会话审批，也无法约束这些分析模型，
+  因此**不向 Alma 发送命令工具**。没有任何通道状态（unavailable/unproven/confirmed）能解锁它们。
+- Task、TaskOutput：子任务可能自行执行命令并走另一套模型，适配器无法约束，一并停用。
+- ToolSearch、Skill、SlashCommand：可间接载入或执行未核对工具与脚本，停用。
+- Browser*、ChromeRelay*：依赖浏览器中继、可能操作真实浏览器，停用。
+- Presentation*、widget*、pieChart、barChart：产物类，作用面未核对，停用。
+- 其余目录外或未列入只读/编辑/提问集合的工具一律不启用（允许清单是封闭的）。
+
+运行时不建立审批订阅，也不接管命令请求；不存在“把状态改成 confirmed 就放开命令”的路径。
+命令侧的回执构造与严格解析代码保留在 src/alma/handoff.mjs 并受测试覆盖，但当前不作为可用能力，
+也不会被 openNativeTools 激活。
+
+一、权限模式（permission_mode）
+-------------------------------
+| 值    | 含义                 | 本轮发给 Alma 的工具                                     |
+|-------|----------------------|---------------------------------------------------------|
+| ask   | 默认值               | 只读 + AskUserQuestion（提问通道建立且宿主支持 elicit 时） |
+| auto  | 用户为本会话明确选择 | 只读 + Write、Edit + AskUserQuestion（同上）               |
+| deny  | 明确关闭             | noTools=true，tools=[]，enabledMCPServerIds=[]           |
+
+deny 优先于计划模式：计划只读只在 ask/auto 下生效，deny 下始终是 noTools。
+计划只读（planMode）只给只读集合，不连接提问订阅。
+
+二、工具集合
+------------
+按真实目录取交集，目录里没有的工具不会启用：
+
+- readOnly：Read、Glob、Grep、WebSearch、WebFetch
+- edit（仅 auto）：Write、Edit
+- askQuestion：AskUserQuestion
+- blocked（任何模式都不启用）：Bash、BashOutput、KillShell、Task、TaskOutput、ToolSearch、
+  Skill、SlashCommand
+
+两个能力组独立：提问通道不可用只关 AskUserQuestion；宿主缺少 elicitation 只关提问。
+本版本不存在命令组，因此不建立 approvals 订阅，也不会因为提问通道故障而放开命令。
+
+三、真实交接协议（仅提问在用）
+------------------------------
+订阅（只读推送，客户端不在此通道发送任何内容）：
+- ws://<host>:<port>/ws/handoff/user-questions
+
+回执（HTTP POST）：
+- /api/handoff/user-questions   body: {requestId, response:{action, answers}}
+  action 只能是 accept / decline / cancel；accept 时 answers 为按题序的 {selected[], custom?}
+
+推送帧形状（上游原文）：
+- {type:"show", request:{requestId, threadId, source, questions, metadata}}
+- {type:"resolved", decision:{requestId, action, reason}}
+
+审批端点 /ws/handoff/tool-approvals 与 /api/handoff/tool-approvals 的协议（allow_once / deny /
+deny_with_reason、120 秒本地时限）在 handoff 层有完整实现与测试，但当前运行时不订阅、不使用。
+
+四、归属、截止时间与回执唯一性
+------------------------------
+- 只接管 request.threadId 与本轮 threadId 完全相等的 show；其他线程的 show 不归属、不记录证据、不回执。
+- 每个请求接管时记录精确截止时间；到达截止的同刻即失去归属，不需要等清扫。
+- 回执前必须通过同一次单次决策（按请求、通道、归属、截止时间校验）：已解决、已过期、已关闭、
+  正在回执或不属于本会话时，迟到的回答一律不 POST。
+- 同一 requestId 只允许一次回执；重复回答、重复 show、重复 resolved 都不会产生第二次 POST。
+  回执失败（非 409）时不重新开放该请求，只在到期时补一次 cancel。
+- 到期时若请求仍归本会话且尚未回执，最多发一次取消，并撤销挂起的客户端请求；
+  对已解决、不可归属或已关闭的请求不补发。
+- resolved 不带 threadId 时只结算本通道当前 pending 的同一 requestId；带 threadId 时必须与本线程一致。
+- 不主动枚举 /api/handoff/* 的全局队列，只消费实时推送。
+
+五、通道证据：只用本轮、本线程、本通道
+--------------------------------------
+0.4.3076 的交接通道只有推送，订阅建立时不发 hello 或确认帧。因此“WebSocket 打开”只代表
+“本轮可以尝试送达”，不代表“已经确认能收到”。提问通道按三态判定：
+
+- unavailable：升级失败、被拒或连接后立即关闭 → 关闭 AskUserQuestion。
+- unproven：连接建立、监听就绪，但本轮尚未收到本线程的合法 show → AskUserQuestion 可用，
+  首次真实问题到达即确认（不要求历史 show）。
+- confirmed：本轮收到过本线程的合法 show；首个 show 在同一帧内完成归属与表单处理。
+
+证据只属于本次 openNativeTools、当前活连接、当前线程、当前通道；没有进程级缓存，
+不跨线程/会话/回合共享，不因其他会话活动提升权限；断开、重连、异常、取消后重新从
+unavailable/unproven 开始。
+
+断开收尾：撤销在途请求、清掉计时器、关闭通道状态并提示“本回合不再弹出新的提问”；
+stderr 记录断开时的通道状态（unproven/confirmed）。只读工具不受影响，断开不会盲放行。
+
+六、什么时候降级，以及如何告知
+------------------------------
+- 提问通道不可用 → 关闭 AskUserQuestion；只读（auto 另加 Write/Edit）仍可用
+- 宿主未协商 elicitation → 关闭 AskUserQuestion；不牵连其他工具
+- 计划只读 → 只留 readOnly
+- deny → 无
+- 工具目录读取失败 → noTools（显式空列表，不回退 Alma 默认工具集），并提示“本轮不启用原生工具，
+  普通对话可继续”；回合中止按 ALMA_ABORTED 正常结束，不进入目录降级
+
+ask/auto 每轮都会带一条简短提示：“原生命令与子任务工具已停用：上游可能先自动放行或走独立分析模型，
+适配器无法保证每次审批经本会话。”
+
+七、AskUserQuestion 的表单还原
+------------------------------
+- 每题一个字段：question_0、question_1……；有选项时单选题用 oneOf、多选题用 array/anyOf。
+- 每题额外给一个 custom_N 自由输入字段，字段级 _meta.lody.elicitation 带
+  version=1 + customAnswerFor（指向原题）；缺 version 时本机 Lody 解析器会把该字段当成新题。
+- 表单头 _meta 声明 lody.elicitation.version=1 与 questions（question/header/options/
+  multiSelect/allowCustomAnswer）。
+- 回执约定（按本机 Lody 生产转换实测）：
+  - 单选：选项走 question_N；自填文本走 custom_N。
+  - 多选：question_N 是数组，允许恰好一个非选项文本，作为自填与已选选项分开
+    （如 ["A","自填"] → selected ["A"] + custom "自填"；["自填"] → selected [] + custom "自填"）。
+  - 非法一律 decline：两个以上非选项文本、重复选项、重复自填、数组与 custom_N 同时给自填、
+    选项越界或非字符串、单选同时给选项和自填、accept 时缺题。
+  - decline / cancel 原样映射；不把矛盾数据当成有效答案。
+
+八、已知限制（上游现状）
+------------------------
+- 命令审批无法在本版本受控：上游可能在交接之前就放行命令，且命令风险分析会走全局工具模型；
+  适配器既强制不了，也拦截不了，故整体停用命令与子任务。
+- Task/ToolSearch/Skill/SlashCommand 可间接执行命令或载入未核对工具，一并停用。
+- readOnly 字段在 Node 回合管线里只被透传、未被消费（server.mjs 无读取点）；计划只读由工具集合强制，
+  本适配器不发送该字段。
+- 交接订阅没有客户端可见的确认帧；confirmed 只代表“本轮已收到本线程真实 show”，不能跨回合复用。
+- Go 前置与 Node 直连的推送路径不同：本机 Go 前置在 23001 监听，两者差异未做真机对比。
+- 上游全局策略（security.autoApproveToolRequests、ALMA_HEADLESS 下的 ALMA_TOOL_APPROVAL、可信工作区等）
+  会跳过审批；适配器不读取、不修改这些设置，也不再以此作为启用命令的依据。
+
+九、剩余未实现项
+----------------
+- 命令执行与审批（Bash/BashOutput/KillShell）：需要上游提供“每条命令强制进入交接且分析模型可绑定/可约束”
+  的正式接口；在此之前不实现，也不以文档或提示代替。
+- 子任务（Task/TaskOutput）、工具发现（ToolSearch）、技能/斜线命令、浏览器与演示产物：同理未实现。
+- 审批回执协议（handoff 层）已实现并测试，但运行时不激活；待上游条件满足后可复用。
+
+十、未验证项
+------------
+- 真实 Lody 会话中的表单渲染、回传与取消、双会话归属隔离、断开收尾、权限切换：需在集成候选上
+  用真实 Lody + 真实 Alma 逐项操作。
+- 首个真实 show 的“同帧处理”由状态机与纯函数测试覆盖；真实帧流未验。
+- 自填字段与多选自填已用本机 Lody 生产函数（parseAskUserQuestionElicitationRequest 与
+  buildAskUserQuestionElicitationResponse）串联验证；真实表单交互未验。
+- 目录失败降级、中止与失败区分只在代码层实现，未做故障注入。
+- 未跑 npm test / npm run verify；未连接真实审批/提问通道。
+
+十一、接线点（供编排者）
+------------------------
+- bin/alma-acp.mjs 把 openNativeTools 传入 createAlmaBackend。
+- BACKEND 原样传给 createAlmaSession；TURN 在拿到 threadId 后、发送 generate_response 前调用：
+  await openNativeTools({baseUrl, threadId, sessionId, cwd, model, permissionMode, planMode, client, signal, onUpdate})
+  返回 {fields, close}；close 可 await、幂等。
+- fields 只含 noTools、tools、enabledMCPServerIds，均由本组按真实目录与固定允许清单计算，
+  TURN 不得覆盖 model、用户内容与线程。
+- client 由 ACP 注入；仅使用 elicit（提问）。requestPermission 当前不使用。

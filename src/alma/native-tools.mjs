@@ -1,0 +1,345 @@
+import path from 'node:path';
+import { almaError, connectWebSocket, resolveEndpoint, requestJson, sanitizeSnippet } from './shared.mjs';
+import {
+  HANDOFF_POST_PATHS,
+  buildElicitParams,
+  buildQuestionResponse,
+  createHandoffState,
+  frameTargetsChannel,
+  handoffSocketUrl,
+  parseHandoffFrame,
+} from './handoff.mjs';
+
+const CATALOG_TIMEOUT_MS = 10000;
+const CONNECT_TIMEOUT_MS = 10000;
+const POST_TIMEOUT_MS = 10000;
+const WS_OPEN = 1;
+const OPEN_KEYS = new Set(['baseUrl', 'threadId', 'sessionId', 'cwd', 'model', 'permissionMode', 'planMode', 'client', 'signal', 'onUpdate']);
+const DENY_FIELDS = Object.freeze({ noTools: true, tools: [], enabledMCPServerIds: [] });
+const READ_ONLY_LIST = 'Read/Glob/Grep/WebSearch/WebFetch';
+const PLAN_NOTE = '计划只读模式：仅启用只读原生工具（' + READ_ONLY_LIST + '）。';
+const COMMAND_RESTRICTION =
+  '原生命令与子任务工具（Bash/BashOutput/KillShell/Task/TaskOutput）已停用：本机 Alma 0.4.3076 可能在上游先自动放行或走独立分析模型，适配器无法保证每次审批经本会话';
+const QUESTION_REASON = '提问表单通道不可用：Alma 提问订阅未建立，未启用 AskUserQuestion';
+const ELICIT_REASON = '提问表单通道不可用：宿主未协商 elicitation 能力，未启用 AskUserQuestion';
+const READ_ONLY_TAIL = '仅保留只读工具';
+
+export const NATIVE_TOOL_SETS = Object.freeze({
+  readOnly: Object.freeze(['Read', 'Glob', 'Grep', 'WebSearch', 'WebFetch']),
+  edit: Object.freeze(['Write', 'Edit']),
+  askQuestion: Object.freeze(['AskUserQuestion']),
+  blocked: Object.freeze(['Bash', 'BashOutput', 'KillShell', 'Task', 'TaskOutput', 'ToolSearch', 'Skill', 'SlashCommand']),
+});
+
+export const CHANNEL_STATES = Object.freeze(['unavailable', 'unproven', 'confirmed']);
+
+export function channelStateOf(evidence) {
+  if (!isPlainObject(evidence)) throw almaError('Channel evidence must be an object', 'ALMA_INVALID_PARAMS');
+  if (typeof evidence.connected !== 'boolean') throw almaError('Channel evidence needs a connected boolean', 'ALMA_INVALID_PARAMS');
+  if (!evidence.connected) return 'unavailable';
+  return evidence.frames === true ? 'confirmed' : 'unproven';
+}
+
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function closeSocket(ws) {
+  if (!ws) return;
+  try {
+    ws.close();
+  } catch {}
+}
+
+function pickTools(catalog, allowed) {
+  const seen = new Set();
+  const tools = [];
+  for (const entry of catalog) {
+    if (typeof entry !== 'string' || !allowed.has(entry) || seen.has(entry)) continue;
+    seen.add(entry);
+    tools.push(entry);
+  }
+  return tools;
+}
+
+function makeFields(tools) {
+  if (tools.length === 0) return { noTools: true, tools: [], enabledMCPServerIds: [] };
+  return { noTools: false, tools, enabledMCPServerIds: [] };
+}
+
+function assertBoolean(input, key) {
+  if (input[key] !== undefined && typeof input[key] !== 'boolean') throw almaError(key + ' must be a boolean', 'ALMA_INVALID_PARAMS');
+  return input[key] === true;
+}
+
+function assertChannelState(input, key) {
+  const value = input[key] === undefined ? 'unavailable' : input[key];
+  if (!CHANNEL_STATES.includes(value)) throw almaError(key + ' must be unavailable, unproven or confirmed', 'ALMA_INVALID_PARAMS');
+  return value;
+}
+
+export function selectNativeToolFields(input) {
+  if (!isPlainObject(input)) throw almaError('Native tool selection input must be an object', 'ALMA_INVALID_PARAMS');
+  if (!Array.isArray(input.catalog)) throw almaError('Alma tool catalog must be an array', 'ALMA_INVALID_PARAMS');
+  const permissionMode = input.permissionMode === undefined ? 'ask' : input.permissionMode;
+  if (permissionMode !== 'ask' && permissionMode !== 'auto' && permissionMode !== 'deny') {
+    throw almaError('permissionMode must be ask, auto or deny', 'ALMA_INVALID_PARAMS');
+  }
+  const planMode = input.planMode === undefined ? false : input.planMode;
+  if (typeof planMode !== 'boolean') throw almaError('planMode must be a boolean', 'ALMA_INVALID_PARAMS');
+  const questionsState = assertChannelState(input, 'questionsState');
+  const canElicit = assertBoolean(input, 'canElicit');
+  if (permissionMode === 'deny') return { fields: { ...DENY_FIELDS }, note: null };
+  if (planMode) return { fields: makeFields(pickTools(input.catalog, new Set(NATIVE_TOOL_SETS.readOnly))), note: PLAN_NOTE };
+  const allowed = new Set(NATIVE_TOOL_SETS.readOnly);
+  if (permissionMode === 'auto') {
+    for (const name of NATIVE_TOOL_SETS.edit) allowed.add(name);
+  }
+  const reasons = [COMMAND_RESTRICTION];
+  if (questionsState !== 'unavailable' && canElicit) {
+    for (const name of NATIVE_TOOL_SETS.askQuestion) allowed.add(name);
+  } else {
+    reasons.push(questionsState === 'unavailable' ? QUESTION_REASON : ELICIT_REASON);
+  }
+  const tools = pickTools(input.catalog, allowed);
+  const readOnlyOnly = tools.every((name) => NATIVE_TOOL_SETS.readOnly.includes(name));
+  if (readOnlyOnly) reasons.push(READ_ONLY_TAIL);
+  return { fields: makeFields(tools), note: '原生工具受限：' + reasons.join('；') + '。' };
+}
+
+export async function fetchNativeToolCatalog(baseUrl, options) {
+  const settings = options === undefined ? {} : options;
+  if (!isPlainObject(settings)) throw almaError('Tool catalog options must be an object', 'ALMA_INVALID_PARAMS');
+  const timeoutMs = settings.timeoutMs === undefined ? CATALOG_TIMEOUT_MS : settings.timeoutMs;
+  if (typeof timeoutMs !== 'number' || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    throw almaError('Tool catalog timeout must be a positive number', 'ALMA_INVALID_PARAMS');
+  }
+  const data = await requestJson(baseUrl, 'GET', '/api/tools/list', undefined, { timeoutMs, signal: settings.signal });
+  const list = Array.isArray(data) ? data : isPlainObject(data) && Array.isArray(data.tools) ? data.tools : null;
+  if (!list) throw almaError('Alma returned an invalid tool catalog', 'ALMA_BAD_RESPONSE');
+  const names = [];
+  for (const entry of list) {
+    if (isPlainObject(entry) && typeof entry.name === 'string' && entry.name) names.push(entry.name);
+  }
+  return names;
+}
+
+function validateOpenArgs(raw) {
+  if (!isPlainObject(raw)) throw almaError('openNativeTools arguments must be an object', 'ALMA_INVALID_PARAMS');
+  for (const key of Object.keys(raw)) {
+    if (!OPEN_KEYS.has(key)) throw almaError('Unsupported openNativeTools field: ' + key, 'ALMA_INVALID_PARAMS');
+  }
+  if (typeof raw.baseUrl !== 'string' || !raw.baseUrl.trim()) throw almaError('openNativeTools requires a baseUrl string', 'ALMA_INVALID_PARAMS');
+  if (typeof raw.threadId !== 'string' || !raw.threadId) throw almaError('openNativeTools requires a threadId', 'ALMA_INVALID_PARAMS');
+  if (typeof raw.sessionId !== 'string' || !raw.sessionId) throw almaError('openNativeTools requires a sessionId', 'ALMA_INVALID_PARAMS');
+  if (raw.cwd !== undefined && (typeof raw.cwd !== 'string' || !path.isAbsolute(raw.cwd))) {
+    throw almaError('openNativeTools cwd must be an absolute path', 'ALMA_INVALID_PARAMS');
+  }
+  if (raw.model !== undefined && raw.model !== null && (typeof raw.model !== 'string' || !raw.model)) {
+    throw almaError('openNativeTools model must be a non-empty string', 'ALMA_INVALID_PARAMS');
+  }
+  const permissionMode = raw.permissionMode === undefined ? 'ask' : raw.permissionMode;
+  if (permissionMode !== 'ask' && permissionMode !== 'auto' && permissionMode !== 'deny') {
+    throw almaError('openNativeTools permissionMode must be ask, auto or deny', 'ALMA_INVALID_PARAMS');
+  }
+  const planMode = raw.planMode === undefined ? false : raw.planMode;
+  if (typeof planMode !== 'boolean') throw almaError('openNativeTools planMode must be a boolean', 'ALMA_INVALID_PARAMS');
+  if (raw.client !== undefined && raw.client !== null && (typeof raw.client !== 'object' || Array.isArray(raw.client))) {
+    throw almaError('openNativeTools client must be an object', 'ALMA_INVALID_PARAMS');
+  }
+  if (raw.onUpdate !== undefined && typeof raw.onUpdate !== 'function') {
+    throw almaError('openNativeTools onUpdate must be a function', 'ALMA_INVALID_PARAMS');
+  }
+  if (raw.signal !== undefined && (typeof raw.signal !== 'object' || raw.signal === null || typeof raw.signal.aborted !== 'boolean')) {
+    throw almaError('openNativeTools signal must be an AbortSignal', 'ALMA_INVALID_PARAMS');
+  }
+  return { permissionMode, planMode };
+}
+
+async function tryConnect(baseUrl, kind, signal) {
+  try {
+    return await connectWebSocket(handoffSocketUrl(baseUrl, kind), CONNECT_TIMEOUT_MS, signal);
+  } catch {
+    return null;
+  }
+}
+
+export async function openNativeTools(raw) {
+  const { permissionMode, planMode } = validateOpenArgs(raw);
+  const baseUrl = resolveEndpoint({ baseUrl: raw.baseUrl });
+  if (raw.signal && raw.signal.aborted) throw almaError('Alma request cancelled', 'ALMA_ABORTED');
+  const client = raw.client === undefined || raw.client === null ? null : raw.client;
+  const canElicit = client !== null && typeof client.elicit === 'function';
+  const notify = (note) => {
+    if (!note || typeof raw.onUpdate !== 'function') return;
+    try {
+      raw.onUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '⚠ ' + note } });
+    } catch {}
+  };
+  if (permissionMode === 'deny') return { fields: { ...DENY_FIELDS }, close: async () => {} };
+  let catalog;
+  try {
+    catalog = await fetchNativeToolCatalog(baseUrl, { signal: raw.signal });
+  } catch (err) {
+    if ((raw.signal && raw.signal.aborted) || (err && err.code === 'ALMA_ABORTED')) throw almaError('Alma request cancelled', 'ALMA_ABORTED');
+    const reason = err && typeof err.message === 'string' ? sanitizeSnippet(err.message) : 'unknown error';
+    notify('工具目录读取失败（' + reason + '）：本轮不启用任何原生工具，普通对话可继续。');
+    return { fields: { ...DENY_FIELDS }, close: async () => {} };
+  }
+  const wantsQuestions = !planMode && canElicit;
+  const questionsWs = wantsQuestions ? await tryConnect(baseUrl, 'questions', raw.signal) : null;
+  const questionsState = channelStateOf({ connected: questionsWs !== null && questionsWs.readyState === WS_OPEN, frames: false });
+  if (questionsState === 'unavailable') closeSocket(questionsWs);
+  const selected = selectNativeToolFields({ catalog, permissionMode, planMode, questionsState, canElicit });
+  notify(selected.note);
+  if (questionsState === 'unavailable') return { fields: selected.fields, close: async () => {} };
+  const channel = {
+    kind: 'questions',
+    ws: questionsWs,
+    handoff: createHandoffState({ kind: 'questions', threadId: raw.threadId }),
+    status: questionsState,
+    open: true,
+  };
+  const local = new AbortController();
+  const signal = raw.signal ? AbortSignal.any([raw.signal, local.signal]) : local.signal;
+  const inflight = new Map();
+  const timers = new Map();
+  let closed = false;
+
+  function clearTimer(requestId) {
+    const timer = timers.get(requestId);
+    if (!timer) return;
+    clearTimeout(timer);
+    timers.delete(requestId);
+  }
+
+  function abortInflight(requestId) {
+    const controller = inflight.get(requestId);
+    if (!controller) return;
+    controller.abort();
+    inflight.delete(requestId);
+  }
+
+  async function post(requestId, response) {
+    if (closed || signal.aborted) return 'failed';
+    try {
+      await requestJson(baseUrl, 'POST', HANDOFF_POST_PATHS.questions, { requestId, response }, { timeoutMs: POST_TIMEOUT_MS, signal });
+      return 'ok';
+    } catch (err) {
+      const message = err && typeof err.message === 'string' ? err.message : String(err);
+      process.stderr.write('alma-acp: handoff reply failed (HTTP ' + HANDOFF_POST_PATHS.questions + '): ' + sanitizeSnippet(message) + '\n');
+      return /HTTP 409/.test(message) ? 'gone' : 'failed';
+    }
+  }
+
+  function deliver(requestId, response) {
+    if (!channel.open || closed || signal.aborted) return false;
+    const verdict = channel.handoff.claimReply(requestId);
+    if (!verdict.ok) return false;
+    post(requestId, response).then((outcome) => {
+      if (outcome === 'failed') {
+        if (!closed && !signal.aborted) channel.handoff.failReply(requestId);
+        return;
+      }
+      channel.handoff.resolve(requestId);
+      clearTimer(requestId);
+    });
+    return true;
+  }
+
+  function armDeadline(requestId) {
+    const deadline = channel.handoff.deadlineOf(requestId);
+    if (typeof deadline !== 'number') return;
+    const timer = setTimeout(() => {
+      timers.delete(requestId);
+      expireRequest(requestId);
+    }, Math.max(0, deadline - Date.now()));
+    if (typeof timer.unref === 'function') timer.unref();
+    timers.set(requestId, timer);
+  }
+
+  function expireRequest(requestId) {
+    abortInflight(requestId);
+    if (closed || signal.aborted) {
+      channel.handoff.expire(Date.now());
+      return;
+    }
+    const expired = channel.handoff.expire(Date.now());
+    for (const id of expired) {
+      clearTimer(id);
+      abortInflight(id);
+      if (!channel.open) continue;
+      void post(id, { action: 'cancel', answers: [] });
+    }
+  }
+
+  async function handleQuestion(request) {
+    const requestId = request.requestId;
+    const controller = new AbortController();
+    inflight.set(requestId, controller);
+    armDeadline(requestId);
+    let response = { action: 'decline', answers: [] };
+    try {
+      if (canElicit) {
+        const params = buildElicitParams(request);
+        const requestSignal = AbortSignal.any([signal, controller.signal]);
+        response = buildQuestionResponse(requestId, await client.elicit({ params, signal: requestSignal }), request.questions).response;
+      }
+    } catch {
+      response = { action: 'decline', answers: [] };
+    } finally {
+      inflight.delete(requestId);
+    }
+    deliver(requestId, response);
+  }
+
+  function onFrame(data) {
+    if (!channel.open || closed) return;
+    const frame = parseHandoffFrame(typeof data === 'string' ? data : '');
+    if (!frame || !frameTargetsChannel(frame, raw.threadId)) return;
+    if (frame.type === 'show') {
+      channel.status = channelStateOf({ connected: true, frames: true });
+      if (!channel.handoff.claim(frame.request)) return;
+      void handleQuestion(frame.request);
+      return;
+    }
+    const requestId = frame.decision.requestId;
+    channel.handoff.resolve(requestId);
+    clearTimer(requestId);
+    abortInflight(requestId);
+  }
+
+  function windDown() {
+    if (closed) return;
+    if (!channel.open) return;
+    channel.open = false;
+    for (const requestId of channel.handoff.pendingIds()) {
+      clearTimer(requestId);
+      abortInflight(requestId);
+    }
+    channel.handoff.close();
+    notify('Alma 提问通道已断开，本回合不再弹出新的提问。');
+    process.stderr.write('alma-acp: handoff questions channel closed (status=' + channel.status + ')\n');
+  }
+
+  channel.ws.addEventListener('message', (event) => onFrame(event.data));
+  channel.ws.addEventListener('close', () => windDown());
+  channel.ws.addEventListener('error', () => {
+    process.stderr.write('alma-acp: handoff questions channel error\n');
+  });
+
+  async function close() {
+    if (closed) return;
+    closed = true;
+    for (const timer of timers.values()) clearTimeout(timer);
+    timers.clear();
+    for (const controller of inflight.values()) controller.abort();
+    inflight.clear();
+    channel.open = false;
+    channel.handoff.close();
+    closeSocket(channel.ws);
+    local.abort();
+  }
+
+  return { fields: selected.fields, close };
+}
