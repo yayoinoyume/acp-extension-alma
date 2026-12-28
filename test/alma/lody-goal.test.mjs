@@ -150,7 +150,7 @@ test('live goal updates pass the production forward guard for active, paused, co
   }
 });
 
-test('manual title lock still blocks generated and blank-title updates while explicit titles pass', () => {
+test('manual title lock still blocks generated and blank-title updates while explicit titles pass (blank and mixed updates are only defensive boundaries)', () => {
   const generated = { sessionUpdate: 'session_info_update', title: '自动标题', _meta: { lody: { titleSource: 'generated' } } };
   const untagged = { sessionUpdate: 'session_info_update', title: '无来源标题' };
   const clearedNull = { sessionUpdate: 'session_info_update', title: null, _meta: { lody: { titleSource: 'generated' } } };

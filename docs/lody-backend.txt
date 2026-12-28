@@ -132,6 +132,8 @@ ACP 协议分发、MCP、回合与原生工具分别由 ACP / TURN / TOOLS 组�
   非标题元数据的通知在手动改名的锁定期仍照常转交，不改写标题、不伪造 titleSource；同时带自动标题与目标的
   混合更新在锁定时仍整条拦截，不会放行自动标题；空标题（title 为 null 或空字符串）也受标题锁保护；
   显式 titleSource=explicit 的人工标题更新照常转交。
+  混合更新与空标题目前只是防御性边界：本适配器的目标通知只带 _meta.lody.goal、不带 title，标题通知也不带目标，
+  因此这两类不会由本适配器发出，未作为已观测行为，也未在真实 Lody 会话里验证。
 - 复用现有连接与既有取消/结束守卫：不新开 WebSocket、不轮询、不延长连接，不新增生成或目标控制。
   只转发现有活动连接（活跃回合）里收到的事件：Alma 在回合结束后评估，连接关闭后才写入或广播的结果会错过，
   之后可用 /goal show 查询已有目标。时序结论只核对过本机 Node 0.4.3076：server.mjs 第 11846 行 vns 的
@@ -185,7 +187,8 @@ permission_mode 与 goal 快照映射；不启动假服务、不建线程、不�
 临时目录由测试自己逐个创建，结束逐个删除文件和空目录，不在仓库留下产物。
 lody-goal.test.mjs 只做纯数据断言：直接导入生产的 goalSnapshot、goalUpdateFromFrame、shouldForwardPromptUpdate 与
 ACP 的 normalizeGoalSnapshot、createUpdateFilter，覆盖真实 Alma 字段、用量/0/非法值、暂停/达成、清空、无效帧、
-纯空白 condition、标题锁（生成/手动/空标题/混合更新）与未锁定行为；不启动服务、不建线程、不调用模型。
+纯空白 condition、标题锁（生成/手动/显式）与未锁定行为，以及空标题与混合更新这两个防御性边界断言；
+不启动服务、不建线程、不调用模型。
 
 九、未验证与上游限制
 ----------------------

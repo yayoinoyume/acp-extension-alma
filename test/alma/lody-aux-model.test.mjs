@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFile } from "node:child_process";
+import { readFile } from "node:fs/promises";
 import { promisify } from "node:util";
 import {
   AUX_MODEL_ENDPOINTS,
@@ -155,6 +156,9 @@ test("invalid check-model usage fails fast instead of starting ACP", async () =>
     { args: ["--check-model", MODEL], pattern: /--check/ },
     { args: ["--check-model"], pattern: /缺少参数值/ },
     { args: ["--check", "--check-model"], pattern: /缺少参数值/ },
+    { args: ["--check", "--check-model", "-h"], pattern: /缺少参数值/ },
+    { args: ["--check", "--check-model", "-v"], pattern: /缺少参数值/ },
+    { args: ["--check", "--check-model", "-"], pattern: /缺少参数值/ },
     { args: ["--check", "--check-model", ""], pattern: /空白/ },
     { args: ["--check", "--check-model", "   "], pattern: /空白/ },
     { args: ["--check", "--check-model", "bad model"], pattern: /空白/ },
@@ -188,6 +192,19 @@ test("check-model cannot be mixed with help or version flags", async () => {
     assert.equal(result.stdout, "", JSON.stringify(args));
     assert.match(result.stderr, /不能与/, JSON.stringify(args));
     assert.equal(result.stderr.includes(MODEL), false, JSON.stringify(args));
+  }
+});
+
+test("ordinary long and short version flags print the real package version alone", async () => {
+  const pkg = JSON.parse(await readFile(new URL("../../package.json", import.meta.url), "utf8"));
+  assert.equal(typeof pkg.version, "string");
+  for (const flag of ["--version", "-v"]) {
+    const result = await runCli([flag], 5000);
+    assert.equal(result.timedOut, false, flag);
+    assert.equal(result.code, 0, flag);
+    assert.equal(result.stderr, "", flag);
+    assert.equal(result.stdout, "acp-extension-alma " + pkg.version + "\n", flag);
+    assert.doesNotMatch(result.stdout, /tool:|memory:|自动选择|check failed/);
   }
 });
 

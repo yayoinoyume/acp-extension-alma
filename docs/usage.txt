@@ -40,6 +40,8 @@ JSON-RPC 帧，诊断信息写 stderr。
 辅助模型只读诊断（--check-model）:
 - 必须同时带 --check；缺值、空白、重复或不带 --check 都直接拒绝（退出码 2），
   不会退回启动 ACP stdio 模式。
+- 值位置出现选项令牌（紧跟 -h、-v 或单独的 -）按缺少参数值处理：直接拒绝，退出码 2，
+  先于健康探测，不会先发出模型诊断请求；--check-model=值 的写法保持兼容。
 - 不得与 --help、--version、-h、-v 混用；混用一律拒绝（退出码 2），
   不会因为帮助或版本先返回 0 而跳过诊断。普通 --help/--version 不受影响。
 - 先做一次普通健康探测；健康成功后分别只读请求官方端点
@@ -143,6 +145,8 @@ src/alma/*.mjs、docs/usage.txt 与 docs/lody-*.txt（四份组内说明）。
 - Alma endpoint must point at a loopback address：--host 不是回环地址。
 - --check-model 只能与 --check 一起使用 / 缺少参数值 / 只能指定一次 / 不能包含空白 /
   不能与 --help、--version、-h、-v 混用：参数被拒绝，退出码 2，不会启动 ACP。
+- --check --check-model -h / -v / -：-h、-v、- 在值位置被当作选项令牌，按缺少参数值拒绝，
+  退出码 2，不会误发模型诊断。
 - Alma request failed ... ECONNREFUSED：Alma 未启动或端口不对，先用 --check 探测。
 - Alma session was not found：记录不存在，或端点/cwd/工作区/线程不匹配。
 - Alma model options are unavailable：/api/models 不可用，先恢复目录再选型号。
@@ -167,4 +171,5 @@ acp/index）与本仓库内真实目录做只读边界查询，不建线程、�
 其余组测试：test/acp/lody-acp.test.mjs、test/alma/lody-backend.test.mjs、
 test/alma/lody-tools.test.mjs、test/alma/lody-turn.test.mjs、
 test/alma/model-selection.test.mjs（读本机真实 Alma 的 GET /api/models，只读）、
-test/alma/lody-aux-model.test.mjs（生产判断函数纯数据断言与真实 CLI 只读诊断）。
+test/alma/lody-aux-model.test.mjs（生产判断函数纯数据断言、真实 CLI 只读诊断，
+以及普通 --version、-v 与 --check 未受影响的断言；版本号取真实 package.json）。

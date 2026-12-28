@@ -83,7 +83,7 @@ function parseArgs(argv) {
       checkModelSeen = true;
       if (value === undefined) {
         index += 1;
-        if (index >= argv.length || argv[index].startsWith("--")) throw new Error("缺少参数值: " + name);
+        if (index >= argv.length || argv[index].startsWith("-")) throw new Error("缺少参数值: " + name);
         value = argv[index];
       }
       if (!value || /\s/.test(value)) throw new Error("--check-model 必须是非空完整型号且不能包含空白");
