@@ -2,15 +2,12 @@ import path from 'node:path';
 import { almaError, connectWebSocket, resolveEndpoint, requestJson, sanitizeSnippet } from './shared.mjs';
 import {
   HANDOFF_POST_PATHS,
-  buildApprovalResponse,
   buildElicitParams,
-  buildPermissionRequest,
   buildQuestionResponse,
   createHandoffState,
   frameTargetsChannel,
   handoffSocketUrl,
   parseHandoffFrame,
-  parsePermissionOutcome,
 } from './handoff.mjs';
 
 const CATALOG_TIMEOUT_MS = 10000;
@@ -21,19 +18,17 @@ const OPEN_KEYS = new Set(['baseUrl', 'threadId', 'sessionId', 'cwd', 'model', '
 const DENY_FIELDS = Object.freeze({ noTools: true, tools: [], enabledMCPServerIds: [] });
 const READ_ONLY_LIST = 'Read/Glob/Grep/WebSearch/WebFetch';
 const PLAN_NOTE = '计划只读模式：仅启用只读原生工具（' + READ_ONLY_LIST + '）。';
-const COMMAND_REASON = '命令审批通道不可用：Alma 审批订阅未建立，未启用 Bash/BashOutput/KillShell';
-const PERMISSION_REASON = '命令审批通道不可用：宿主未协商 permission 能力，未启用 Bash/BashOutput/KillShell';
+const COMMAND_RESTRICTION =
+  '原生命令与子任务工具（Bash/BashOutput/KillShell/Task/TaskOutput）已停用：本机 Alma 0.4.3076 可能在上游先自动放行或走独立分析模型，适配器无法保证每次审批经本会话';
 const QUESTION_REASON = '提问表单通道不可用：Alma 提问订阅未建立，未启用 AskUserQuestion';
 const ELICIT_REASON = '提问表单通道不可用：宿主未协商 elicitation 能力，未启用 AskUserQuestion';
 const READ_ONLY_TAIL = '仅保留只读工具';
 
 export const NATIVE_TOOL_SETS = Object.freeze({
   readOnly: Object.freeze(['Read', 'Glob', 'Grep', 'WebSearch', 'WebFetch']),
-  command: Object.freeze(['Bash', 'BashOutput', 'KillShell']),
-  write: Object.freeze(['Write', 'Edit', 'Task', 'TaskOutput']),
+  edit: Object.freeze(['Write', 'Edit']),
   askQuestion: Object.freeze(['AskUserQuestion']),
-  approvable: Object.freeze(['Bash', 'BashOutput', 'KillShell', 'Read', 'Glob', 'Grep', 'WebSearch', 'WebFetch', 'AskUserQuestion']),
-  auto: Object.freeze(['Bash', 'BashOutput', 'KillShell', 'Read', 'Write', 'Edit', 'Glob', 'Grep', 'Task', 'TaskOutput', 'WebSearch', 'WebFetch', 'AskUserQuestion']),
+  blocked: Object.freeze(['Bash', 'BashOutput', 'KillShell', 'Task', 'TaskOutput', 'ToolSearch', 'Skill', 'SlashCommand']),
 });
 
 export const CHANNEL_STATES = Object.freeze(['unavailable', 'unproven', 'confirmed']);
@@ -92,50 +87,24 @@ export function selectNativeToolFields(input) {
   }
   const planMode = input.planMode === undefined ? false : input.planMode;
   if (typeof planMode !== 'boolean') throw almaError('planMode must be a boolean', 'ALMA_INVALID_PARAMS');
-  const approvalsState = assertChannelState(input, 'approvalsState');
   const questionsState = assertChannelState(input, 'questionsState');
-  const canAsk = assertBoolean(input, 'canAsk');
   const canElicit = assertBoolean(input, 'canElicit');
   if (permissionMode === 'deny') return { fields: { ...DENY_FIELDS }, note: null };
   if (planMode) return { fields: makeFields(pickTools(input.catalog, new Set(NATIVE_TOOL_SETS.readOnly))), note: PLAN_NOTE };
   const allowed = new Set(NATIVE_TOOL_SETS.readOnly);
-  const reasons = [];
-  const approvalsReady = approvalsState !== 'unavailable';
-  const questionsReady = questionsState !== 'unavailable';
   if (permissionMode === 'auto') {
-    for (const name of NATIVE_TOOL_SETS.write) allowed.add(name);
-    if (approvalsReady) {
-      for (const name of NATIVE_TOOL_SETS.command) allowed.add(name);
-    } else {
-      reasons.push(COMMAND_REASON);
-    }
-  } else if (approvalsReady && canAsk) {
-    for (const name of NATIVE_TOOL_SETS.command) allowed.add(name);
-  } else if (approvalsReady) {
-    reasons.push(PERMISSION_REASON);
-  } else {
-    reasons.push(COMMAND_REASON);
+    for (const name of NATIVE_TOOL_SETS.edit) allowed.add(name);
   }
-  if (questionsReady && canElicit) {
+  const reasons = [COMMAND_RESTRICTION];
+  if (questionsState !== 'unavailable' && canElicit) {
     for (const name of NATIVE_TOOL_SETS.askQuestion) allowed.add(name);
-  } else if (questionsReady) {
-    reasons.push(ELICIT_REASON);
   } else {
-    reasons.push(QUESTION_REASON);
+    reasons.push(questionsState === 'unavailable' ? QUESTION_REASON : ELICIT_REASON);
   }
   const tools = pickTools(input.catalog, allowed);
   const readOnlyOnly = tools.every((name) => NATIVE_TOOL_SETS.readOnly.includes(name));
-  if (readOnlyOnly && reasons.length > 0) reasons.push(READ_ONLY_TAIL);
-  return { fields: makeFields(tools), note: reasons.length ? '原生工具受限：' + reasons.join('；') + '。' : null };
-}
-
-export function autoApprovalAllowed(request, input) {
-  if (!isPlainObject(input) || typeof input.commandsEnabled !== 'boolean') {
-    throw almaError('autoApprovalAllowed requires a commandsEnabled boolean', 'ALMA_INVALID_PARAMS');
-  }
-  if (!isPlainObject(request)) return false;
-  if (!input.commandsEnabled) return false;
-  return request.source === 'bash';
+  if (readOnlyOnly) reasons.push(READ_ONLY_TAIL);
+  return { fields: makeFields(tools), note: '原生工具受限：' + reasons.join('；') + '。' };
 }
 
 export async function fetchNativeToolCatalog(baseUrl, options) {
@@ -200,7 +169,6 @@ export async function openNativeTools(raw) {
   const baseUrl = resolveEndpoint({ baseUrl: raw.baseUrl });
   if (raw.signal && raw.signal.aborted) throw almaError('Alma request cancelled', 'ALMA_ABORTED');
   const client = raw.client === undefined || raw.client === null ? null : raw.client;
-  const canAsk = client !== null && typeof client.requestPermission === 'function';
   const canElicit = client !== null && typeof client.elicit === 'function';
   const notify = (note) => {
     if (!note || typeof raw.onUpdate !== 'function') return;
@@ -218,37 +186,20 @@ export async function openNativeTools(raw) {
     notify('工具目录读取失败（' + reason + '）：本轮不启用任何原生工具，普通对话可继续。');
     return { fields: { ...DENY_FIELDS }, close: async () => {} };
   }
-  const optimistic = selectNativeToolFields({ catalog, permissionMode, planMode, approvalsState: 'confirmed', questionsState: 'confirmed', canAsk, canElicit });
-  const commandSet = new Set(NATIVE_TOOL_SETS.command);
-  const approvalsWs = optimistic.fields.tools.some((name) => commandSet.has(name)) ? await tryConnect(baseUrl, 'approvals', raw.signal) : null;
-  const questionsWs = optimistic.fields.tools.includes('AskUserQuestion') ? await tryConnect(baseUrl, 'questions', raw.signal) : null;
-  const approvalsState = channelStateOf({ connected: approvalsWs !== null && approvalsWs.readyState === WS_OPEN, frames: false });
+  const wantsQuestions = !planMode && canElicit;
+  const questionsWs = wantsQuestions ? await tryConnect(baseUrl, 'questions', raw.signal) : null;
   const questionsState = channelStateOf({ connected: questionsWs !== null && questionsWs.readyState === WS_OPEN, frames: false });
-  if (approvalsState === 'unavailable') closeSocket(approvalsWs);
   if (questionsState === 'unavailable') closeSocket(questionsWs);
-  const selected = selectNativeToolFields({ catalog, permissionMode, planMode, approvalsState, questionsState, canAsk, canElicit });
+  const selected = selectNativeToolFields({ catalog, permissionMode, planMode, questionsState, canElicit });
   notify(selected.note);
-  const commandsEnabled = selected.fields.tools.some((name) => commandSet.has(name));
-  const channels = new Map();
-  if (approvalsState !== 'unavailable') {
-    channels.set('approvals', {
-      kind: 'approvals',
-      ws: approvalsWs,
-      handoff: createHandoffState({ kind: 'approvals', threadId: raw.threadId }),
-      status: approvalsState,
-      open: true,
-    });
-  }
-  if (questionsState !== 'unavailable') {
-    channels.set('questions', {
-      kind: 'questions',
-      ws: questionsWs,
-      handoff: createHandoffState({ kind: 'questions', threadId: raw.threadId }),
-      status: questionsState,
-      open: true,
-    });
-  }
-  if (channels.size === 0) return { fields: selected.fields, close: async () => {} };
+  if (questionsState === 'unavailable') return { fields: selected.fields, close: async () => {} };
+  const channel = {
+    kind: 'questions',
+    ws: questionsWs,
+    handoff: createHandoffState({ kind: 'questions', threadId: raw.threadId }),
+    status: questionsState,
+    open: true,
+  };
   const local = new AbortController();
   const signal = raw.signal ? AbortSignal.any([raw.signal, local.signal]) : local.signal;
   const inflight = new Map();
@@ -269,24 +220,23 @@ export async function openNativeTools(raw) {
     inflight.delete(requestId);
   }
 
-  async function post(kind, requestId, response) {
+  async function post(requestId, response) {
     if (closed || signal.aborted) return 'failed';
     try {
-      await requestJson(baseUrl, 'POST', HANDOFF_POST_PATHS[kind], { requestId, response }, { timeoutMs: POST_TIMEOUT_MS, signal });
+      await requestJson(baseUrl, 'POST', HANDOFF_POST_PATHS.questions, { requestId, response }, { timeoutMs: POST_TIMEOUT_MS, signal });
       return 'ok';
     } catch (err) {
       const message = err && typeof err.message === 'string' ? err.message : String(err);
-      process.stderr.write('alma-acp: handoff reply failed (HTTP ' + HANDOFF_POST_PATHS[kind] + '): ' + sanitizeSnippet(message) + '\n');
+      process.stderr.write('alma-acp: handoff reply failed (HTTP ' + HANDOFF_POST_PATHS.questions + '): ' + sanitizeSnippet(message) + '\n');
       return /HTTP 409/.test(message) ? 'gone' : 'failed';
     }
   }
 
-  function deliver(kind, requestId, response) {
-    const channel = channels.get(kind);
-    if (!channel || !channel.open || closed || signal.aborted) return false;
+  function deliver(requestId, response) {
+    if (!channel.open || closed || signal.aborted) return false;
     const verdict = channel.handoff.claimReply(requestId);
     if (!verdict.ok) return false;
-    post(kind, requestId, response).then((outcome) => {
+    post(requestId, response).then((outcome) => {
       if (outcome === 'failed') {
         if (!closed && !signal.aborted) channel.handoff.failReply(requestId);
         return;
@@ -297,22 +247,18 @@ export async function openNativeTools(raw) {
     return true;
   }
 
-  function armDeadline(kind, requestId) {
-    const channel = channels.get(kind);
-    if (!channel) return;
+  function armDeadline(requestId) {
     const deadline = channel.handoff.deadlineOf(requestId);
     if (typeof deadline !== 'number') return;
     const timer = setTimeout(() => {
       timers.delete(requestId);
-      expireRequest(kind, requestId);
+      expireRequest(requestId);
     }, Math.max(0, deadline - Date.now()));
     if (typeof timer.unref === 'function') timer.unref();
     timers.set(requestId, timer);
   }
 
-  function expireRequest(kind, requestId) {
-    const channel = channels.get(kind);
-    if (!channel) return;
+  function expireRequest(requestId) {
     abortInflight(requestId);
     if (closed || signal.aborted) {
       channel.handoff.expire(Date.now());
@@ -323,42 +269,15 @@ export async function openNativeTools(raw) {
       clearTimer(id);
       abortInflight(id);
       if (!channel.open) continue;
-      void post(kind, id, kind === 'approvals' ? { action: 'deny' } : { action: 'cancel', answers: [] });
+      void post(id, { action: 'cancel', answers: [] });
     }
-  }
-
-  async function handleApproval(request) {
-    const requestId = request.requestId;
-    const controller = new AbortController();
-    inflight.set(requestId, controller);
-    armDeadline('approvals', requestId);
-    let response;
-    try {
-      if (permissionMode === 'auto') {
-        response = autoApprovalAllowed(request, { commandsEnabled })
-          ? { action: 'allow_once' }
-          : { action: 'deny_with_reason', reason: 'Auto approval only covers owned bash requests of this session' };
-      } else if (!canAsk) {
-        response = { action: 'deny_with_reason', reason: 'Lody did not negotiate permission requests' };
-      } else {
-        const mapped = buildPermissionRequest(request);
-        const requestSignal = AbortSignal.any([signal, controller.signal]);
-        const outcome = parsePermissionOutcome(await client.requestPermission({ toolCall: mapped.toolCall, options: mapped.options, signal: requestSignal }));
-        response = buildApprovalResponse(requestId, outcome).response;
-      }
-    } catch {
-      response = { action: 'deny_with_reason', reason: 'Alma permission request failed' };
-    } finally {
-      inflight.delete(requestId);
-    }
-    deliver('approvals', requestId, response);
   }
 
   async function handleQuestion(request) {
     const requestId = request.requestId;
     const controller = new AbortController();
     inflight.set(requestId, controller);
-    armDeadline('questions', requestId);
+    armDeadline(requestId);
     let response = { action: 'decline', answers: [] };
     try {
       if (canElicit) {
@@ -371,20 +290,17 @@ export async function openNativeTools(raw) {
     } finally {
       inflight.delete(requestId);
     }
-    deliver('questions', requestId, response);
+    deliver(requestId, response);
   }
 
-  function onFrame(kind, data) {
-    const channel = channels.get(kind);
-    if (!channel || !channel.open || closed) return;
+  function onFrame(data) {
+    if (!channel.open || closed) return;
     const frame = parseHandoffFrame(typeof data === 'string' ? data : '');
     if (!frame || !frameTargetsChannel(frame, raw.threadId)) return;
     if (frame.type === 'show') {
       channel.status = channelStateOf({ connected: true, frames: true });
-      const verdict = channel.handoff.claim(frame.request);
-      if (!verdict) return;
-      if (kind === 'approvals') void handleApproval(frame.request);
-      else void handleQuestion(frame.request);
+      if (!channel.handoff.claim(frame.request)) return;
+      void handleQuestion(frame.request);
       return;
     }
     const requestId = frame.decision.requestId;
@@ -393,29 +309,24 @@ export async function openNativeTools(raw) {
     abortInflight(requestId);
   }
 
-  function windDown(kind) {
+  function windDown() {
     if (closed) return;
-    const channel = channels.get(kind);
-    if (!channel || !channel.open) return;
+    if (!channel.open) return;
     channel.open = false;
     for (const requestId of channel.handoff.pendingIds()) {
       clearTimer(requestId);
       abortInflight(requestId);
     }
     channel.handoff.close();
-    channels.delete(kind);
-    const message = kind === 'approvals' ? 'Alma 审批通道已断开，本回合不再弹出新的审批。' : 'Alma 提问通道已断开，本回合不再弹出新的提问。';
-    notify(message);
-    process.stderr.write('alma-acp: handoff ' + kind + ' channel closed (status=' + channel.status + ')\n');
+    notify('Alma 提问通道已断开，本回合不再弹出新的提问。');
+    process.stderr.write('alma-acp: handoff questions channel closed (status=' + channel.status + ')\n');
   }
 
-  for (const channel of channels.values()) {
-    channel.ws.addEventListener('message', (event) => onFrame(channel.kind, event.data));
-    channel.ws.addEventListener('close', () => windDown(channel.kind));
-    channel.ws.addEventListener('error', () => {
-      process.stderr.write('alma-acp: handoff ' + channel.kind + ' channel error\n');
-    });
-  }
+  channel.ws.addEventListener('message', (event) => onFrame(event.data));
+  channel.ws.addEventListener('close', () => windDown());
+  channel.ws.addEventListener('error', () => {
+    process.stderr.write('alma-acp: handoff questions channel error\n');
+  });
 
   async function close() {
     if (closed) return;
@@ -424,12 +335,9 @@ export async function openNativeTools(raw) {
     timers.clear();
     for (const controller of inflight.values()) controller.abort();
     inflight.clear();
-    for (const channel of channels.values()) {
-      channel.open = false;
-      channel.handoff.close();
-      closeSocket(channel.ws);
-    }
-    channels.clear();
+    channel.open = false;
+    channel.handoff.close();
+    closeSocket(channel.ws);
     local.abort();
   }
 
