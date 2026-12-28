@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { serveAcp } from "../src/acp/index.mjs";
 import { createAlmaBackend, probeAlma } from "../src/alma/index.mjs";
 import { openNativeTools } from "../src/alma/native-tools.mjs";
+import { auxModelCheckMatched, checkAuxModels } from "../src/alma/shared.mjs";
 
 const VERSION = "0.1.0";
 const DEFAULT_HOST = "127.0.0.1";
@@ -33,7 +34,7 @@ function usageText() {
     "",
     "用法:",
     "  alma-acp [--port <端口>] [--host <回环地址>] [--state-dir <绝对路径>]",
-    "  alma-acp --check [--port <端口>] [--host <回环地址>]",
+    "  alma-acp --check [--port <端口>] [--host <回环地址>] [--check-model <完整型号>]",
     "  alma-acp --help",
     "  alma-acp --version",
     "",
@@ -42,13 +43,19 @@ function usageText() {
     "默认状态目录用于跨宿主工作目录恢复会话；可用 --state-dir 指定绝对路径覆盖。",
     "stdout 只输出 ACP JSON-RPC 帧；诊断信息写入 stderr。",
     "",
+    "--check-model 只能与 --check 同用，只读核对当时 tool 与 memory 两项模型是否等于给定型号，",
+    "并显示各自是否自动选择；不输出服务返回的真实型号、原始响应或错误正文。",
+    "该结果只是当时这两项的快照，未核对技能、压缩、路由等其他路径，不授权实聊。",
+    "只有两项均可核实且与给定型号精确相等时返回 0，其余非匹配状态返回非零。",
+    "",
     "完整中文说明与限制见: " + USAGE_PATH,
     "（包内相对路径 docs/usage.txt）",
   ].join("\n");
 }
 
 function parseArgs(argv) {
-  const options = { host: DEFAULT_HOST, port: DEFAULT_PORT, stateDir: defaultStateDir(), check: false, help: false, version: false };
+  const options = { host: DEFAULT_HOST, port: DEFAULT_PORT, stateDir: defaultStateDir(), check: false, help: false, version: false, checkModel: undefined };
+  let checkModelSeen = false;
   for (let index = 0; index < argv.length; index++) {
     const arg = argv[index];
     if (arg === "--help" || arg === "-h") {
@@ -69,6 +76,18 @@ function parseArgs(argv) {
     if (arg.startsWith("--") && eq !== -1) {
       name = arg.slice(0, eq);
       value = arg.slice(eq + 1);
+    }
+    if (name === "--check-model") {
+      if (checkModelSeen) throw new Error("--check-model 只能指定一次");
+      checkModelSeen = true;
+      if (value === undefined) {
+        index += 1;
+        if (index >= argv.length || argv[index].startsWith("--")) throw new Error("缺少参数值: " + name);
+        value = argv[index];
+      }
+      if (!value || /\s/.test(value)) throw new Error("--check-model 必须是非空完整型号且不能包含空白");
+      options.checkModel = value;
+      continue;
     }
     if (name === "--port" || name === "--host" || name === "--state-dir") {
       if (value === undefined) {
@@ -92,6 +111,7 @@ function parseArgs(argv) {
     }
     throw new Error("未知参数: " + arg);
   }
+  if (options.checkModel !== undefined && !options.check) throw new Error("--check-model 只能与 --check 一起使用");
   return options;
 }
 
@@ -116,10 +136,26 @@ async function main() {
   if (options.check) {
     try {
       const result = await probeAlma({ host: options.host, port: options.port, timeoutMs: 5000 });
+      if (options.checkModel !== undefined) {
+        const models = await checkAuxModels({ host: options.host, port: options.port, expectedModel: options.checkModel, timeoutMs: 5000 });
+        const statusLabels = { match: "匹配", mismatch: "不匹配", no_model: "无型号", unknown: "无法确认" };
+        const autoLabel = (value) => (value === true ? "是" : value === false ? "否" : "未知");
+        for (const name of ["tool", "memory"]) {
+          const item = models[name];
+          process.stdout.write("alma-acp: " + name + ": " + statusLabels[item.status] + "；自动选择: " + autoLabel(item.autoSelected) + "\n");
+        }
+        if (!auxModelCheckMatched(models)) process.exitCode = 1;
+        return;
+      }
       const version = result.version ? " version=" + result.version : "";
       process.stdout.write("alma-acp: Alma reachable at http://" + options.host + ":" + options.port + version + "\n");
     } catch (err) {
-      process.stderr.write("alma-acp: check failed: " + safeMessage(err) + "\n");
+      if (options.checkModel !== undefined) {
+        const code = err && typeof err.code === "string" ? " (" + err.code + ")" : "";
+        process.stderr.write("alma-acp: check failed" + code + "\n");
+      } else {
+        process.stderr.write("alma-acp: check failed: " + safeMessage(err) + "\n");
+      }
       process.exitCode = 1;
     }
     return;

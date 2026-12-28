@@ -28,12 +28,32 @@ JSON-RPC 帧，诊断信息写 stderr。
   --port <端口>           Alma 端口，默认 23001
   --host <回环地址>        默认 127.0.0.1，只允许回环地址
   --state-dir <绝对路径>   私有状态目录，必须为绝对路径
-  --check                 只做一次回环健康探测后退出
+  --check                 只做一次回环健康探测后退出（行为不变）
+  --check-model <完整型号> 只与 --check 同用，只读核对工具模型与记忆模型
   --help                  显示命令行帮助并索引本文件
   --version               显示版本号
 
   node bin/alma-acp.mjs --state-dir /home/user/.local/state/acp-extension-alma
   node bin/alma-acp.mjs --check --port 23001
+  node bin/alma-acp.mjs --check --host 127.0.0.1 --port 23001 --check-model my3qodw0si3ojh05xlq:group/auto-deepseek-flash
+
+辅助模型只读诊断（--check-model）:
+- 必须同时带 --check；缺值、空白、重复或不带 --check 都直接拒绝（退出码 2），
+  不会退回启动 ACP stdio 模式。
+- 先做一次普通健康探测；健康成功后分别只读请求官方端点
+  GET /api/tool-model 与 GET /api/tool-model/memory，不访问 /api/tool-model/test
+  或任何生成、测试端点，不创建会话或线程，不发送任何模型请求。
+- 只输出两行：
+  alma-acp: tool: <匹配|不匹配|无型号|无法确认>；自动选择: <是|否|未知>
+  alma-acp: memory: <匹配|不匹配|无型号|无法确认>；自动选择: <是|否|未知>
+  不输出服务返回的真实型号、敏感值、原始响应或错误正文。
+- “自动选择”严格取自服务返回的 isAutoDetected 布尔值；畸形响应、HTTP/连接错误、
+  超时或重定向失败一律记“无法确认”，绝不判为匹配。
+- 只有 tool 与 memory 两项均为“匹配”时退出码为 0；其余任何状态（不匹配、无型号、
+  无法确认）退出码为 1；参数错误为 2。
+- 该结果只是执行当时这两项的快照；未核对技能、压缩、路由、回复后自动建议、
+  资源提取等其他路径，也不授权真实对话（实聊）或任何生成行为。
+- 普通 --check 不带 --check-model 时输出与行为保持不变。
 
 三、在 Lody 自定义 ACP 命令中启动
 --------------------------------
@@ -119,6 +139,8 @@ src/alma/*.mjs、docs/usage.txt 与 docs/lody-*.txt（四份组内说明）。
 九、常见错误
 ------------
 - Alma endpoint must point at a loopback address：--host 不是回环地址。
+- --check-model 只能与 --check 一起使用 / 缺少参数值 / 只能指定一次 / 不能包含空白：
+  参数被拒绝，退出码 2，不会启动 ACP。
 - Alma request failed ... ECONNREFUSED：Alma 未启动或端口不对，先用 --check 探测。
 - Alma session was not found：记录不存在，或端点/cwd/工作区/线程不匹配。
 - Alma model options are unavailable：/api/models 不可用，先恢复目录再选型号。
@@ -142,4 +164,5 @@ acp/index）与本仓库内真实目录做只读边界查询，不建线程、�
 
 其余组测试：test/acp/lody-acp.test.mjs、test/alma/lody-backend.test.mjs、
 test/alma/lody-tools.test.mjs、test/alma/lody-turn.test.mjs、
-test/alma/model-selection.test.mjs（读本机真实 Alma 的 GET /api/models，只读）。
+test/alma/model-selection.test.mjs（读本机真实 Alma 的 GET /api/models，只读）、
+test/alma/lody-aux-model.test.mjs（生产判断函数纯数据断言与真实 CLI 只读诊断）。
