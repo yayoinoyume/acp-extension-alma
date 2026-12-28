@@ -125,6 +125,24 @@ _meta.lody.sessionConfig = { version: 1, modelId?, configOptionValues: { ... } }
 后端 session.availableCommands 经校验（name/description/input.hint）后追加，
 重名丢弃。未知斜线命令仍原样进入 prompt，由 BACKEND 处理。
 
+Lody 代发只读命令识别（仅宿主为 Lody）：
+- 仅当 initialize 的 clientInfo.name（去空白、忽略大小写）为 lody，且 session/prompt
+  为单一纯 text 块、块文本与合并 text 一致、头部严格匹配本机 Lody 0.125.0-nightly.4
+  的 formatAgentSenderHeader 输出（固定首行、Source Session 行、可选的跨机固定提示行、
+  空行分隔），且余下完整正文恰好是 /tools、/status、/goal、/goal show 之一时，
+  才把既有只读命令路由应用到该命令。
+- 单机头与跨机头均按上述固定格式识别；普通聊天、多块或附件、历史重放、未知命令、
+  带额外说明的文本、引用与代码块、非 Lody 宿主及伪造或畸形头部全部保留原文与来源，
+  不剥头、不按任意前缀或末行提取命令。
+- 匹配发送者文字只用于识别格式，不作为身份或授权凭证。只读白名单之外的命令一律
+  保持原行为，不借新逻辑执行 /tool、/goal clear|set|resume|pause、/compact 等
+  有副作用命令；goalControl、权限、取消与门禁检查的顺序和逻辑不变。
+- /status、/goal 仍走 BACKEND 原有线程归属校验；空线程或未绑定时明确失败
+  （ALMA_INVALID_PARAMS，不创建线程、不转发给模型）。
+- 现有限制：含敏感参数的代发执行命令不会被新逻辑提权，仍按原行为作为普通文本进入
+  模型；人类发送者头（This message is from …）不属于代理头格式，不识别；标题或
+  名称含该版本格式无法精确表示的内容、头部不符合精确格式时保持原行为。
+
 七、MCP 核实结论与限制
 ----------------------
 - stdio：cwd 为会话 cwd；env 只注入显式列出的变量（既有产品测试要求，未改为继承宿主环境）；
@@ -147,3 +165,9 @@ node --test --test-concurrency=1 --test-reporter=spec test/acp/lody-acp.test.mjs
 能力裁剪与版本化声明、历史结果归属/顺序/图片/标题来源与过滤、steer 登记清理、
 permission 与 elicitation 参数及响应、goal 参数与 prompt 元数据、sessionConfig
 权限/计划字段、可用命令合并、客户端 elicitation 能力识别。
+
+node --test --test-concurrency=1 --test-reporter=spec test/acp/lody-commands.test.mjs
+以生产代发解析函数和真实只读 Alma 空线程接口断言单机头、跨机头、普通用户原消息、
+裸命令、未知文本、额外内容、非 Lody、多块、伪造头、嵌入式命令与写操作不被提权，
+断言非命中时原文与来源不丢失，空线程本地命令明确拒绝且不建线程、不进入模型；
+断言不启动 ACP 客户端、不伪造后端或服务、不做源码文本匹配。

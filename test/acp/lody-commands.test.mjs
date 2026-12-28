@@ -1,0 +1,208 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { planLodyDelegatedCommand } from "../../src/acp/index.mjs";
+import { createAlmaBackend } from "../../src/alma/backend.mjs";
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
+const ALMA = { host: "127.0.0.1", port: 23001 };
+const FIRST_LINE = "[Lody] This message was sent by another agent, not by a human.";
+const CROSS_LINE = "Requester Machine: different machine (local file:// paths on this machine are not reachable by the requester).";
+const SESSION_ID = "11111111-2222-3333-4444-555555555555";
+const SOURCE_TITLE = "编排者会话";
+const AGENT_LABEL = "编排者 · Agent Role \"编排者\"";
+
+function delegatedText(body, options = {}) {
+  const sessionId = options.sessionId ?? SESSION_ID;
+  const source = options.title === null ? sessionId : "\"" + (options.title ?? SOURCE_TITLE) + "\" (" + sessionId + ")";
+  const agent = options.agent === undefined ? AGENT_LABEL : options.agent;
+  const lines = [FIRST_LINE, "Source Session: " + source + (agent ? ", " + agent : "")];
+  if (options.crossMachine === true) lines.push(CROSS_LINE);
+  lines.push("", body);
+  return lines.join("\n");
+}
+
+function frozenInput(text, options = {}) {
+  const blocks = options.blocks ?? Object.freeze([Object.freeze({ type: "text", text })]);
+  return Object.freeze({
+    isLodyHost: "isLodyHost" in options ? options.isLodyHost : true,
+    blocks,
+    text: options.text ?? text,
+  });
+}
+
+function rawInput(text, options = {}) {
+  const blocks = options.blocks ?? [{ type: "text", text }];
+  return { isLodyHost: options.isLodyHost ?? true, blocks, text: options.text ?? text };
+}
+
+function normalizedExpected(command) {
+  return { text: command, blocks: [{ type: "text", text: command }] };
+}
+
+async function errorOf(promise) {
+  try {
+    await promise;
+  } catch (err) {
+    return err;
+  }
+  return null;
+}
+
+test("this Lody agent sender header routes only the four read-only commands", () => {
+  for (const command of ["/tools", "/status", "/goal", "/goal show"]) {
+    const text = delegatedText(command);
+    const input = frozenInput(text);
+    assert.deepEqual(planLodyDelegatedCommand(input), normalizedExpected(command));
+    assert.equal(input.blocks[0].text, text);
+    assert.equal(input.text, text);
+  }
+
+  const noTitle = delegatedText("/status", { title: null });
+  assert.deepEqual(planLodyDelegatedCommand(frozenInput(noTitle)), normalizedExpected("/status"));
+
+  const noRole = delegatedText("/goal", { agent: "Pi" });
+  assert.deepEqual(planLodyDelegatedCommand(frozenInput(noRole)), normalizedExpected("/goal"));
+
+  const noAgent = delegatedText("/goal show", { agent: "" });
+  assert.deepEqual(planLodyDelegatedCommand(frozenInput(noAgent)), normalizedExpected("/goal show"));
+});
+
+test("this Lody cross-machine header routes read-only commands and keeps the fixed hint line", () => {
+  for (const command of ["/tools", "/status", "/goal", "/goal show"]) {
+    const text = delegatedText(command, { crossMachine: true, title: null, agent: "编排者" });
+    const input = frozenInput(text);
+    assert.deepEqual(planLodyDelegatedCommand(input), normalizedExpected(command));
+    assert.equal(input.blocks[0].text, text);
+  }
+});
+
+test("ordinary user messages, bare commands and non-Lody hosts keep the original text", () => {
+  for (const body of ["/tools", "/status", "/goal", "/goal show", "hello", "please check /status"]) {
+    const plain = frozenInput(body);
+    assert.equal(planLodyDelegatedCommand(plain), null);
+    assert.equal(plain.blocks[0].text, body);
+    assert.equal(plain.text, body);
+  }
+
+  const humanHeader = "[Lody] This message is from 编排者.\n\n/status";
+  assert.equal(planLodyDelegatedCommand(frozenInput(humanHeader)), null);
+
+  for (const command of ["/tools", "/status", "/goal", "/goal show"]) {
+    const text = delegatedText(command);
+    const nonLody = frozenInput(text, { isLodyHost: false });
+    assert.equal(planLodyDelegatedCommand(nonLody), null);
+    assert.equal(nonLody.blocks[0].text, text);
+    const missingHost = frozenInput(text, { isLodyHost: undefined });
+    assert.equal(planLodyDelegatedCommand(missingHost), null);
+  }
+});
+
+test("unknown text, extra content, embedded commands and side-effecting commands are not routed", () => {
+  const rejected = [
+    "",
+    "unknown",
+    "/unknown",
+    "/status now",
+    "/goal show please",
+    "/goal  show",
+    "/tools ",
+    "/tool fixture-A/echo {\"message\":\"x\"}",
+    "/tool",
+    "/goal clear",
+    "/goal set finish the audit",
+    "/goal resume",
+    "/goal pause",
+    "/compact",
+    "please run /status",
+    "text before\n\n/status",
+    "> /status",
+    "```\n/status\n```",
+    "\n/status",
+    "/status\n",
+    "/status\n\nextra",
+  ];
+  for (const body of rejected) {
+    const text = delegatedText(body);
+    const input = frozenInput(text);
+    assert.equal(planLodyDelegatedCommand(input), null, JSON.stringify(body));
+    assert.equal(input.blocks[0].text, text);
+    assert.equal(input.text, text);
+  }
+});
+
+test("forged, malformed and oversized headers never extract commands", () => {
+  const valid = delegatedText("/status");
+  const forged = [
+    valid.replace("sent by another agent, not by a human.", "sent by another agent."),
+    valid.replace("[Lody]", " [Lody]"),
+    valid.replace("Source Session: ", "Source Session:"),
+    valid.replace("Source Session: ", "Source Session:  "),
+    valid.replace(/(Source Session: [^\n]+)/, "$1\nExtra: value"),
+    valid.replace(/\n\n\/status$/, "\n/status"),
+    valid.replace(/\n\n\/status$/, "\n\n\n/status"),
+    valid.replace("-3333-4444", "-3333-4444)"),
+    valid.replace(AGENT_LABEL, "Agent Role \"\""),
+    delegatedText("/status", { crossMachine: true }).replace(CROSS_LINE, "Requester Machine: different machine."),
+    FIRST_LINE + "\nSource Session: " + SESSION_ID + "\n\n/status\n\nmore",
+    delegatedText("/status").replace("Source Session: ", "Source Session: \""),
+    FIRST_LINE + "\nSource Session: \"\"\n\n/status",
+    FIRST_LINE + "\nSource Session: \n\n/status",
+    FIRST_LINE + "\nSource Session: " + SESSION_ID + ", \n\n/status",
+    delegatedText("/status").replace("\n\n/status", "\n\n/tool x"),
+  ];
+  for (const text of forged) {
+    const input = frozenInput(text);
+    assert.equal(planLodyDelegatedCommand(input), null, JSON.stringify(text));
+    assert.equal(input.blocks[0].text, text);
+  }
+});
+
+test("multiple blocks, mixed blocks and block-text mismatch preserve the original prompt", () => {
+  const command = delegatedText("/status");
+  const twoText = [Object.freeze({ type: "text", text: command }), Object.freeze({ type: "text", text: "extra" })];
+  assert.equal(planLodyDelegatedCommand(frozenInput(command, { blocks: Object.freeze(twoText) })), null);
+
+  const headerOnly = delegatedText("/status").slice(0, delegatedText("/status").lastIndexOf("\n\n"));
+  const withAttachment = [Object.freeze({ type: "text", text: command }), Object.freeze({ type: "resource_link", name: "f", uri: "file:///x" })];
+  assert.equal(planLodyDelegatedCommand(frozenInput(command, { blocks: Object.freeze(withAttachment) })), null);
+
+  const mismatched = rawInput(command, { text: headerOnly });
+  assert.equal(planLodyDelegatedCommand(mismatched), null);
+  assert.equal(mismatched.text, headerOnly);
+  assert.equal(mismatched.blocks[0].text, command);
+
+  for (const bad of [null, undefined, {}, { isLodyHost: true, text: command }, { isLodyHost: true, blocks: "nope", text: command }]) {
+    assert.equal(planLodyDelegatedCommand(bad), null);
+  }
+
+  const nonText = rawInput(command, { blocks: [{ type: "resource_link", name: "f", uri: "file:///x" }] });
+  assert.equal(planLodyDelegatedCommand(nonText), null);
+});
+
+test("empty-thread local commands reject without creating a thread or starting a model turn", async () => {
+  const backend = createAlmaBackend({ ...ALMA });
+  const session = await backend.openSession({ action: "new", sessionId: "lody-commands-" + process.pid + "-" + Date.now(), cwd: root });
+  try {
+    for (const command of ["/status", "/goal", "/goal show"]) {
+      const text = delegatedText(command);
+      const input = frozenInput(text);
+      const normalized = planLodyDelegatedCommand(input);
+      assert.deepEqual(normalized, normalizedExpected(command));
+      assert.equal(input.blocks[0].text, text);
+      const err = await errorOf(session.prompt({ text: normalized.text, blocks: normalized.blocks }));
+      assert.equal(err && err.code, "ALMA_INVALID_PARAMS", command);
+      assert.match(String(err && err.message), /no thread yet/);
+    }
+    const bare = await errorOf(session.prompt({ text: "/status" }));
+    assert.equal(bare && bare.code, "ALMA_INVALID_PARAMS");
+    assert.match(String(bare && bare.message), /no thread yet/);
+    const bareGoal = await errorOf(session.prompt({ blocks: [{ type: "text", text: "/goal show" }] }));
+    assert.equal(bareGoal && bareGoal.code, "ALMA_INVALID_PARAMS");
+    assert.match(String(bareGoal && bareGoal.message), /no thread yet/);
+    assert.equal(planLodyDelegatedCommand(frozenInput("/status")), null);
+  } finally {
+    await session.close();
+  }
+});
