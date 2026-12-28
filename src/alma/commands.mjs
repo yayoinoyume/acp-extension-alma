@@ -51,6 +51,32 @@ export function formatGoal(goal) {
   return '目标: ' + goal.objective + '\n状态: ' + status;
 }
 
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+export function goalSnapshot(goal) {
+  if (!isPlainObject(goal) || typeof goal.condition !== 'string' || !goal.condition.trim()) return null;
+  const status = goal.achievedAt ? 'complete' : goal.pausedAt ? 'paused' : 'active';
+  const snapshot = { objective: goal.condition, status };
+  if (typeof goal.setAt === 'number' && Number.isFinite(goal.setAt) && goal.setAt > 0) {
+    snapshot.createdAtEpochSeconds = Math.floor(goal.setAt / 1000);
+  }
+  if (Number.isSafeInteger(goal.tokensSpent) && goal.tokensSpent >= 0) {
+    snapshot.tokensUsed = goal.tokensSpent;
+  }
+  return snapshot;
+}
+
+export function goalUpdateFromFrame(threadId, data) {
+  if (!isPlainObject(data) || typeof threadId !== 'string' || !threadId || data.threadId !== threadId) return null;
+  if (!Object.prototype.hasOwnProperty.call(data, 'goal')) return null;
+  if (data.goal === null) return { sessionUpdate: 'session_info_update', _meta: { lody: { goal: null } } };
+  const snapshot = goalSnapshot(data.goal);
+  if (!snapshot) return null;
+  return { sessionUpdate: 'session_info_update', _meta: { lody: { goal: snapshot } } };
+}
+
 export function formatStatus(status) {
   const lines = [];
   if (typeof status.title === 'string' && status.title) lines.push('线程: ' + status.title);

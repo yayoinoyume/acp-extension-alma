@@ -11,7 +11,7 @@ import {
 import { createAlmaSession } from './session.mjs';
 import { orderActiveMessages as getActiveMessages, buildHistoryReplay as buildReplay, buildHistoryResult, buildHistoryResponse } from './history.mjs';
 import { distillTitle, shouldForwardTitleUpdate } from './titles.mjs';
-import { AVAILABLE_COMMANDS, planLocalCommand, formatGoal, formatStatus } from './commands.mjs';
+import { AVAILABLE_COMMANDS, planLocalCommand, formatGoal, formatStatus, goalSnapshot } from './commands.mjs';
 
 const RECORD_VERSION = 1;
 const PAGE_SIZE = 50;
@@ -93,14 +93,12 @@ function buildPermissionOption(state) {
   };
 }
 
-export function goalSnapshot(goal) {
-  if (!isPlainObject(goal) || typeof goal.condition !== 'string' || !goal.condition) return null;
-  const status = goal.achievedAt ? 'complete' : goal.pausedAt ? 'paused' : 'active';
-  const snapshot = { objective: goal.condition, status };
-  if (typeof goal.setAt === 'number' && Number.isFinite(goal.setAt) && goal.setAt > 0) {
-    snapshot.createdAtEpochSeconds = Math.floor(goal.setAt / 1000);
-  }
-  return snapshot;
+export { goalSnapshot };
+
+export function shouldForwardPromptUpdate(update, locked) {
+  if (!isPlainObject(update) || update.sessionUpdate !== 'session_info_update') return true;
+  if (!Object.prototype.hasOwnProperty.call(update, 'title')) return true;
+  return shouldForwardTitleUpdate(update, locked);
 }
 
 function isDescendant(root, candidate) {
@@ -1086,7 +1084,7 @@ export function createAlmaBackend(options = {}) {
         const distilledTitle = distillTitle(titleText);
         const onUpdate = promptOptions.onUpdate === undefined
           ? undefined
-          : (update) => (shouldForwardTitleUpdate(update, titleState.explicit) ? promptOptions.onUpdate(update) : Promise.resolve());
+          : (update) => (shouldForwardPromptUpdate(update, titleState.explicit) ? promptOptions.onUpdate(update) : Promise.resolve());
         const result = await internalSession.prompt({
           ...(parts !== undefined ? { parts, titleText: distilledTitle } : { text, titleText: distilledTitle }),
           ...(client ? { client } : {}),

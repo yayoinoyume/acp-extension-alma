@@ -19,6 +19,7 @@ import {
 } from './shared.mjs';
 import { createSteerRegistry } from './steering.mjs';
 import { createSubagentRegistry, selectFinalEntries, subagentSupport } from './subagents.mjs';
+import { goalUpdateFromFrame } from './commands.mjs';
 
 export async function probeAlma(options = {}) {
   const baseUrl = resolveEndpoint(options);
@@ -946,6 +947,11 @@ export function createAlmaSession(options = {}) {
       }
       if (data.todos.length > 0 && entries.length === 0) return;
       pushUpdate(turn, { sessionUpdate: 'plan', entries });
+      return;
+    }
+    if (type === 'goal_updated') {
+      const goalUpdate = goalUpdateFromFrame(threadId, data);
+      if (goalUpdate) pushUpdate(turn, goalUpdate);
       return;
     }
     if (type === 'title_generated') {
