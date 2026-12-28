@@ -657,11 +657,14 @@ export function serveAcp(options) {
   }
 
   function mcpSessionOptions(cwd, signal) {
+    const mcp = negotiated && isPlainObject(negotiated.capabilities) && isPlainObject(negotiated.capabilities.mcpCapabilities)
+      ? negotiated.capabilities.mcpCapabilities
+      : null;
     return {
       cwd,
       handshakeTimeoutMs: timeouts.mcpMs,
       signal,
-      http: httpMcpSupport ? { validate: validateHttpEntry, connect: createHttpConnection } : null,
+      http: mcp && mcp.http === true ? { validate: validateHttpEntry, connect: createHttpConnection } : null,
     };
   }
 
