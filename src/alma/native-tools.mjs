@@ -7,6 +7,7 @@ import {
   buildPermissionRequest,
   buildQuestionResponse,
   createHandoffState,
+  frameTargetsChannel,
   handoffSocketUrl,
   parseHandoffFrame,
   parsePermissionOutcome,
@@ -21,13 +22,10 @@ const DENY_FIELDS = Object.freeze({ noTools: true, tools: [], enabledMCPServerId
 const READ_ONLY_LIST = 'Read/Glob/Grep/WebSearch/WebFetch';
 const PLAN_NOTE = '计划只读模式：仅启用只读原生工具（' + READ_ONLY_LIST + '）。';
 const COMMAND_REASON = '命令审批通道不可用：Alma 审批订阅未建立，未启用 Bash/BashOutput/KillShell';
-const UNPROVEN_COMMAND_REASON = '命令审批通道未证实：订阅已连接但尚未收到 Alma 交接帧，未启用 Bash/BashOutput/KillShell';
 const PERMISSION_REASON = '命令审批通道不可用：宿主未协商 permission 能力，未启用 Bash/BashOutput/KillShell';
 const QUESTION_REASON = '提问表单通道不可用：Alma 提问订阅未建立，未启用 AskUserQuestion';
-const UNPROVEN_QUESTION_REASON = '提问表单通道未证实：订阅已连接但尚未收到 Alma 交接帧，未启用 AskUserQuestion';
 const ELICIT_REASON = '提问表单通道不可用：宿主未协商 elicitation 能力，未启用 AskUserQuestion';
 const READ_ONLY_TAIL = '仅保留只读工具';
-const CONFIRMED_CHANNELS = new Set();
 
 export const NATIVE_TOOL_SETS = Object.freeze({
   readOnly: Object.freeze(['Read', 'Glob', 'Grep', 'WebSearch', 'WebFetch']),
@@ -102,27 +100,28 @@ export function selectNativeToolFields(input) {
   if (planMode) return { fields: makeFields(pickTools(input.catalog, new Set(NATIVE_TOOL_SETS.readOnly))), note: PLAN_NOTE };
   const allowed = new Set(NATIVE_TOOL_SETS.readOnly);
   const reasons = [];
-  const approvalsConfirmed = approvalsState === 'confirmed';
+  const approvalsReady = approvalsState !== 'unavailable';
+  const questionsReady = questionsState !== 'unavailable';
   if (permissionMode === 'auto') {
     for (const name of NATIVE_TOOL_SETS.write) allowed.add(name);
-    if (approvalsConfirmed) {
+    if (approvalsReady) {
       for (const name of NATIVE_TOOL_SETS.command) allowed.add(name);
     } else {
-      reasons.push(approvalsState === 'unproven' ? UNPROVEN_COMMAND_REASON : COMMAND_REASON);
+      reasons.push(COMMAND_REASON);
     }
-  } else if (approvalsConfirmed && canAsk) {
+  } else if (approvalsReady && canAsk) {
     for (const name of NATIVE_TOOL_SETS.command) allowed.add(name);
-  } else if (approvalsConfirmed) {
+  } else if (approvalsReady) {
     reasons.push(PERMISSION_REASON);
   } else {
-    reasons.push(approvalsState === 'unproven' ? UNPROVEN_COMMAND_REASON : COMMAND_REASON);
+    reasons.push(COMMAND_REASON);
   }
-  if (questionsState === 'confirmed' && canElicit) {
+  if (questionsReady && canElicit) {
     for (const name of NATIVE_TOOL_SETS.askQuestion) allowed.add(name);
-  } else if (questionsState === 'confirmed') {
+  } else if (questionsReady) {
     reasons.push(ELICIT_REASON);
   } else {
-    reasons.push(questionsState === 'unproven' ? UNPROVEN_QUESTION_REASON : QUESTION_REASON);
+    reasons.push(QUESTION_REASON);
   }
   const tools = pickTools(input.catalog, allowed);
   const readOnlyOnly = tools.every((name) => NATIVE_TOOL_SETS.readOnly.includes(name));
@@ -196,10 +195,6 @@ async function tryConnect(baseUrl, kind, signal) {
   }
 }
 
-function channelEvidenceKey(baseUrl, kind) {
-  return baseUrl.origin + '|' + kind;
-}
-
 export async function openNativeTools(raw) {
   const { permissionMode, planMode } = validateOpenArgs(raw);
   const baseUrl = resolveEndpoint({ baseUrl: raw.baseUrl });
@@ -214,19 +209,21 @@ export async function openNativeTools(raw) {
     } catch {}
   };
   if (permissionMode === 'deny') return { fields: { ...DENY_FIELDS }, close: async () => {} };
-  const catalog = await fetchNativeToolCatalog(baseUrl, { signal: raw.signal });
+  let catalog;
+  try {
+    catalog = await fetchNativeToolCatalog(baseUrl, { signal: raw.signal });
+  } catch (err) {
+    if ((raw.signal && raw.signal.aborted) || (err && err.code === 'ALMA_ABORTED')) throw almaError('Alma request cancelled', 'ALMA_ABORTED');
+    const reason = err && typeof err.message === 'string' ? sanitizeSnippet(err.message) : 'unknown error';
+    notify('工具目录读取失败（' + reason + '）：本轮不启用任何原生工具，普通对话可继续。');
+    return { fields: { ...DENY_FIELDS }, close: async () => {} };
+  }
   const optimistic = selectNativeToolFields({ catalog, permissionMode, planMode, approvalsState: 'confirmed', questionsState: 'confirmed', canAsk, canElicit });
   const commandSet = new Set(NATIVE_TOOL_SETS.command);
   const approvalsWs = optimistic.fields.tools.some((name) => commandSet.has(name)) ? await tryConnect(baseUrl, 'approvals', raw.signal) : null;
   const questionsWs = optimistic.fields.tools.includes('AskUserQuestion') ? await tryConnect(baseUrl, 'questions', raw.signal) : null;
-  const approvalsState = channelStateOf({
-    connected: approvalsWs !== null && approvalsWs.readyState === WS_OPEN,
-    frames: CONFIRMED_CHANNELS.has(channelEvidenceKey(baseUrl, 'approvals')),
-  });
-  const questionsState = channelStateOf({
-    connected: questionsWs !== null && questionsWs.readyState === WS_OPEN,
-    frames: CONFIRMED_CHANNELS.has(channelEvidenceKey(baseUrl, 'questions')),
-  });
+  const approvalsState = channelStateOf({ connected: approvalsWs !== null && approvalsWs.readyState === WS_OPEN, frames: false });
+  const questionsState = channelStateOf({ connected: questionsWs !== null && questionsWs.readyState === WS_OPEN, frames: false });
   if (approvalsState === 'unavailable') closeSocket(approvalsWs);
   if (questionsState === 'unavailable') closeSocket(questionsWs);
   const selected = selectNativeToolFields({ catalog, permissionMode, planMode, approvalsState, questionsState, canAsk, canElicit });
@@ -236,21 +233,19 @@ export async function openNativeTools(raw) {
   if (approvalsState !== 'unavailable') {
     channels.set('approvals', {
       kind: 'approvals',
-      key: channelEvidenceKey(baseUrl, 'approvals'),
       ws: approvalsWs,
-      state: createHandoffState({ kind: 'approvals', threadId: raw.threadId }),
+      handoff: createHandoffState({ kind: 'approvals', threadId: raw.threadId }),
+      status: approvalsState,
       open: true,
-      enabled: approvalsState === 'confirmed',
     });
   }
   if (questionsState !== 'unavailable') {
     channels.set('questions', {
       kind: 'questions',
-      key: channelEvidenceKey(baseUrl, 'questions'),
       ws: questionsWs,
-      state: createHandoffState({ kind: 'questions', threadId: raw.threadId }),
+      handoff: createHandoffState({ kind: 'questions', threadId: raw.threadId }),
+      status: questionsState,
       open: true,
-      enabled: questionsState === 'confirmed',
     });
   }
   if (channels.size === 0) return { fields: selected.fields, close: async () => {} };
@@ -288,15 +283,15 @@ export async function openNativeTools(raw) {
 
   function deliver(kind, requestId, response) {
     const channel = channels.get(kind);
-    if (!channel || !channel.open || !channel.enabled || closed || signal.aborted) return false;
-    const verdict = channel.state.claimReply(requestId);
+    if (!channel || !channel.open || closed || signal.aborted) return false;
+    const verdict = channel.handoff.claimReply(requestId);
     if (!verdict.ok) return false;
     post(kind, requestId, response).then((outcome) => {
       if (outcome === 'failed') {
-        if (!closed && !signal.aborted) channel.state.failReply(requestId);
+        if (!closed && !signal.aborted) channel.handoff.failReply(requestId);
         return;
       }
-      channel.state.resolve(requestId);
+      channel.handoff.resolve(requestId);
       clearTimer(requestId);
     });
     return true;
@@ -305,7 +300,7 @@ export async function openNativeTools(raw) {
   function armDeadline(kind, requestId) {
     const channel = channels.get(kind);
     if (!channel) return;
-    const deadline = channel.state.deadlineOf(requestId);
+    const deadline = channel.handoff.deadlineOf(requestId);
     if (typeof deadline !== 'number') return;
     const timer = setTimeout(() => {
       timers.delete(requestId);
@@ -320,14 +315,14 @@ export async function openNativeTools(raw) {
     if (!channel) return;
     abortInflight(requestId);
     if (closed || signal.aborted) {
-      channel.state.expire(Date.now());
+      channel.handoff.expire(Date.now());
       return;
     }
-    const expired = channel.state.expire(Date.now());
+    const expired = channel.handoff.expire(Date.now());
     for (const id of expired) {
       clearTimer(id);
       abortInflight(id);
-      if (!channel.open || !channel.enabled) continue;
+      if (!channel.open) continue;
       void post(kind, id, kind === 'approvals' ? { action: 'deny' } : { action: 'cancel', answers: [] });
     }
   }
@@ -381,21 +376,21 @@ export async function openNativeTools(raw) {
 
   function onFrame(kind, data) {
     const channel = channels.get(kind);
-    if (!channel || !channel.open) return;
+    if (!channel || !channel.open || closed) return;
     const frame = parseHandoffFrame(typeof data === 'string' ? data : '');
-    if (!frame) return;
-    CONFIRMED_CHANNELS.add(channel.key);
-    if (!channel.enabled) return;
-    if (frame.type === 'resolved') {
-      const requestId = frame.decision.requestId;
-      channel.state.resolve(requestId);
-      clearTimer(requestId);
-      abortInflight(requestId);
+    if (!frame || !frameTargetsChannel(frame, raw.threadId)) return;
+    if (frame.type === 'show') {
+      channel.status = channelStateOf({ connected: true, frames: true });
+      const verdict = channel.handoff.claim(frame.request);
+      if (!verdict) return;
+      if (kind === 'approvals') void handleApproval(frame.request);
+      else void handleQuestion(frame.request);
       return;
     }
-    if (!channel.state.claim(frame.request)) return;
-    if (kind === 'approvals') void handleApproval(frame.request);
-    else void handleQuestion(frame.request);
+    const requestId = frame.decision.requestId;
+    channel.handoff.resolve(requestId);
+    clearTimer(requestId);
+    abortInflight(requestId);
   }
 
   function windDown(kind) {
@@ -403,15 +398,15 @@ export async function openNativeTools(raw) {
     const channel = channels.get(kind);
     if (!channel || !channel.open) return;
     channel.open = false;
-    for (const requestId of channel.state.pendingIds()) {
+    for (const requestId of channel.handoff.pendingIds()) {
       clearTimer(requestId);
       abortInflight(requestId);
     }
-    channel.state.close();
+    channel.handoff.close();
     channels.delete(kind);
     const message = kind === 'approvals' ? 'Alma 审批通道已断开，本回合不再弹出新的审批。' : 'Alma 提问通道已断开，本回合不再弹出新的提问。';
     notify(message);
-    process.stderr.write('alma-acp: handoff ' + kind + ' channel closed\n');
+    process.stderr.write('alma-acp: handoff ' + kind + ' channel closed (status=' + channel.status + ')\n');
   }
 
   for (const channel of channels.values()) {
@@ -431,7 +426,7 @@ export async function openNativeTools(raw) {
     inflight.clear();
     for (const channel of channels.values()) {
       channel.open = false;
-      channel.state.close();
+      channel.handoff.close();
       closeSocket(channel.ws);
     }
     channels.clear();

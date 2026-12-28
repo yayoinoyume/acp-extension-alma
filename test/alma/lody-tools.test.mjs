@@ -12,6 +12,7 @@ const {
   buildPermissionRequest,
   buildQuestionResponse,
   createHandoffState,
+  frameTargetsChannel,
   handoffSocketUrl,
   parseHandoffFrame,
   parsePermissionOutcome,
@@ -480,13 +481,16 @@ test('通道三态：未连接、已连接未证实、已证实', () => {
   assert.throws(() => channelStateOf({ connected: 'yes' }));
 });
 
-test('通道已连接但未证实时不开放命令与提问，并如实提示', () => {
-  const result = selectNativeToolFields(selection({ approvalsState: 'unproven', questionsState: 'unproven' }));
-  assert.deepEqual(result.fields, { noTools: false, tools: READ_ONLY_TOOLS, enabledMCPServerIds: [] });
-  assert.match(result.note, /未证实/);
-  assert.match(result.note, /只读/);
-  assert.ok(!result.fields.tools.includes('Bash'));
-  assert.ok(!result.fields.tools.includes('AskUserQuestion'));
+test('连接未证实可尝试首次请求，只有不可用才关闭', () => {
+  const ask = selectNativeToolFields(selection({ approvalsState: 'unproven', questionsState: 'unproven' }));
+  assert.deepEqual(ask.fields, { noTools: false, tools: ASK_TOOLS, enabledMCPServerIds: [] });
+  assert.equal(ask.note, null);
+  const auto = selectNativeToolFields(selection({ permissionMode: 'auto', canAsk: false, approvalsState: 'unproven', questionsState: 'unproven' }));
+  assert.deepEqual(auto.fields, { noTools: false, tools: AUTO_TOOLS, enabledMCPServerIds: [] });
+  assert.equal(auto.note, null);
+  const gone = selectNativeToolFields(selection({ approvalsState: 'unavailable', questionsState: 'unavailable' }));
+  assert.deepEqual(gone.fields, { noTools: false, tools: READ_ONLY_TOOLS, enabledMCPServerIds: [] });
+  assert.match(gone.note, /不可用/);
 });
 
 test('单题表单不会把自填字段当成第二题', () => {
@@ -514,4 +518,68 @@ test('失效回执不复活：失败后不能再回执，只在到期时补一�
   clock = 1000 + HANDOFF_TTL_MS.approvals;
   assert.deepEqual(state.expire(clock), ['tool-approval-retry']);
   assert.equal(state.failReply('tool-approval-retry'), false);
+});
+
+test('重连不沿用旧证据：断开即不可用', () => {
+  assert.equal(channelStateOf({ connected: false, frames: true }), 'unavailable');
+  assert.equal(channelStateOf({ connected: true, frames: false }), 'unproven');
+  assert.equal(channelStateOf({ connected: true, frames: true }), 'confirmed');
+});
+
+test('交接帧按线程路由：跨线程 show 与错线程 resolved 不得生效', () => {
+  const stateA = createHandoffState({ kind: 'approvals', threadId: 'thread-a', now: () => 1000 });
+  const stateB = createHandoffState({ kind: 'approvals', threadId: 'thread-b', now: () => 1000 });
+  const showA = { type: 'show', request: { requestId: 'tool-approval-a', threadId: 'thread-a', source: 'bash' } };
+  assert.equal(frameTargetsChannel(showA, 'thread-a'), true);
+  assert.equal(frameTargetsChannel(showA, 'thread-b'), false);
+  assert.equal(stateA.claim(showA.request), true);
+  assert.equal(stateB.claim(showA.request), false);
+  assert.equal(stateB.pendingCount, 0);
+  assert.equal(frameTargetsChannel({ type: 'resolved', decision: { requestId: 'tool-approval-a' } }, 'thread-a'), true);
+  assert.equal(frameTargetsChannel({ type: 'resolved', decision: { requestId: 'tool-approval-a', threadId: 'thread-b' } }, 'thread-a'), false);
+  assert.equal(stateB.resolve('tool-approval-a'), false);
+});
+
+test('首个本线程 show 同帧可归属并可立即回执，不被未证实状态挡住', () => {
+  const state = createHandoffState({ kind: 'approvals', threadId: 'thread-ours', now: () => 1000 });
+  const request = { requestId: 'tool-approval-first', threadId: 'thread-ours', source: 'bash', title: 'Allow Bash Command?' };
+  assert.equal(frameTargetsChannel({ type: 'show', request }, 'thread-ours'), true);
+  assert.equal(state.claim(request), true);
+  assert.deepEqual(state.claimReply('tool-approval-first'), { ok: true });
+  assert.deepEqual(buildApprovalResponse('tool-approval-first', { kind: 'deny' }).response, {
+    action: 'deny_with_reason',
+    reason: 'The Lody user denied this request',
+  });
+  assert.equal(state.resolve('tool-approval-first'), true);
+  assert.deepEqual(state.claimReply('tool-approval-first'), { ok: false, reason: 'not-owned' });
+});
+
+test('多选自填与已知选项分开，非法组合拒绝', () => {
+  const multi = [{ question: '多选', options: [{ label: 'A' }, { label: 'B' }], multiSelect: true }];
+  const reply = (content) => buildQuestionResponse('q-multi', { action: 'accept', content }, multi);
+  assert.deepEqual(reply({ question_0: ['A', 'B'] }), {
+    requestId: 'q-multi',
+    response: { action: 'accept', answers: [{ selected: ['A', 'B'] }] },
+  });
+  assert.deepEqual(reply({ question_0: ['A', '自填'] }), {
+    requestId: 'q-multi',
+    response: { action: 'accept', answers: [{ selected: ['A'], custom: '自填' }] },
+  });
+  assert.deepEqual(reply({ question_0: ['自填'] }), {
+    requestId: 'q-multi',
+    response: { action: 'accept', answers: [{ selected: [], custom: '自填' }] },
+  });
+  assert.deepEqual(reply({ question_0: ['A'], custom_0: '自填' }), {
+    requestId: 'q-multi',
+    response: { action: 'accept', answers: [{ selected: ['A'], custom: '自填' }] },
+  });
+  for (const content of [
+    { question_0: ['A', '自填', '额外'] },
+    { question_0: ['A', 'A'] },
+    { question_0: ['自填', '自填'] },
+    { question_0: ['A', '自填'], custom_0: '矛盾' },
+    { question_0: ['A', 1] },
+  ]) {
+    assert.deepEqual(reply(content).response, { action: 'decline', answers: [] });
+  }
 });

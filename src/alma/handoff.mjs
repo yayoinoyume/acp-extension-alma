@@ -73,6 +73,23 @@ export function parseHandoffFrame(raw) {
   return null;
 }
 
+export function frameTargetsChannel(frame, threadId) {
+  if (typeof threadId !== 'string' || !threadId) return false;
+  if (!isPlainObject(frame)) return false;
+  if (frame.type === 'show') {
+    if (!isPlainObject(frame.request)) return false;
+    if (typeof frame.request.requestId !== 'string' || !frame.request.requestId) return false;
+    return frame.request.threadId === threadId;
+  }
+  if (frame.type === 'resolved') {
+    if (!isPlainObject(frame.decision)) return false;
+    if (typeof frame.decision.requestId !== 'string' || !frame.decision.requestId) return false;
+    if (frame.decision.threadId === undefined) return true;
+    return frame.decision.threadId === threadId;
+  }
+  return false;
+}
+
 export function createHandoffState(input) {
   if (!isPlainObject(input)) throw almaError('Handoff state input must be an object', 'ALMA_INVALID_PARAMS');
   const kind = input.kind;
@@ -317,14 +334,29 @@ function buildAnswers(content, questions) {
       continue;
     }
     const labels = question.options.map((option) => option.label);
-    const selected = raw === undefined ? [] : question.multiSelect ? raw : [raw];
-    if (!Array.isArray(selected)) return null;
-    if (selected.some((value) => typeof value !== 'string' || !labels.includes(value))) return null;
+    const customField = typeof custom === 'string' && custom.trim().length > 0 ? custom : null;
+    if (!question.multiSelect) {
+      if (customField) {
+        if (raw !== undefined) return null;
+        answers.push({ selected: [], custom: customField });
+        continue;
+      }
+      if (typeof raw !== 'string' || !labels.includes(raw)) return null;
+      answers.push({ selected: [raw] });
+      continue;
+    }
+    const values = raw === undefined ? [] : raw;
+    if (!Array.isArray(values) || values.some((value) => typeof value !== 'string')) return null;
+    const selected = values.filter((value) => labels.includes(value));
+    const unknown = values.filter((value) => !labels.includes(value));
     if (new Set(selected).size !== selected.length) return null;
-    const hasCustom = typeof custom === 'string' && custom.trim().length > 0;
-    if (selected.length === 0 && !hasCustom) return null;
-    if (selected.length > 0 && hasCustom && !question.multiSelect) return null;
-    answers.push({ selected, ...(hasCustom ? { custom } : {}) });
+    if (new Set(unknown).size !== unknown.length) return null;
+    if (unknown.length > 1) return null;
+    if (customField && unknown.length > 0) return null;
+    const customText = customField || (unknown.length === 1 ? unknown[0] : null);
+    if (customText !== null && !customText.trim()) return null;
+    if (selected.length === 0 && customText === null) return null;
+    answers.push({ selected, ...(customText !== null ? { custom: customText } : {}) });
   }
   return answers;
 }
