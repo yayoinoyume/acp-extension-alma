@@ -1,3 +1,5 @@
+import { normalizeGoalSnapshot } from "./extensions.mjs";
+
 function isPlainObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
@@ -26,7 +28,7 @@ function normalizeContentBlock(block) {
     return out;
   }
   if (block.type === "image" || block.type === "audio") {
-    if (typeof block.data !== "string" || typeof block.mimeType !== "string") return null;
+    if (typeof block.data !== "string" || block.data.length === 0 || typeof block.mimeType !== "string") return null;
     const out = { type: block.type, data: block.data, mimeType: block.mimeType };
     if (typeof block.uri === "string") out.uri = block.uri;
     return out;
@@ -131,7 +133,7 @@ function normalizeLocations(list) {
 const TITLE_SOURCES = new Set(["explicit", "generated", "fallback", "unset"]);
 const MAX_TURN_ID_CHARS = 512;
 const CHUNK_META_KEYS = new Set(["turnId"]);
-const TITLE_META_KEYS = new Set(["titleSource"]);
+const SESSION_INFO_META_KEYS = new Set(["titleSource", "goal"]);
 
 function normalizeMeta(meta, allowed) {
   if (meta === undefined || meta === null) return undefined;
@@ -142,6 +144,10 @@ function normalizeMeta(meta, allowed) {
   if (!isPlainObject(lody)) return undefined;
   const out = {};
   if (allowed.has("titleSource") && typeof lody.titleSource === "string" && TITLE_SOURCES.has(lody.titleSource)) out.titleSource = lody.titleSource;
+  if (allowed.has("goal") && Object.prototype.hasOwnProperty.call(lody, "goal")) {
+    const goal = normalizeGoalSnapshot(lody.goal);
+    if (goal.present && goal.valid) out.goal = goal.value;
+  }
   if (allowed.has("turnId") && typeof lody.turnId === "string" && lody.turnId.length > 0 && lody.turnId.length <= MAX_TURN_ID_CHARS) out.turnId = lody.turnId;
   return Object.keys(out).length > 0 ? { lody: out } : undefined;
 }
@@ -272,7 +278,7 @@ export function createUpdateFilter(options) {
           if (!stringOrNull(raw.updatedAt)) return null;
           out.updatedAt = raw.updatedAt;
         }
-        const meta = normalizeMeta(raw._meta, TITLE_META_KEYS);
+        const meta = normalizeMeta(raw._meta, SESSION_INFO_META_KEYS);
         if (meta) out._meta = meta;
         return out;
       }
@@ -364,8 +370,10 @@ export function readClientCapabilities(raw) {
   const lody = isPlainObject(meta.lody) ? meta.lody : {};
   const configOptions = isPlainObject(session.configOptions) ? session.configOptions : {};
   const versionOne = (value) => isPlainObject(value) && value.version === 1;
+  const elicitation = isPlainObject(caps.elicitation) ? caps.elicitation : {};
   return {
     plan: isPlainObject(caps.plan),
+    elicitation: isPlainObject(elicitation.form) || versionOne(lody.elicitation),
     notices: isPlainObject(session.notices),
     compaction: isPlainObject(session.compaction),
     subagents: isPlainObject(caps.subagents),
@@ -374,6 +382,8 @@ export function readClientCapabilities(raw) {
     subagentEvents: versionOne(lody.subagentEvents),
   };
 }
+
+export const PERMISSION_MODES = new Set(["ask", "auto", "deny"]);
 
 export function normalizeLodySessionConfig(raw) {
   if (raw === undefined || raw === null) return {};
@@ -386,6 +396,8 @@ export function normalizeLodySessionConfig(raw) {
   const modelId = readSessionValue(raw.modelId, "modelId");
   const configModel = readSessionValue(values.model, "configOptionValues.model");
   const configEffort = readSessionValue(values.reasoning_effort, "configOptionValues.reasoning_effort");
+  const configPermission = readSessionValue(values.permission_mode, "configOptionValues.permission_mode");
+  const configPlan = readSessionBoolean(values.plan_mode, "configOptionValues.plan_mode");
   const explicitModel = modelId ? modelId : null;
   const explicitConfigModel = configModel ? configModel : null;
   const explicitEffort = configEffort ? configEffort : null;
@@ -396,7 +408,20 @@ export function normalizeLodySessionConfig(raw) {
   if (explicitModel !== null) initial.model = explicitModel;
   else if (explicitConfigModel !== null) initial.model = explicitConfigModel;
   if (explicitEffort !== null) initial.reasoning_effort = explicitEffort;
+  if (configPermission !== null) {
+    if (!PERMISSION_MODES.has(configPermission)) {
+      throw new Error("Invalid params: _meta.lody.sessionConfig permission_mode must be ask, auto or deny");
+    }
+    initial.permission_mode = configPermission;
+  }
+  if (configPlan !== null) initial.plan_mode = configPlan;
   return initial;
+}
+
+function readSessionBoolean(value, label) {
+  if (value === undefined) return null;
+  if (typeof value !== "boolean") throw new Error("Invalid params: _meta.lody.sessionConfig " + label + " must be a boolean");
+  return value;
 }
 
 function readSessionValue(value, label) {
