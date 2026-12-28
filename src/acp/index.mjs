@@ -298,6 +298,22 @@ function backendLodyCapabilities(backend, client, lodySupport) {
   return out;
 }
 
+export function permissionRevisionOf(sessionObject) {
+  const value = sessionObject && typeof sessionObject.permissionRevision === "number" ? sessionObject.permissionRevision : 0;
+  return Number.isSafeInteger(value) && value >= 0 ? value : 0;
+}
+
+export function manualToolGate(input) {
+  if (!isPlainObject(input)) throw new TypeError("manualToolGate requires an object");
+  if (input.cancelled === true || input.closed === true) return { allowed: false, reason: "cancelled" };
+  const mode = typeof input.mode === "string" ? input.mode : "ask";
+  if (mode === "deny") return { allowed: false, reason: "deny" };
+  const requested = Number.isSafeInteger(input.revisionAtRequest) ? input.revisionAtRequest : 0;
+  const now = Number.isSafeInteger(input.revisionNow) ? input.revisionNow : 0;
+  if (now !== requested) return { allowed: false, reason: "permission-changed" };
+  return { allowed: true, reason: null };
+}
+
 export function effectivePermissionMode(sessionObject) {
   const options = sessionObject && Array.isArray(sessionObject.configOptions) ? sessionObject.configOptions : null;
   if (!options) return "ask";
@@ -1094,6 +1110,13 @@ export function serveAcp(options) {
     return active.cancelled ? "cancelled" : "end_turn";
   }
 
+  async function refuseChangedPermission(session, active, emit, toolCallId, tool) {
+    const message = "Tool " + tool.qualifiedName + " was not executed: the permission for this session changed while the approval was pending.";
+    await emit({ sessionUpdate: "tool_call_update", toolCallId, status: "failed", content: [toolTextContent(message)] });
+    await emit({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: message } });
+    return active.cancelled ? "cancelled" : "end_turn";
+  }
+
   async function executeToolCommand(session, active, emit, tool, args) {
     const toolCallId = "tool-" + randomUUID();
     const title = "Call tool " + tool.qualifiedName;
@@ -1104,6 +1127,7 @@ export function serveAcp(options) {
       await emit({ sessionUpdate: "tool_call_update", toolCallId, status: "failed", content: [toolTextContent("Tool call cancelled")] });
       return "cancelled";
     }
+    const revisionAtRequest = permissionRevisionOf(session.session);
     let permission;
     try {
       permission = await requestClient("session/request_permission", {
@@ -1146,8 +1170,20 @@ export function serveAcp(options) {
       await emit({ sessionUpdate: "tool_call_update", toolCallId, status: "failed", content: [toolTextContent("Tool call cancelled")] });
       return "cancelled";
     }
-    if (effectivePermissionMode(session.session) === "deny") return await refuseDeniedTool(session, active, emit, toolCallId, tool);
     await emit({ sessionUpdate: "tool_call_update", toolCallId, status: "in_progress" });
+    const gate = manualToolGate({
+      mode: effectivePermissionMode(session.session),
+      revisionAtRequest,
+      revisionNow: permissionRevisionOf(session.session),
+      cancelled: active.cancelled,
+      closed: session.closed === true,
+    });
+    if (!gate.allowed) {
+      if (gate.reason === "deny") return await refuseDeniedTool(session, active, emit, toolCallId, tool);
+      if (gate.reason === "permission-changed") return await refuseChangedPermission(session, active, emit, toolCallId, tool);
+      await emit({ sessionUpdate: "tool_call_update", toolCallId, status: "failed", content: [toolTextContent("Tool call cancelled")] });
+      return "cancelled";
+    }
     let result;
     try {
       result = await session.mcp.callTool(tool, args, { timeoutMs: timeouts.toolMs, signal: active.controller.signal });

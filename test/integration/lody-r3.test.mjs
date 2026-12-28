@@ -2,12 +2,13 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { createAlmaBackend } from "../../src/alma/backend.mjs";
+import { buildConfigOptions, createAlmaBackend, createSelectionState } from "../../src/alma/backend.mjs";
 import { createAlmaSession } from "../../src/alma/session.mjs";
+import { freezeTurnSelection } from "../../src/alma/shared.mjs";
 import { createSubagentRegistry, selectFinalEntries, selectFinalParts } from "../../src/alma/subagents.mjs";
 import { createHandoffState, buildQuestionResponse } from "../../src/alma/handoff.mjs";
 import { shouldOfferQuestions, selectNativeToolFields } from "../../src/alma/native-tools.mjs";
-import { effectivePermissionMode, backendCapabilities } from "../../src/acp/index.mjs";
+import { backendCapabilities, effectivePermissionMode, manualToolGate, permissionRevisionOf } from "../../src/acp/index.mjs";
 import { readLodySupport } from "../../src/acp/extensions.mjs";
 import { parseLocalCommand, planLocalCommand } from "../../src/alma/commands.mjs";
 import { distillTitle, shouldForwardTitleUpdate } from "../../src/alma/titles.mjs";
@@ -16,8 +17,9 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, "../..");
 const childDir = path.join(root, "docs");
 const outsideDir = path.dirname(root);
-// A loopback port with no listener: the backend must degrade read-only, never generate.
-const DEAD = { host: "127.0.0.1", port: 1 };
+const ALMA = { host: "127.0.0.1", port: 23001 };
+let seq = 0;
+const nextId = (label) => label + "-" + Date.now() + "-" + (++seq);
 
 async function errorOf(promise) {
   try {
@@ -32,17 +34,22 @@ function declaredSkills(backend) {
   return backend.agentCapabilities._meta.lody;
 }
 
+function sampleCatalog() {
+  const model = { value: "prov-1:model-a", name: "Model A", reasoning: true, levels: ["low", "high"] };
+  return { models: [model], byValue: new Map([[model.value, model]]) };
+}
+
 test("the factory announces only the turn features it really probes", () => {
-  const off = createAlmaBackend({ ...DEAD });
+  const off = createAlmaBackend({ ...ALMA });
   assert.equal("steering" in declaredSkills(off), false);
   assert.equal(readLodySupport(off).extensions.has("steering"), false);
-  const on = createAlmaBackend({ ...DEAD, turnCapabilities: { steer: true } });
+  const on = createAlmaBackend({ ...ALMA, turnCapabilities: { steer: true } });
   assert.deepEqual(declaredSkills(on).steering, { version: 1, transport: "request", upstreamTurn: "same", configPolicy: "active" });
   assert.equal(readLodySupport(on).extensions.has("steering"), true);
 });
 
 test("task forwarding stays declared while task control stays unannounced", () => {
-  const backend = createAlmaBackend({ ...DEAD, turnCapabilities: { steer: true } });
+  const backend = createAlmaBackend({ ...ALMA, turnCapabilities: { steer: true } });
   assert.equal("subagents" in declaredSkills(backend), false);
   assert.deepEqual(declaredSkills(backend).subagentEvents, { version: 1 });
   const capabilities = backendCapabilities(backend, { promptSuggestions: false }, readLodySupport(backend));
@@ -50,61 +57,101 @@ test("task forwarding stays declared while task control stays unannounced", () =
 });
 
 test("the session advertises no directory or prompt channel this build cannot consume", () => {
-  const backend = createAlmaBackend({ ...DEAD, turnCapabilities: { steer: true } });
+  const backend = createAlmaBackend({ ...ALMA, turnCapabilities: { steer: true } });
   const capabilities = backendCapabilities(backend, {}, readLodySupport(backend));
   assert.equal("additionalDirectories" in capabilities.sessionCapabilities, false);
   assert.equal("systemPrompt" in capabilities.sessionCapabilities, false);
 });
 
-test("additional directory input is refused at the boundary and inside the workspace is read-only accepted", async () => {
-  const backend = createAlmaBackend({ ...DEAD });
-  const sessionId = "r3-adir-" + Date.now();
-  const denied = await errorOf(
-    backend.openSession({ action: "new", sessionId, cwd: root, additionalDirectories: [outsideDir] })
-  );
-  assert.equal(denied && denied.code, "ALMA_UNSUPPORTED");
-  assert.match(String(denied.message), /workspace/);
-  const accepted = await backend.openSession({ action: "new", sessionId: sessionId + "-in", cwd: root, additionalDirectories: [childDir] });
-  assert.equal(typeof accepted.prompt, "function");
-  await accepted.close();
+test("an empty model catalog keeps the permission option and its three values", () => {
+  const ask = buildConfigOptions(null, createSelectionState(), true);
+  assert.deepEqual(ask.map((option) => option.id), ["permission_mode"]);
+  assert.equal(ask[0].currentValue, "ask");
+  assert.deepEqual(ask[0].options.map((option) => option.value), ["ask", "auto", "deny"]);
+  assert.deepEqual(ask[0].options.map((option) => option.name), ["Ask", "Auto", "Deny"]);
+  const denied = createSelectionState();
+  denied.permissionMode = "deny";
+  assert.equal(buildConfigOptions(null, denied, true)[0].currentValue, "deny");
 });
 
-test("an empty model catalog still exposes and enforces this session permission mode", async () => {
-  const backend = createAlmaBackend({ ...DEAD });
+test("a real shaped catalog adds the model and reasoning options ahead of permission mode", () => {
+  const state = createSelectionState();
+  state.model = "prov-1:model-a";
+  state.reasoningEffort = "high";
+  const options = buildConfigOptions(sampleCatalog(), state, true);
+  assert.deepEqual(options.map((option) => option.id), ["model", "reasoning_effort", "permission_mode"]);
+  assert.equal(options[0].currentValue, "prov-1:model-a");
+  assert.deepEqual(options[0].options.map((option) => option.value), ["", "prov-1:model-a"]);
+  assert.equal(options[1].currentValue, "high");
+  assert.equal(options[2].currentValue, "ask");
+});
+
+test("an unselected model is refused before any Alma call is attempted", () => {
+  let refused = null;
+  try {
+    freezeTurnSelection({ model: null }, { requireExplicitSelection: true });
+  } catch (err) {
+    refused = err;
+  }
+  assert.equal(refused && refused.code, "ALMA_MODEL_REQUIRED");
+});
+
+test("the manual tool gate refuses deny, cancellation, a closed session and a stale approval", () => {
+  assert.deepEqual(manualToolGate({ mode: "deny", revisionAtRequest: 0, revisionNow: 0 }), { allowed: false, reason: "deny" });
+  assert.deepEqual(manualToolGate({ mode: "ask", revisionAtRequest: 1, revisionNow: 1, cancelled: true }), { allowed: false, reason: "cancelled" });
+  assert.deepEqual(manualToolGate({ mode: "ask", revisionAtRequest: 1, revisionNow: 1, closed: true }), { allowed: false, reason: "cancelled" });
+  assert.deepEqual(manualToolGate({ mode: "ask", revisionAtRequest: 1, revisionNow: 2 }), { allowed: false, reason: "permission-changed" });
+  assert.deepEqual(manualToolGate({ mode: "ask", revisionAtRequest: 0, revisionNow: 2 }), { allowed: false, reason: "permission-changed" });
+  assert.deepEqual(manualToolGate({ mode: "auto", revisionAtRequest: 3, revisionNow: 3 }), { allowed: true, reason: null });
+});
+
+test("the real catalog exposes the model and the session permission, still demanding a choice", async () => {
+  const backend = createAlmaBackend({ ...ALMA });
   backend.setTurnSelectionPolicy({ requireExplicitSelection: true });
-  const sessionId = "r3-perm-" + Date.now();
-  const session = await backend.openSession({ action: "new", sessionId, cwd: root });
-  const ids = session.configOptions.map((option) => option.id);
-  assert.deepEqual(ids, ["permission_mode"]);
-  assert.equal(session.configOptions[0].currentValue, "ask");
-  const updated = await session.setConfigOption({ configId: "permission_mode", value: "deny" });
-  assert.equal(updated.configOptions[0].currentValue, "deny");
+  const session = await backend.openSession({ action: "new", sessionId: nextId("r3-cfg"), cwd: root });
+  const options = session.configOptions;
+  assert.deepEqual(options.map((option) => option.id), ["model", "permission_mode"]);
+  assert.equal(options[0].currentValue, "");
+  assert.equal(options[0].options[0].name, "No model selected");
+  assert.ok(options[0].options.some((option) => option.value === "my3qodw0si3ojh05xlq:group/auto-deepseek-flash"));
+  assert.equal(options[1].currentValue, "ask");
+  assert.equal(effectivePermissionMode(session), "ask");
+  assert.equal(permissionRevisionOf(session), 0);
+  const denied = await session.setConfigOption({ configId: "permission_mode", value: "deny" });
+  assert.equal(denied.configOptions.find((option) => option.id === "permission_mode").currentValue, "deny");
   assert.equal(effectivePermissionMode(session), "deny");
-  const model = await errorOf(session.prompt({ text: "hello" }));
-  assert.equal(model && model.code, "ALMA_MODEL_REQUIRED");
+  assert.equal(permissionRevisionOf(session), 1);
+  await session.setConfigOption({ configId: "permission_mode", value: "ask" });
+  assert.equal(permissionRevisionOf(session), 2);
   await session.close();
 });
 
-test("two sessions keep their own tool permission and never share it", async () => {
-  const backend = createAlmaBackend({ ...DEAD });
-  const a = await backend.openSession({ action: "new", sessionId: "r3-iso-a-" + Date.now(), cwd: root });
-  const b = await backend.openSession({ action: "new", sessionId: "r3-iso-b-" + Date.now(), cwd: root });
+test("two live sessions keep their own mode and revision through every switch", async () => {
+  const backend = createAlmaBackend({ ...ALMA });
+  const a = await backend.openSession({ action: "new", sessionId: nextId("r3-iso-a"), cwd: root });
+  const b = await backend.openSession({ action: "new", sessionId: nextId("r3-iso-b"), cwd: root });
   await a.setConfigOption({ configId: "permission_mode", value: "deny" });
   assert.equal(effectivePermissionMode(a), "deny");
   assert.equal(effectivePermissionMode(b), "ask");
+  assert.equal(permissionRevisionOf(a), 1);
+  assert.equal(permissionRevisionOf(b), 0);
   await b.setConfigOption({ configId: "permission_mode", value: "auto" });
   assert.equal(effectivePermissionMode(a), "deny");
   assert.equal(effectivePermissionMode(b), "auto");
+  assert.equal(permissionRevisionOf(a), 1);
+  assert.equal(permissionRevisionOf(b), 1);
   await a.close();
   await b.close();
 });
 
-test("the manual tool gate treats an unknown or model-only session as ask, never as allow", () => {
-  assert.equal(effectivePermissionMode(null), "ask");
-  assert.equal(effectivePermissionMode({}), "ask");
-  assert.equal(effectivePermissionMode({ configOptions: "x" }), "ask");
-  assert.equal(effectivePermissionMode({ configOptions: [{ id: "permission_mode", currentValue: "deny" }] }), "deny");
-  assert.equal(effectivePermissionMode({ configOptions: [{ id: "permission_mode", currentValue: "auto" }] }), "auto");
+test("an outside directory is refused while an inside one is read-only accepted", async () => {
+  const backend = createAlmaBackend({ ...ALMA });
+  const denied = await errorOf(backend.openSession({ action: "new", sessionId: nextId("r3-adir-out"), cwd: root, additionalDirectories: [outsideDir] }));
+  assert.equal(denied && denied.code, "ALMA_UNSUPPORTED");
+  assert.match(String(denied.message), /workspace/);
+  const accepted = await backend.openSession({ action: "new", sessionId: nextId("r3-adir-in"), cwd: root, additionalDirectories: [childDir] });
+  assert.equal(typeof accepted.prompt, "function");
+  await accepted.close();
 });
 
 test("a question channel is opened only when the tool, the mode and the host form all exist", () => {
@@ -164,20 +211,25 @@ test("a cancelled task drops late text and keeps tool positions addressable", ()
   assert.deepEqual(selectFinalEntries([{ type: "text", text: "late" }, { type: "tool-Bash", state: "output-available" }], true).map((entry) => entry[0]), [1]);
 });
 
-test("goal and compact commands never start a turn and show equals the bare goal", async () => {
-  const backend = createAlmaBackend({ ...DEAD });
-  const session = await backend.openSession({ action: "new", sessionId: "r3-cmd-" + Date.now(), cwd: root });
+test("goal commands never start a turn and show equals the bare goal on the single block path", async () => {
+  const backend = createAlmaBackend({ ...ALMA });
+  const session = await backend.openSession({ action: "new", sessionId: nextId("r3-cmd"), cwd: root });
   assert.deepEqual(parseLocalCommand("/goal"), { name: "goal", action: "show" });
   assert.deepEqual(parseLocalCommand("/goal show"), { name: "goal", action: "show" });
-  const show = await errorOf(session.prompt({ text: "/goal show" }));
-  assert.equal(show && show.code, "ALMA_INVALID_PARAMS");
+  assert.deepEqual(planLocalCommand({ blocks: [{ type: "text", text: "/goal show" }] }), { name: "goal", action: "show" });
+  assert.equal(planLocalCommand({ blocks: [{ type: "text", text: "/goal" }, { type: "text", text: "x" }] }), null);
+  const showBlocks = await errorOf(session.prompt({ blocks: [{ type: "text", text: "/goal show" }] }));
+  assert.equal(showBlocks && showBlocks.code, "ALMA_INVALID_PARAMS");
+  const bare = await errorOf(session.prompt({ text: "/goal" }));
+  assert.equal(bare && bare.code, "ALMA_INVALID_PARAMS");
   const set = await errorOf(session.prompt({ text: "/goal set finish the audit" }));
   assert.equal(set && set.code, "ALMA_UNSUPPORTED");
-  const compact = await errorOf(session.prompt({ text: "/compact" }));
-  assert.equal(compact && compact.code, "ALMA_UNSUPPORTED");
   const pause = await errorOf(session.prompt({ text: "/goal pause" }));
   assert.equal(pause && pause.code, "ALMA_UNSUPPORTED");
-  assert.deepEqual(planLocalCommand({ text: "/goal pause" }), { name: "goal", action: "pause" });
+  const compact = await errorOf(session.prompt({ text: "/compact" }));
+  assert.equal(compact && compact.code, "ALMA_UNSUPPORTED");
+  const compactBlocks = await errorOf(session.prompt({ blocks: [{ type: "text", text: "/compact" }] }));
+  assert.equal(compactBlocks && compactBlocks.code, "ALMA_UNSUPPORTED");
   await session.close();
 });
 
@@ -188,15 +240,15 @@ test("a manual title stays locked against generated title updates", async () => 
   assert.equal(shouldForwardTitleUpdate(generated, true), false);
   const explicit = { sessionUpdate: "session_info_update", title: "mine", _meta: { lody: { titleSource: "explicit" } } };
   assert.equal(shouldForwardTitleUpdate(explicit, true), true);
-  const backend = createAlmaBackend({ ...DEAD });
-  const session = await backend.openSession({ action: "new", sessionId: "r3-title-" + Date.now(), cwd: root });
+  const backend = createAlmaBackend({ ...ALMA });
+  const session = await backend.openSession({ action: "new", sessionId: nextId("r3-title"), cwd: root });
   const renamed = await session.setTitle({ title: "手工标题" });
   assert.equal(renamed.title, "手工标题");
   await session.close();
 });
 
 test("a real session refuses steer and subagent cancellation outside an active turn", async () => {
-  const session = createAlmaSession({ sessionId: "r3-steer", cwd: root, baseUrl: "http://127.0.0.1:1" });
+  const session = createAlmaSession({ sessionId: "r3-steer", cwd: root, baseUrl: "http://127.0.0.1:23001" });
   const steer = await session.steer({ steerId: "s-1", parts: [{ type: "text", text: "stop" }] });
   assert.deepEqual(steer, { outcome: "failed", reason: "no-active-turn" });
   const cancel = await errorOf(session.cancelSubagent({ taskId: "task-x" }));

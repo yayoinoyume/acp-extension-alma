@@ -26,13 +26,21 @@ const expectedEntries = [
   "package/docs/usage.txt",
   "package/package.json",
   "package/src/acp/blocks.mjs",
+  "package/src/acp/extensions.mjs",
   "package/src/acp/index.mjs",
   "package/src/acp/mcp.mjs",
   "package/src/acp/updates.mjs",
   "package/src/alma/backend.mjs",
+  "package/src/alma/commands.mjs",
+  "package/src/alma/handoff.mjs",
+  "package/src/alma/history.mjs",
   "package/src/alma/index.mjs",
+  "package/src/alma/native-tools.mjs",
   "package/src/alma/session.mjs",
   "package/src/alma/shared.mjs",
+  "package/src/alma/steering.mjs",
+  "package/src/alma/subagents.mjs",
+  "package/src/alma/titles.mjs",
 ].sort();
 
 function runNodeCapture(args, options) {

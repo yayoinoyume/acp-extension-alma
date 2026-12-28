@@ -108,6 +108,10 @@ _meta.lody.sessionConfig = { version: 1, modelId?, configOptionValues: { ... } }
 - 新增：configOptionValues.plan_mode 必须是布尔；仅 backend.lodySupport.planMode 为 true
   时写入 initialConfig，否则 -32602（当前真实后端为 false）。
 - session/set_config_option 对 configId=permission_mode 额外校验枚举值。
+- 手动 /tool 的门禁顺序：发工具事件后先按本会话有效 permission_mode 判是否 deny（deny 直接失败、
+  不申请许可）；收到 allow_once 后再发 in_progress，紧接着同步复核 deny、取消、关闭与
+  会话权限修订号，通过后才真正调用。批准等待期间只要权限被改过（包括先收紧再放宽），
+  旧授权作废，工具不执行并明确告知需重试。
 - additionalDirectories：只在已向宿主宣告该能力时接受，每项必须是绝对路径，
   最多 64 个，写入 openArgs.additionalDirectories；目录字符串不等于已授权访问。
 - systemPrompt：只在已宣告时接受；mode=append 允许；mode=override 还需

@@ -40,6 +40,8 @@ ACP 协议分发、MCP、回合与原生工具分别由 ACP / TURN / TOOLS 组�
   再按真实路径判定“cwd 之下或同一仓库根”，符号链接指向外部目录一律以 ALMA_UNSUPPORTED 拒绝，
   绝不当成第二个可访问根（cwd 自身不可解析时报 ALMA_INVALID_PARAMS）。
   systemPrompt：Alma 线程接口没有逐会话系统提示通道，非空值以 ALMA_UNSUPPORTED 明确拒绝（列入上游限制）。
+- session.permissionRevision：整数只读修订号，每次 permission_mode 真正变化（setConfigOption
+  前后值不同）加一。ACP 用它判定“批准等待期间权限是否被改过”，避免旧授权在收紧后又被放宽时复活。
 - session.configOptions：model 与按模型能力出现的 reasoning_effort（仅 /api/models 可用时），
   以及 permission_mode（category=_permission，选项 Ask/Auto/Deny，默认 Ask）。
   permission_mode 恒定存在：/api/models 为空时仍可把本会话收紧到 deny。

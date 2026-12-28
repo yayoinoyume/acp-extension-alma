@@ -466,7 +466,7 @@ function normalizeSelection(catalog, state) {
   if (!selected || !state.reasoningEffort || !levels.includes(state.reasoningEffort)) state.reasoningEffort = null;
 }
 
-function buildConfigOptions(catalog, state, requireExplicitSelection) {
+export function buildConfigOptions(catalog, state, requireExplicitSelection) {
   const options = [];
   if (catalog && catalog.models.length > 0) {
     const modelOptions = [{ value: '', name: requireExplicitSelection ? 'No model selected' : 'Alma default' }];
@@ -1045,9 +1045,13 @@ export function createAlmaBackend(options = {}) {
     titleState.applied = threadRow && typeof threadRow.title === 'string' && threadRow.title ? threadRow.title : null;
 
     const ledger = getUsageLedger(sessionId);
+    let permissionRevision = 0;
     let closed = false;
     let internalSession;
     const session = {
+      get permissionRevision() {
+        return permissionRevision;
+      },
       get configOptions() {
         return buildConfigOptions(catalog, state, turnSelectionPolicy.requireExplicitSelection === true);
       },
@@ -1132,6 +1136,7 @@ export function createAlmaBackend(options = {}) {
         } else if (configOptions.configId === 'reasoning_effort') {
           state.reasoningEffort = configOptions.value === '' ? null : configOptions.value;
         } else if (configOptions.configId === 'permission_mode') {
+          if (state.permissionMode !== configOptions.value) permissionRevision += 1;
           state.permissionMode = configOptions.value;
         }
         return { configOptions: buildConfigOptions(catalog, state, turnSelectionPolicy.requireExplicitSelection === true) };
