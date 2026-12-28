@@ -297,6 +297,57 @@ export function turnSelectionFields(selection) {
   return fields;
 }
 
+export const AUX_MODEL_ENDPOINTS = Object.freeze({
+  tool: Object.freeze({ method: 'GET', path: '/api/tool-model' }),
+  memory: Object.freeze({ method: 'GET', path: '/api/tool-model/memory' }),
+});
+
+function isValidExpectedModel(expectedModel) {
+  return typeof expectedModel === 'string' && expectedModel !== '' && !/\s/.test(expectedModel);
+}
+
+export function classifyAuxModelPayload(payload, expectedModel) {
+  if (!isValidExpectedModel(expectedModel)) throw almaError('Expected model must be a non-empty model id without whitespace', 'ALMA_INVALID_ARGUMENT');
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return { status: 'unknown', autoSelected: null };
+  if (typeof payload.isAutoDetected !== 'boolean') return { status: 'unknown', autoSelected: null };
+  if (!Object.prototype.hasOwnProperty.call(payload, 'model')) return { status: 'unknown', autoSelected: null };
+  const model = payload.model;
+  if (model === null || (typeof model === 'string' && model.trim() === '')) {
+    return { status: 'no_model', autoSelected: payload.isAutoDetected };
+  }
+  if (typeof model !== 'string') return { status: 'unknown', autoSelected: null };
+  return { status: model === expectedModel ? 'match' : 'mismatch', autoSelected: payload.isAutoDetected };
+}
+
+export function auxModelCheckMatched(results) {
+  return Boolean(
+    results &&
+      results.tool &&
+      results.tool.status === 'match' &&
+      results.memory &&
+      results.memory.status === 'match'
+  );
+}
+
+export async function checkAuxModels(options = {}) {
+  const baseUrl = resolveEndpoint(options);
+  if (!isValidExpectedModel(options.expectedModel)) throw almaError('Expected model must be a non-empty model id without whitespace', 'ALMA_INVALID_ARGUMENT');
+  const timeouts = resolveTimeouts(options.timeouts);
+  const timeoutMs = typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0 ? options.timeoutMs : timeouts.requestMs;
+  const entries = Object.entries(AUX_MODEL_ENDPOINTS);
+  const results = await Promise.all(
+    entries.map(async ([name, endpoint]) => {
+      try {
+        const payload = await requestJson(baseUrl, endpoint.method, endpoint.path, undefined, { timeoutMs, signal: options.signal });
+        return [name, classifyAuxModelPayload(payload, options.expectedModel)];
+      } catch {
+        return [name, { status: 'unknown', autoSelected: null }];
+      }
+    })
+  );
+  return Object.fromEntries(results);
+}
+
 export function makeTitle(text) {
   const line = String(text).replace(/\s+/g, ' ').trim();
   return line ? line.slice(0, 50) : 'ACP session';
