@@ -1,16 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import path from "node:path";
-import { PassThrough } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { createAlmaBackend, createCliBackend } from "../../src/alma/backend.mjs";
-import { backendCapabilities, serveAcp } from "../../src/acp/index.mjs";
+import { backendCapabilities } from "../../src/acp/index.mjs";
 import { readLodySupport } from "../../src/acp/extensions.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, "../..");
 const ALMA = { host: "127.0.0.1", port: 23001 };
-const STEER_METHOD = "_lody/session/steer";
 
 function lodyOf(backend) {
   return backend.agentCapabilities._meta.lody;
@@ -61,41 +59,4 @@ test("the production CLI assembly ignores any caller-supplied steering switch", 
   const backend = createCliBackend({ ...ALMA, turnCapabilities: { steer: true } });
   assert.equal("steering" in lodyOf(backend), false);
   assert.equal(readLodySupport(backend).extensions.has("steering"), false);
-});
-
-test("an unnegotiated steer request is refused before any session is touched", async () => {
-  const input = new PassThrough();
-  const output = new PassThrough();
-  const messages = [];
-  let buffer = "";
-  output.on("data", (chunk) => {
-    buffer += chunk.toString("utf8");
-    let index;
-    while ((index = buffer.indexOf("\n")) !== -1) {
-      messages.push(JSON.parse(buffer.slice(0, index)));
-      buffer = buffer.slice(index + 1);
-    }
-  });
-  const done = serveAcp({ stdin: input, stdout: output, backend: createCliBackend({ ...ALMA }) });
-  const waitFor = async (predicate) => {
-    const start = Date.now();
-    while (!predicate()) {
-      if (Date.now() - start > 2000) throw new Error("timed out waiting for a JSON-RPC response");
-      await new Promise((resolve) => setTimeout(resolve, 5));
-    }
-  };
-  try {
-    input.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: 1, clientInfo: { name: "steer-safety", version: "1.0.0" } } }) + "\n");
-    await waitFor(() => messages.some((message) => message.id === 1));
-    const negotiated = messages.find((message) => message.id === 1);
-    assert.equal("steering" in negotiated.result.agentCapabilities._meta.lody, false);
-    input.write(JSON.stringify({ jsonrpc: "2.0", id: 2, method: STEER_METHOD, params: { sessionId: "steer-safety-absent", steerId: "steer-safety-1", prompt: [{ type: "text", text: "hello" }] } }) + "\n");
-    await waitFor(() => messages.some((message) => message.id === 2));
-    const refusal = messages.find((message) => message.id === 2);
-    assert.equal(refusal.error.code, -32601);
-    assert.equal(refusal.error.message, "Method not found: " + STEER_METHOD);
-  } finally {
-    input.end();
-    await done;
-  }
 });

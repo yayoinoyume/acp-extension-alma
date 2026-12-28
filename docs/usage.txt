@@ -176,6 +176,6 @@ test/alma/lody-tools.test.mjs、test/alma/lody-turn.test.mjs、
 test/alma/model-selection.test.mjs（读本机真实 Alma 的 GET /api/models，只读）、
 test/alma/lody-aux-model.test.mjs（生产判断函数纯数据断言、真实 CLI 只读诊断，
 以及普通 --version、-v 与 --check 未受影响的断言；版本号取真实 package.json）、
-test/integration/lody-steer-safety.test.mjs（生产入口能力投影与未协商 steer 拒绝；不建线程、不联网）、
+test/integration/lody-steer-safety.test.mjs（正式入口与库层工厂的能力投影；不建线程、不联网）、
 test/alma/lody-goal.test.mjs（目标快照、用量映射与标题锁纯数据断言）、
 test/acp/lody-commands.test.mjs（Lody 代发只读命令识别与不提权边界）。
