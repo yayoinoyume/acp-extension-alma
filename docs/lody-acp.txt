@@ -30,7 +30,7 @@ initialize 返回的 agentCapabilities 由后端能力与客户端能力求交�
   当前真实后端两者都不声明：additionalDirectories 因 Alma 单工作区无法真正消费已撤销宣告，
   非空输入一律 -32602；systemPrompt 无逐会话通道。
 - compaction、worktreeProject、tasks.list、subagents.list/output、rate_limits/get
-  没有可调用的控制契约，不宣告；MCP http/sse 仍不宣告。
+  没有可调用的控制契约，不宣告；MCP sse 永不宣告，HTTP 只在真实 Lody 宿主且后端声明时宣告（见第七节）。
 
 二、新增请求方法（参数与响应按本机 0.125.0-nightly.4 安装版核对）
 ---------------------------------------------------------------
@@ -155,12 +155,32 @@ Lody 代发只读命令识别（仅宿主为 Lody）：
   stdin 关闭 → 300ms → SIGTERM → SIGKILL 逐级回收。
 - Lody 下发的内置 MCP 只带 LODY_MCP_* 等附加变量；若宿主环境变量（PATH/HOME）被依赖，
   由编排者决定是否放宽隔离，本组不擅自改变。
-- http/sse 仍未宣告（mcpCapabilities.http/sse=false），Lody 侧因此只发送 stdio。
+- http（Streamable HTTP）仅对真实 Lody v1 宿主宣告并接收：
+  initialize 的 clientInfo.name 去空白、忽略大小写后等于 lody，且后端
+  agentCapabilities.mcpCapabilities.http=true 时，mcpCapabilities.http 才投影为 true；
+  其余客户端与 legacy 路径保持 {http:false,sse:false}，收到 type=http 仍按 -32602 拒绝。
+  Lody 下发的 entry 只接受 type=http、name、url、headers 数组；url 仅允许 https，
+  或 http + 明确回环（localhost、127.0.0.0/8、[::1]）；拒绝用户信息、片段、超长 URL。
+  headers 逐项校验名字与值：禁止 CR/LF/NUL、重复（忽略大小写）、超长与保留头
+  （accept、content-type、content-length、host、connection、transfer-encoding、te、
+  trailer、upgrade、keep-alive、mcp-session-id、mcp-protocol-version），
+  因此配置不能自带会话 id 或协议版本；Lody 的 Authorization 与 x-lody-mcp-* 绑定头保留。
+  请求：initialize 以 2025-06-18 协商，接受 2024-11-05/2025-03-26/2025-06-18 的返回值；
+  initialized 通知接受空 202/204；后续 tools/list（含分页）与 tools/call 都带
+  MCP-Protocol-Version 与握手得到的 Mcp-Session-Id；响应可为 application/json 或
+  text/event-stream，逐条解析并按请求 id 匹配，通知与其他 id 不冒充结果，EOF 未匹配即失败。
+  限制：单响应 4 MiB、单 SSE 事件 1 MiB；不跟随重定向、不重试、不读取宿主环境。
+  失败信息只带服务器名与状态码，不含 URL、请求头、响应正文或会话 id。
+  关闭：中止所有未完成请求；仅当本次握手拿到过会话 id 时，才对同一 URL 发送一次
+  2 秒内 DELETE，405/404 等失败按规范忽略。会话 id、凭据与协议状态只存在于当前连接。
+  旧式 sse 传输、服务端到客户端的采样或反向工具调用仍不支持；stdio 行为不变。
 
 八、未宣告/未实现（明确限制）
 ------------------------------
 - compaction 能力未被 Lody 客户端消费，且无控制方法，不宣告。
-- tasks.list、subagents.list/output、worktreeProject、rate_limits/get、MCP http/sse 未实现未宣告。
+- tasks.list、subagents.list/output、worktreeProject、rate_limits/get、MCP 旧式 sse 传输未实现未宣告。
+- Streamable HTTP 的 MCP 链路只做过纯数据解析、帧边界与投影断言，没有真机 Lody 内置服务、
+  外部 HTTP 服务或真实审批的端到端证据；该真机确认留给独立验收。
 - 没有会话级模型工具注册机制；手工工具仍为 /tools 与 /tool，不把提示文本伪装成工具调用。
 
 九、本组测试与复测
@@ -177,3 +197,8 @@ node --test --test-concurrency=1 --test-reporter=spec test/acp/lody-commands.tes
 标题或代理名含换行、重放前缀、嵌入式命令与写操作不被提权，超长但格式合法的名称照常识别，
 断言非命中时原文与来源不丢失，空线程本地命令明确拒绝且不建线程、不进入模型；
 断言不启动 ACP 客户端、不伪造后端或服务、不做源码文本匹配。
+
+
+node --test --test-concurrency=1 --test-reporter=spec test/acp/lody-mcp-http.test.mjs
+对 HTTP entry 校验、保留头、会话 id 采用、SSE 帧边界/多行/CRLF/EOF、JSON 与 SSE 的 id 匹配、
+大小限制、取消、能力投影、每连接首部隔离与未协商拒绝做纯数据断言；不起服务、不模拟网络。
