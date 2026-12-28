@@ -1,3 +1,4 @@
+import { Buffer } from "node:buffer";
 import { McpError, handshake, isObject } from "./mcp.mjs";
 
 export const HTTP_MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
@@ -25,6 +26,10 @@ const RESERVED_HEADERS = new Set([
   "mcp-session-id",
   "mcp-protocol-version",
 ]);
+
+function hasOwn(object, key) {
+  return Object.prototype.hasOwnProperty.call(object, key);
+}
 
 function invalid(label, field) {
   return new McpError("Invalid MCP " + field + " for server \"" + label + "\"", "invalid_params");
@@ -97,14 +102,23 @@ export function sessionIdFromHeaders(headers) {
   return value;
 }
 
+function utf8ByteLength(text) {
+  return Buffer.byteLength(text, "utf8");
+}
+
 export function createSseDecoder() {
   let buffer = "";
   let data = [];
+  let dataBytes = 0;
   const out = [];
+  function overflow() {
+    return new McpError("MCP server response exceeded the size limit", "protocol");
+  }
   function dispatch() {
     if (data.length === 0) return;
     out.push(data.join("\n"));
     data = [];
+    dataBytes = 0;
   }
   function feed(line) {
     if (line === "") {
@@ -117,7 +131,15 @@ export function createSseDecoder() {
     const field = line.slice(0, index);
     let value = line.slice(index + 1);
     if (value.startsWith(" ")) value = value.slice(1);
-    if (field === "data") data.push(value);
+    if (field !== "data") return;
+    const extra = utf8ByteLength(value) + (data.length > 0 ? 1 : 0);
+    if (dataBytes + extra > HTTP_MAX_EVENT_BYTES) throw overflow();
+    dataBytes += extra;
+    data.push(value);
+  }
+  function feedLine(line) {
+    if (utf8ByteLength(line) > HTTP_MAX_EVENT_BYTES) throw overflow();
+    feed(line);
   }
   function drain() {
     while (true) {
@@ -136,21 +158,22 @@ export function createSseDecoder() {
       }
       const line = buffer.slice(0, end);
       buffer = buffer.slice(next);
-      feed(line);
+      feedLine(line);
     }
   }
   return {
     push(chunk) {
-      buffer += chunk;
-      if (buffer.length > HTTP_MAX_EVENT_BYTES) {
-        throw new McpError("MCP server response exceeded the size limit", "protocol");
-      }
+      buffer += typeof chunk === "string" ? chunk : String(chunk);
       drain();
+      if (utf8ByteLength(buffer) > HTTP_MAX_EVENT_BYTES) throw overflow();
       return out.splice(0);
     },
     end() {
-      if (buffer.length > 0) feed(buffer);
-      buffer = "";
+      if (buffer.length > 0) {
+        const line = buffer;
+        buffer = "";
+        feedLine(line);
+      }
       if (data.length > 0) dispatch();
       return out.splice(0);
     },
@@ -164,18 +187,85 @@ function parseMessage(payload) {
   } catch {
     throw new McpError("MCP server sent invalid data", "protocol");
   }
-  if (!isObject(message)) throw new McpError("MCP server sent invalid data", "protocol");
+  if (!isObject(message) || message.jsonrpc !== "2.0") {
+    throw new McpError("MCP server sent invalid data", "protocol");
+  }
   return message;
+}
+
+function responseOutcome(message) {
+  const hasResult = hasOwn(message, "result");
+  const hasError = hasOwn(message, "error");
+  if (hasResult === hasError) throw new McpError("MCP server sent an invalid response", "protocol");
+  if (hasError) {
+    const error = message.error;
+    if (!isObject(error) || !Number.isInteger(error.code) || typeof error.message !== "string") {
+      throw new McpError("MCP server sent an invalid response", "protocol");
+    }
+    throw new McpError("MCP server returned an error", "rpc");
+  }
+  return { result: message.result };
 }
 
 function messageResult(message, id) {
   if (typeof message.method === "string") return null;
-  if (!Object.prototype.hasOwnProperty.call(message, "id") || message.id !== id) return null;
-  if (Object.prototype.hasOwnProperty.call(message, "error")) {
-    const text = isObject(message.error) && typeof message.error.message === "string" ? message.error.message.slice(0, 500) : "MCP request failed";
-    throw new McpError(text, "rpc");
+  if (!hasOwn(message, "id") || message.id !== id) return null;
+  return responseOutcome(message);
+}
+
+export function validateToolCallResult(result) {
+  if (!isObject(result) || !Array.isArray(result.content)) {
+    throw new McpError("MCP server returned an invalid tool result", "protocol");
   }
-  return { result: message.result };
+  if (hasOwn(result, "isError") && typeof result.isError !== "boolean") {
+    throw new McpError("MCP server returned an invalid tool result", "protocol");
+  }
+  for (const item of result.content) {
+    if (!isObject(item) || typeof item.type !== "string" || item.type.length === 0) {
+      throw new McpError("MCP server returned an invalid tool result", "protocol");
+    }
+    if (item.type === "text" && typeof item.text !== "string") {
+      throw new McpError("MCP server returned an invalid tool result", "protocol");
+    }
+    if ((item.type === "image" || item.type === "audio") && (typeof item.data !== "string" || typeof item.mimeType !== "string")) {
+      throw new McpError("MCP server returned an invalid tool result", "protocol");
+    }
+    if (item.type === "resource_link" && (typeof item.name !== "string" || typeof item.uri !== "string")) {
+      throw new McpError("MCP server returned an invalid tool result", "protocol");
+    }
+    if (item.type === "resource" && (!isObject(item.resource) || typeof item.resource.uri !== "string")) {
+      throw new McpError("MCP server returned an invalid tool result", "protocol");
+    }
+  }
+  return result;
+}
+
+function validateMethodResult(result, method) {
+  if (method !== "tools/call") return result;
+  return validateToolCallResult(result);
+}
+
+function mediaTypeOf(value) {
+  if (typeof value !== "string") return "";
+  const index = value.indexOf(";");
+  return (index >= 0 ? value.slice(0, index) : value).trim().toLowerCase();
+}
+
+async function releaseReader(reader, cancel) {
+  if (cancel) {
+    try {
+      await reader.cancel();
+    } catch {}
+  }
+  try {
+    reader.releaseLock();
+  } catch {}
+}
+
+async function discardBody(response) {
+  try {
+    if (response.body && typeof response.body.cancel === "function") await response.body.cancel();
+  } catch {}
 }
 
 async function readTextBody(response, signal, maxBytes) {
@@ -204,7 +294,7 @@ async function readTextBody(response, signal, maxBytes) {
     if (signal && signal.aborted) throw new McpError("Cancelled", "cancelled");
     throw new McpError("MCP server response stream failed", "protocol");
   } finally {
-    if (!finished) await reader.cancel().catch(() => {});
+    await releaseReader(reader, !finished);
   }
 }
 
@@ -234,44 +324,43 @@ async function readSseResult(response, id, signal, maxBytes) {
       }
     }
     if (!matched) throw new McpError("MCP server ended the response without a result", "protocol");
-    return matched.result;
+    return matched;
   } catch (err) {
     if (err instanceof McpError) throw err;
     if (signal && signal.aborted) throw new McpError("Cancelled", "cancelled");
     throw new McpError("MCP server response stream failed", "protocol");
   } finally {
-    await reader.cancel().catch(() => {});
+    await releaseReader(reader, true);
   }
 }
 
 export async function readHttpMcpResponse(response, options = {}) {
   const id = options.id;
+  const method = options.method;
   const signal = options.signal;
   const maxBytes = options.maxBytes === undefined ? HTTP_MAX_RESPONSE_BYTES : options.maxBytes;
-  if (signal && signal.aborted) throw new McpError("Cancelled", "cancelled");
+  if (signal && signal.aborted) {
+    await discardBody(response);
+    throw new McpError("Cancelled", "cancelled");
+  }
   const contentType = response.headers && typeof response.headers.get === "function" ? response.headers.get("content-type") : null;
-  const lower = typeof contentType === "string" ? contentType.toLowerCase() : "";
-  if (lower.includes("text/event-stream")) return await readSseResult(response, id, signal, maxBytes);
-  if (lower.includes("application/json")) {
+  const mediaType = mediaTypeOf(contentType);
+  if (mediaType === "text/event-stream") {
+    const outcome = await readSseResult(response, id, signal, maxBytes);
+    return validateMethodResult(outcome.result, method);
+  }
+  if (mediaType === "application/json") {
     const text = await readTextBody(response, signal, maxBytes);
     const message = parseMessage(text);
-    if (typeof message.method === "string" || !Object.prototype.hasOwnProperty.call(message, "id")) {
-      throw new McpError("MCP server sent an unexpected message", "protocol");
+    if (typeof message.method === "string") throw new McpError("MCP server sent an unexpected message", "protocol");
+    if (!hasOwn(message, "id") || message.id !== id) {
+      throw new McpError("MCP server answered a different request", "protocol");
     }
-    if (message.id !== id) throw new McpError("MCP server answered a different request", "protocol");
-    if (Object.prototype.hasOwnProperty.call(message, "error")) {
-      const text2 = isObject(message.error) && typeof message.error.message === "string" ? message.error.message.slice(0, 500) : "MCP request failed";
-      throw new McpError(text2, "rpc");
-    }
-    return message.result;
+    const outcome = responseOutcome(message);
+    return validateMethodResult(outcome.result, method);
   }
+  await discardBody(response);
   throw new McpError("MCP server returned an unsupported response", "protocol");
-}
-
-async function discardBody(response) {
-  try {
-    if (response.body && typeof response.body.cancel === "function") await response.body.cancel();
-  } catch {}
 }
 
 export function createHttpConnection(config, options = {}) {
@@ -323,6 +412,18 @@ export function createHttpConnection(config, options = {}) {
         throw new McpError("MCP server \"" + label + "\" request failed", "http");
       }
       try {
+        if (closed || reason === "closed") {
+          await discardBody(response);
+          throw unavailable();
+        }
+        if (reason === "cancelled") {
+          await discardBody(response);
+          throw new McpError("Cancelled", "cancelled");
+        }
+        if (reason === "timeout") {
+          await discardBody(response);
+          throw new McpError("Timed out", "timeout");
+        }
         if (!response.ok) {
           await discardBody(response);
           throw new McpError("MCP server \"" + label + "\" returned HTTP status " + response.status, "http");
@@ -335,7 +436,12 @@ export function createHttpConnection(config, options = {}) {
           await discardBody(response);
           return undefined;
         }
-        return await readHttpMcpResponse(response, { id: message.id, signal: controller.signal, maxBytes: HTTP_MAX_RESPONSE_BYTES });
+        return await readHttpMcpResponse(response, {
+          id: message.id,
+          method: message.method,
+          signal: controller.signal,
+          maxBytes: HTTP_MAX_RESPONSE_BYTES,
+        });
       } catch (err) {
         if (reason === "closed") throw unavailable();
         if (reason === "cancelled") throw new McpError("Cancelled", "cancelled");

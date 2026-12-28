@@ -171,7 +171,13 @@ Lody 代发只读命令识别（仅宿主为 Lody）：
   text/event-stream，逐条解析并按请求 id 匹配，通知与其他 id 不冒充结果，EOF 未匹配即失败。
   限制：单响应 4 MiB、单 SSE 事件 1 MiB；不跟随重定向、不重试、不读取宿主环境。
   HTTP 与协议层失败信息只带服务器名与状态码，不含 URL、请求头、响应正文或会话 id；
-  MCP JSON-RPC 错误仅沿用既有短消息（最多 500 字符）。
+  JSON-RPC error 一律返回固定的脱敏错误，不转发远端原文。
+  响应必须是 jsonrpc=2.0、id 匹配且 result/error 恰有一个；缺字段、两者并存、非 2.0，
+  或媒体类型不是精确的 application/json / text/event-stream 时按协议错误拒绝，通知与
+  服务端反向请求不能充当结果。tools/call 的 result 必须是合法 content 数组（isError 只作
+  布尔工具内容标记，畸形 result 不会显示成功或原文）。
+  SSE 单事件上限按 UTF-8 字节累计并在事件边界重置；成功、提前结束、异常、取消与超限
+  都会释放正文读取器。
   关闭：中止所有未完成请求；仅当本次握手拿到过会话 id 时，才对同一 URL 发送一次
   2 秒内 DELETE，405/404 等失败按规范忽略。会话 id、凭据与协议状态只存在于当前连接。
   旧式 sse 传输、服务端到客户端的采样或反向工具调用仍不支持；stdio 行为不变。
@@ -202,5 +208,6 @@ node --test --test-concurrency=1 --test-reporter=spec test/acp/lody-commands.tes
 
 
 node --test --test-concurrency=1 --test-reporter=spec test/acp/lody-mcp-http.test.mjs
-对 HTTP entry 校验、保留头、会话 id 采用、SSE 帧边界/多行/CRLF/EOF、JSON 与 SSE 的 id 匹配、
-大小限制、取消、能力投影、每连接首部隔离与未协商拒绝做纯数据断言；不起服务、不模拟网络。
+对 HTTP entry 校验、保留头、会话 id 采用、SSE 帧边界/多行/CRLF/EOF 与按事件 UTF-8 字节限长、
+严格媒体类型、JSON-RPC 2.0/result-error 互斥/错误脱敏、tools/call 内容结构、响应与取消后的
+读取器释放、能力投影、每连接首部隔离与未协商拒绝做纯数据断言；不起服务、不模拟网络。

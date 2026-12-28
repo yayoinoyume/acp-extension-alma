@@ -159,6 +159,7 @@ src/alma/*.mjs、docs/usage.txt 与 docs/lody-*.txt（四份组内说明）。
 - Alma threads share one workspace ...：additionalDirectories 越出会话工作区。
 - Permission denied / Permission request timed out：工具未获允许，未执行。
 - Output closed / Request cancelled：宿主断开或主动取消，适配器清理本次资源。
+- MCP server returned an error：HTTP MCP 的 JSON-RPC 错误已固定脱敏，不显示服务原文。
 
 所有错误信息做单行截断和脱敏，不输出凭据或用户内容。
 

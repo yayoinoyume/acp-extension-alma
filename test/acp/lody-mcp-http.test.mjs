@@ -48,6 +48,43 @@ function failedBody(message) {
   return new Response(stream, { headers: { "content-type": "text/event-stream" } });
 }
 
+function trackedResponse(mediaType, chunks, options = {}) {
+  const encoder = new TextEncoder();
+  let cancelled = false;
+  const stream = new ReadableStream({
+    start(controller) {
+      for (const chunk of chunks) controller.enqueue(encoder.encode(chunk));
+      if (options.fail) controller.error(new Error(options.fail));
+      else if (options.close !== false) controller.close();
+    },
+    cancel() {
+      cancelled = true;
+    },
+  });
+  return {
+    response: new Response(stream, { headers: { "content-type": mediaType } }),
+    stream,
+    isCancelled: () => cancelled,
+  };
+}
+
+async function failureOf(promise) {
+  try {
+    await promise;
+  } catch (err) {
+    return err;
+  }
+  return null;
+}
+
+function jsonValue(value) {
+  return jsonBody(JSON.stringify(value));
+}
+
+function sseValue(value) {
+  return sseBody(["data: " + JSON.stringify(value) + "\n\n"]);
+}
+
 test("capability projection advertises HTTP MCP only for a Lody host behind a declaring backend", () => {
   const declared = {
     loadSession: false,
@@ -70,18 +107,18 @@ test("capability projection advertises HTTP MCP only for a Lody host behind a de
   assert.deepEqual(undeclared.mcpCapabilities, { http: false, sse: false });
 });
 
-test("HTTP server entries keep Lody coordinator headers and reject unsafe fields without echoing them", () => {
+test("HTTP server entries keep Lody coordinator markers and reject unsafe fields without echoing them", () => {
   const builtin = validateHttpEntry(
     {
       type: "http",
       name: "lody",
       url: "http://127.0.0.1:43127/mcp",
       headers: [
-        { name: "Authorization", value: "Bearer local-token" },
-        { name: "x-lody-mcp-session-id", value: "session-1" },
-        { name: "x-lody-mcp-workspace-id", value: "workspace-1" },
-        { name: "x-lody-mcp-machine-id", value: "machine-1" },
-        { name: "x-lody-mcp-workdir-b64", value: "d29ya2Rpcg" },
+        { name: "x-lody-mcp-session-id", value: "marker-session" },
+        { name: "x-lody-mcp-workspace-id", value: "marker-workspace" },
+        { name: "x-lody-mcp-machine-id", value: "marker-machine" },
+        { name: "x-lody-mcp-workdir-b64", value: "marker-workdir" },
+        { name: "X-Custom-Marker", value: "marker-custom" },
       ],
     },
     "lody",
@@ -90,7 +127,13 @@ test("HTTP server entries keep Lody coordinator headers and reject unsafe fields
   assert.equal(builtin.url.href, "http://127.0.0.1:43127/mcp");
   assert.deepEqual(
     builtin.headers.map((header) => header.name.toLowerCase()).sort(),
-    ["authorization", "x-lody-mcp-machine-id", "x-lody-mcp-session-id", "x-lody-mcp-workdir-b64", "x-lody-mcp-workspace-id"],
+    [
+      "x-custom-marker",
+      "x-lody-mcp-machine-id",
+      "x-lody-mcp-session-id",
+      "x-lody-mcp-workdir-b64",
+      "x-lody-mcp-workspace-id",
+    ],
   );
   const remote = validateHttpEntry({ type: "http", name: "remote", url: "https://mcp.example.test/rpc" }, "remote");
   assert.equal(remote.url.href, "https://mcp.example.test/rpc");
@@ -104,20 +147,20 @@ test("HTTP server entries keep Lody coordinator headers and reject unsafe fields
     { url: "http://10.0.0.1/mcp" },
     { url: "http://127.0.0.1.example.test/mcp" },
     { url: "ftp://127.0.0.1/mcp" },
-    { url: "https://user:pass@mcp.example.test/rpc" },
+    { url: "https://marker@mcp.example.test/rpc" },
     { url: "https://mcp.example.test/rpc#fragment" },
     { url: "" },
     { url: undefined },
-    { headers: [{ name: "Mcp-Session-Id", value: "foreign" }] },
+    { headers: [{ name: "Mcp-Session-Id", value: "marker-foreign" }] },
     { headers: [{ name: "MCP-Protocol-Version", value: "2025-06-18" }] },
     { headers: [{ name: "Content-Type", value: "text/plain" }] },
     { headers: [{ name: "Accept", value: "text/event-stream" }] },
     { headers: [{ name: "Host", value: "evil.test" }] },
-    { headers: [{ name: "Authorization", value: "Bearer a" }, { name: "authorization", value: "Bearer b" }] },
-    { headers: [{ name: "Bad Header", value: "x" }] },
-    { headers: [{ name: "Authorization", value: "x\r\nInjected: 1" }] },
+    { headers: [{ name: "X-Test-Marker", value: "marker-1" }, { name: "x-test-marker", value: "marker-2" }] },
+    { headers: [{ name: "Bad Header", value: "marker" }] },
+    { headers: [{ name: "X-Test-Marker", value: "marker\r\nInjected: 1" }] },
     { headers: "nope" },
-    { headers: [{ name: "Authorization", value: 1 }] },
+    { headers: [{ name: "X-Test-Marker", value: 1 }] },
   ];
   for (const overrides of rejected) {
     assert.throws(
@@ -126,13 +169,13 @@ test("HTTP server entries keep Lody coordinator headers and reject unsafe fields
     );
   }
   assert.throws(
-    () => validateHttpEntry({ type: "http", name: "bad", url: "ftp://secret-token@mcp.example.test/rpc" }, "bad"),
-    (err) => err instanceof McpError && !err.message.includes("secret-token") && !err.message.includes("example.test"),
+    () => validateHttpEntry({ type: "http", name: "bad", url: "ftp://marker@mcp.example.test/rpc" }, "bad"),
+    (err) => err instanceof McpError && !err.message.includes("marker") && !err.message.includes("example.test"),
   );
 });
 
 test("session ids are adopted only from visible ASCII header values", () => {
-  assert.equal(sessionIdFromHeaders(new Headers({ "mcp-session-id": "abc123" })), "abc123");
+  assert.equal(sessionIdFromHeaders(new Headers({ "mcp-session-id": "marker-session" })), "marker-session");
   assert.equal(sessionIdFromHeaders(new Headers()), null);
   for (const value of ["", "has space", "caf\u00e9", "a".repeat(1025)]) {
     assert.throws(
@@ -171,82 +214,250 @@ test("SSE framing survives every chunk boundary, multiline data, CRLF and EOF", 
   );
 });
 
-test("HTTP JSON and SSE responses resolve only the matching request id", async () => {
-  const json = await readHttpMcpResponse(jsonBody("{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"tools\":[]}}"), { id: 7 });
-  assert.deepEqual(json, { tools: [] });
+test("SSE event byte limits accumulate per event in UTF-8 and reset at event boundaries", () => {
+  const payload = "a".repeat(9000);
+  let bulk = "";
+  for (let index = 0; index < 120; index += 1) bulk += "data: " + payload + "\n\n";
+  assert.ok(bulk.length > HTTP_MAX_EVENT_BYTES);
+  const bulkDecoder = createSseDecoder();
+  const bulkEvents = bulkDecoder.push(bulk);
+  assert.equal(bulkEvents.length, 120);
+  assert.equal(bulkEvents[0], payload);
+  assert.equal(bulkEvents[119], payload);
 
-  await assert.rejects(
-    readHttpMcpResponse(jsonBody("{\"jsonrpc\":\"2.0\",\"id\":7,\"error\":{\"code\":-32000,\"message\":\"boom\"}}"), { id: 7 }),
-    (err) => err instanceof McpError && err.code === "rpc" && err.message === "boom",
-  );
+  const half = "a".repeat(600000);
+  const reset = createSseDecoder();
+  assert.deepEqual(reset.push("data: " + half + "\n\ndata: " + half + "\n\n"), [half, half]);
 
-  await assert.rejects(
-    readHttpMcpResponse(jsonBody("{\"jsonrpc\":\"2.0\",\"id\":8,\"result\":{}}"), { id: 7 }),
-    (err) => err instanceof McpError && err.code === "protocol",
-  );
-  await assert.rejects(
-    readHttpMcpResponse(jsonBody("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\",\"params\":{}}"), { id: 7 }),
-    (err) => err instanceof McpError && err.code === "protocol",
-  );
-  await assert.rejects(
-    readHttpMcpResponse(jsonBody("SECRET-PAYLOAD"), { id: 7 }),
-    (err) => err instanceof McpError && err.code === "protocol" && !err.message.includes("SECRET-PAYLOAD"),
-  );
-  await assert.rejects(
-    readHttpMcpResponse(new Response("plain", { headers: { "content-type": "text/plain" } }), { id: 7 }),
+  const accumulated = createSseDecoder();
+  assert.deepEqual(accumulated.push("data: " + half + "\n"), []);
+  assert.throws(
+    () => accumulated.push("data: " + half + "\n"),
     (err) => err instanceof McpError && err.code === "protocol",
   );
 
-  const prefixed = [
-    "event: message\n",
-    "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progress\":1}}\n\n",
-    "data: {\"jsonrpc\":\"2.0\",\"id\":99,\"result\":{\"wrong\":true}}\n\n",
-    "data: {\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"ping\"}\n\n",
-    "data: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"tools\":[\"one\"]}}\n\n",
-  ];
-  const prefixedResult = await readHttpMcpResponse(sseBody(prefixed), { id: 7 });
-  assert.deepEqual(prefixedResult, { tools: ["one"] });
+  const utf8 = createSseDecoder();
+  assert.throws(
+    () => utf8.push("data: " + "\u4e2d".repeat(400000) + "\n\n"),
+    (err) => err instanceof McpError && err.code === "protocol",
+  );
 
-  await assert.rejects(
-    readHttpMcpResponse(sseBody(["data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\"}\n\n"]), { id: 7 }),
+  const pendingLine = createSseDecoder();
+  pendingLine.push("data: " + "a".repeat(600000));
+  assert.throws(
+    () => pendingLine.push("a".repeat(600000)),
     (err) => err instanceof McpError && err.code === "protocol",
   );
-  await assert.rejects(
-    readHttpMcpResponse(sseBody(["data: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"a\":1}}\n\n"]), { id: 7, maxBytes: 8 }),
-    (err) => err instanceof McpError && err.code === "protocol",
+});
+
+test("HTTP response media types must match exactly", async () => {
+  const body = JSON.stringify({ jsonrpc: "2.0", id: 7, result: { ok: true } });
+  const accepted = await readHttpMcpResponse(
+    new Response(body, { headers: { "content-type": "Application/JSON; charset=utf-8" } }),
+    { id: 7 },
   );
-  await assert.rejects(
-    readHttpMcpResponse(failedBody("BOOM-DETAIL"), { id: 7 }),
-    (err) => err instanceof McpError && err.code === "protocol" && !err.message.includes("BOOM-DETAIL"),
+  assert.deepEqual(accepted, { ok: true });
+  for (const type of [
+    "application/jsonx",
+    "text/plain; profile=application/json",
+    "text/event-streamish",
+    "application/json, text/event-stream",
+    "",
+  ]) {
+    const err = await failureOf(readHttpMcpResponse(new Response(body, { headers: { "content-type": type } }), { id: 7 }));
+    assert.ok(err instanceof McpError, type);
+    assert.equal(err.code, "protocol", type);
+  }
+});
+
+test("JSON-RPC responses require 2.0, matching id, exclusive result or error, and sanitized errors", async () => {
+  for (const wrap of [jsonValue, sseValue]) {
+    assert.deepEqual(await readHttpMcpResponse(wrap({ jsonrpc: "2.0", id: 7, result: { ok: true } }), { id: 7 }), { ok: true });
+    const rpc = await failureOf(
+      readHttpMcpResponse(
+        wrap({ jsonrpc: "2.0", id: 7, error: { code: -32000, message: "marker-leak /mcp?marker=1" } }),
+        { id: 7 },
+      ),
+    );
+    assert.ok(rpc instanceof McpError);
+    assert.equal(rpc.code, "rpc");
+    assert.equal(rpc.message, "MCP server returned an error");
+    assert.equal(rpc.message.includes("marker"), false);
+    const malformed = [
+      { jsonrpc: "2.0", id: 7 },
+      { jsonrpc: "2.0", id: 7, result: { ok: true }, error: { code: -1, message: "marker-leak" } },
+      { id: 7, result: { ok: true } },
+      { jsonrpc: "1.0", id: 7, result: { ok: true } },
+      { jsonrpc: "2.0", id: 8, result: { ok: true } },
+      { jsonrpc: "2.0", id: 7, error: null },
+      { jsonrpc: "2.0", id: 7, error: { code: "bad", message: "marker-leak" } },
+      { jsonrpc: "2.0", id: 7, error: { code: -32000 } },
+    ];
+    for (const message of malformed) {
+      const err = await failureOf(readHttpMcpResponse(wrap(message), { id: 7 }));
+      assert.ok(err instanceof McpError, JSON.stringify(message));
+      assert.equal(err.code, "protocol", JSON.stringify(message));
+      assert.equal(err.message.includes("marker"), false);
+    }
+  }
+  const reverse = await failureOf(
+    readHttpMcpResponse(
+      sseValue({ jsonrpc: "2.0", id: 7, method: "sampling/createMessage", params: {} }),
+      { id: 7 },
+    ),
   );
+  assert.ok(reverse instanceof McpError);
+  assert.equal(reverse.code, "protocol");
+  const notificationsOnly = await failureOf(
+    readHttpMcpResponse(
+      sseValue({ jsonrpc: "2.0", method: "notifications/progress", params: {} }),
+      { id: 7 },
+    ),
+  );
+  assert.ok(notificationsOnly instanceof McpError);
+  assert.equal(notificationsOnly.code, "protocol");
+});
+
+test("tools/call results are validated as MCP content blocks and tool errors stay tool content", async () => {
+  for (const wrap of [jsonValue, sseValue]) {
+    const okResult = { content: [{ type: "text", text: "marker-tool-output" }] };
+    assert.deepEqual(
+      await readHttpMcpResponse(wrap({ jsonrpc: "2.0", id: 7, result: okResult }), { id: 7, method: "tools/call" }),
+      okResult,
+    );
+    const toolError = { content: [{ type: "text", text: "marker-tool-error" }], isError: true };
+    assert.deepEqual(
+      await readHttpMcpResponse(wrap({ jsonrpc: "2.0", id: 7, result: toolError }), { id: 7, method: "tools/call" }),
+      toolError,
+    );
+    const rich = {
+      content: [
+        { type: "image", data: "marker", mimeType: "image/png" },
+        { type: "resource_link", name: "marker", uri: "urn:marker-link" },
+        { type: "resource", resource: { uri: "urn:marker-resource" } },
+      ],
+      isError: false,
+    };
+    assert.deepEqual(
+      await readHttpMcpResponse(wrap({ jsonrpc: "2.0", id: 7, result: rich }), { id: 7, method: "tools/call" }),
+      rich,
+    );
+    assert.deepEqual(
+      await readHttpMcpResponse(wrap({ jsonrpc: "2.0", id: 7, result: { content: [] } }), { id: 7, method: "tools/call" }),
+      { content: [] },
+    );
+    const invalidResults = [
+      null,
+      "marker-leak",
+      {},
+      { content: "marker-leak" },
+      { content: [null] },
+      { content: [{}] },
+      { content: [{ type: "" }] },
+      { content: [{ type: "text" }] },
+      { content: [{ type: "text", text: 5 }] },
+      { content: [{ type: "image", data: "marker" }] },
+      { content: [{ type: "resource_link", name: "marker" }] },
+      { content: [{ type: "resource", resource: null }] },
+      { content: [], isError: "true" },
+      { content: [], isError: 1 },
+    ];
+    for (const result of invalidResults) {
+      const err = await failureOf(
+        readHttpMcpResponse(wrap({ jsonrpc: "2.0", id: 7, result }), { id: 7, method: "tools/call" }),
+      );
+      assert.ok(err instanceof McpError, JSON.stringify(result));
+      assert.equal(err.code, "protocol", JSON.stringify(result));
+      assert.equal(err.message.includes("marker"), false);
+    }
+  }
+  const rpc = await failureOf(
+    readHttpMcpResponse(
+      jsonValue({ jsonrpc: "2.0", id: 7, error: { code: -32000, message: "marker-leak" } }),
+      { id: 7, method: "tools/call" },
+    ),
+  );
+  assert.ok(rpc instanceof McpError);
+  assert.equal(rpc.code, "rpc");
+  assert.equal(rpc.message, "MCP server returned an error");
+});
+
+test("HTTP responses release and cancel their body reader on success, early stop, abort and failure", async () => {
+  const jsonText = JSON.stringify({ jsonrpc: "2.0", id: 7, result: { ok: true } });
+
+  const jsonOk = trackedResponse("application/json", [jsonText]);
+  assert.deepEqual(await readHttpMcpResponse(jsonOk.response, { id: 7 }), { ok: true });
+  assert.equal(jsonOk.stream.locked, false);
+
+  const sseOpen = trackedResponse("text/event-stream", ["data: " + jsonText + "\n\n"], { close: false });
+  assert.deepEqual(await readHttpMcpResponse(sseOpen.response, { id: 7 }), { ok: true });
+  assert.equal(sseOpen.stream.locked, false);
+  assert.equal(sseOpen.isCancelled(), true);
+
+  const jsonLimit = trackedResponse("application/json", [jsonText], { close: false });
+  const limitErr = await failureOf(readHttpMcpResponse(jsonLimit.response, { id: 7, maxBytes: 8 }));
+  assert.ok(limitErr instanceof McpError && limitErr.code === "protocol");
+  assert.equal(jsonLimit.stream.locked, false);
+  assert.equal(jsonLimit.isCancelled(), true);
+
+  const sseLimit = trackedResponse(
+    "text/event-stream",
+    ["data: " + "a".repeat(HTTP_MAX_EVENT_BYTES + 10) + "\n\n"],
+    { close: false },
+  );
+  const sseLimitErr = await failureOf(readHttpMcpResponse(sseLimit.response, { id: 7 }));
+  assert.ok(sseLimitErr instanceof McpError && sseLimitErr.code === "protocol");
+  assert.equal(sseLimit.stream.locked, false);
+  assert.equal(sseLimit.isCancelled(), true);
+
+  const badType = trackedResponse("text/plain", ["marker-body"], { close: false });
+  const typeErr = await failureOf(readHttpMcpResponse(badType.response, { id: 7 }));
+  assert.ok(typeErr instanceof McpError && typeErr.code === "protocol");
+  assert.equal(badType.stream.locked, false);
+  assert.equal(badType.isCancelled(), true);
+
+  const aborted = trackedResponse("application/json", [jsonText], { close: false });
   const controller = new AbortController();
   controller.abort();
-  await assert.rejects(
-    readHttpMcpResponse(jsonBody("{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{}}"), { id: 7, signal: controller.signal }),
-    (err) => err instanceof McpError && err.code === "cancelled",
-  );
+  const abortErr = await failureOf(readHttpMcpResponse(aborted.response, { id: 7, signal: controller.signal }));
+  assert.ok(abortErr instanceof McpError && abortErr.code === "cancelled");
+  assert.equal(aborted.stream.locked, false);
+  assert.equal(aborted.isCancelled(), true);
+
+  const malformed = trackedResponse("application/json", ["{not-json"]);
+  const parseErr = await failureOf(readHttpMcpResponse(malformed.response, { id: 7 }));
+  assert.ok(parseErr instanceof McpError && parseErr.code === "protocol");
+  assert.equal(malformed.stream.locked, false);
+
+  const broken = trackedResponse("application/json", ["{"], { fail: "marker-stream-failure" });
+  const streamErr = await failureOf(readHttpMcpResponse(broken.response, { id: 7 }));
+  assert.ok(streamErr instanceof McpError && streamErr.code === "protocol");
+  assert.equal(streamErr.message.includes("marker"), false);
+  assert.equal(broken.stream.locked, false);
 });
 
 test("per-connection headers never reuse another server session or protocol state", () => {
   const alpha = validateHttpEntry(
-    { type: "http", name: "alpha", url: "http://127.0.0.1:1/mcp", headers: [{ name: "Authorization", value: "Bearer A" }] },
+    { type: "http", name: "alpha", url: "http://127.0.0.1:1/mcp", headers: [{ name: "X-Test-Marker", value: "marker-alpha" }] },
     "alpha",
   );
   const beta = validateHttpEntry(
-    { type: "http", name: "beta", url: "https://beta.example.test/mcp", headers: [{ name: "Authorization", value: "Bearer B" }] },
+    { type: "http", name: "beta", url: "https://beta.example.test/mcp", headers: [{ name: "X-Test-Marker", value: "marker-beta" }] },
     "beta",
   );
-  const state = { sessionId: "session-alpha", protocolVersion: "2025-06-18" };
-  const alphaHeaders = buildHttpHeaders(alpha, state);
-  assert.equal(alphaHeaders.authorization, "Bearer A");
-  assert.equal(alphaHeaders["mcp-session-id"], "session-alpha");
+  const alphaHeaders = buildHttpHeaders(alpha, { sessionId: "marker-session", protocolVersion: "2025-06-18" });
+  assert.equal(alphaHeaders["x-test-marker"], "marker-alpha");
+  assert.equal(alphaHeaders["mcp-session-id"], "marker-session");
   assert.equal(alphaHeaders["mcp-protocol-version"], "2025-06-18");
   assert.equal(alphaHeaders.accept, "application/json, text/event-stream");
-  assert.equal(Object.keys(alphaHeaders).filter((key) => key.toLowerCase() === "authorization").length, 1);
+  assert.equal(Object.keys(alphaHeaders).filter((key) => key.toLowerCase() === "x-test-marker").length, 1);
   const betaHeaders = buildHttpHeaders(beta, {});
-  assert.equal(betaHeaders.authorization, "Bearer B");
+  assert.equal(betaHeaders["x-test-marker"], "marker-beta");
   assert.equal(Object.prototype.hasOwnProperty.call(betaHeaders, "mcp-session-id"), false);
   assert.equal(Object.prototype.hasOwnProperty.call(betaHeaders, "mcp-protocol-version"), false);
+  const emptyHeaders = buildHttpHeaders(alpha, { sessionId: "", protocolVersion: "" });
+  assert.equal(Object.prototype.hasOwnProperty.call(emptyHeaders, "mcp-session-id"), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(emptyHeaders, "mcp-protocol-version"), false);
 });
 
 test("HTTP transport is rejected unless the session negotiated it", async () => {
@@ -278,11 +489,13 @@ test("HTTP transport is rejected unless the session negotiated it", async () => 
   );
 });
 
-test("closed HTTP connections reject later requests without traffic", async () => {
+test("closed HTTP connections reject later requests without traffic and keep close idempotent", async () => {
   const config = validateHttpEntry({ type: "http", name: "idle", url: "http://127.0.0.1:9/mcp" }, "idle");
   const connection = createHttpConnection(config, { handshakeTimeoutMs: 50 });
   assert.equal(connection.name, "idle");
-  await connection.close();
+  const closing = connection.close();
+  assert.equal(connection.close(), closing);
+  await closing;
   await assert.rejects(connection.callTool("x", {}), (err) => err instanceof McpError && err.code === "closed");
   await assert.rejects(connection.initialize(), (err) => err instanceof McpError && err.code === "closed");
 });
