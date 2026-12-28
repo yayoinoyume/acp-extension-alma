@@ -82,7 +82,10 @@ export function formatStatus(status) {
   if (typeof status.title === 'string' && status.title) lines.push('线程: ' + status.title);
   const activity = status.activity && typeof status.activity === 'object' ? status.activity : {};
   lines.push('生成中: ' + (activity.generating === true ? '是' : '否'));
+  if (typeof status.busy === 'boolean') lines.push('忙碌: ' + (status.busy ? '是' : '否'));
+  if (typeof activity.sending === 'number' && activity.sending > 0) lines.push('发送中: ' + activity.sending);
   if (typeof activity.queuedSteers === 'number' && activity.queuedSteers > 0) lines.push('排队插话: ' + activity.queuedSteers);
+  if (typeof activity.pendingResumes === 'number' && activity.pendingResumes > 0) lines.push('待恢复: ' + activity.pendingResumes);
   if (typeof activity.backgroundTasks === 'number' && activity.backgroundTasks > 0) lines.push('后台任务: ' + activity.backgroundTasks);
   if (typeof activity.backgroundShells === 'number' && activity.backgroundShells > 0) lines.push('后台命令: ' + activity.backgroundShells);
   if (activity.goalRunning === true) lines.push('目标回合: 运行中');

@@ -102,7 +102,12 @@ ACP 协议分发、MCP、回合与原生工具分别由 ACP / TURN / TOOLS 组�
   因此 /compact 在进入任何网络写之前就以 ALMA_UNSUPPORTED 拒绝（不触发摘要、不改设置、不换用别的模型），
   它也不再出现在 availableCommands 与 _meta.lody 能力里；Lody 因此不会自动发 /compact。
   替代：在 Alma 自己的界面里压缩，那里由用户直接看到它用的摘要模型。这是上游限制，需上游提供可绑定的摘要模型入口。
-- /status：GET /api/threads/:id/run-status，输出标题、是否生成中、排队插话、后台任务/命令、目标回合。
+- /status：GET /api/threads/:id/run-status，输出标题、生成中、忙碌、非零发送中（sending）、
+  排队插话、待恢复（pendingResumes）、后台任务/命令、目标回合与待回答。生成中只看
+  activity.generating；忙碌对应服务器聚合的 busy，二者可能不同（例如 generating=false
+  但 busy=true，或 sending/pendingResumes 非零）。缺失字段或零值不伪造输出，旧版本只
+  返回 generating 或 busy 时照常显示。宿主收到取消只代表发出了停止请求，不代表服务器
+  已实际停止；线程是否仍忙以 run-status 为准。
 - /goal：/goal、/goal show（含 /goal show <任意文本>）都只读查看当前目标，参数不会被当成目标文本；
   /goal clear 删除目标。命令提示是 "show | clear"。
   /goal pause、/goal resume、/goal <目标文本>（set）都在发任何写请求之前以 ALMA_UNSUPPORTED 拒绝，
@@ -181,6 +186,7 @@ ACP 协议分发、MCP、回合与原生工具分别由 ACP / TURN / TOOLS 组�
 ----------
 node --test --test-concurrency=1 --test-reporter=spec test/alma/lody-backend.test.mjs
 node --test --test-concurrency=1 --test-reporter=spec test/alma/lody-goal.test.mjs
+node --test --test-concurrency=1 --test-reporter=spec test/alma/lody-stop-status.test.mjs
 测试只用工作树内 .work/ 的真实目录与纯数据边界：标题剥离/提炼/锁定、命令路由与输出、生成门禁、
 历史重放形状与拒绝、能力与 lodySupport 投影、工厂缺钩子的退化、归属拒绝、额外目录规则、
 permission_mode 与 goal 快照映射；不启动假服务、不建线程、不调用模型。
@@ -206,6 +212,8 @@ ACP 的 normalizeGoalSnapshot、createUpdateFilter，覆盖真实 Alma 字段、
 - 目标实时状态与用量的真实 Lody 实聊观察（同线程目标更新、清空、跨会话隔离、实际型号显示）尚未验证，
   待第二段真机验收；仅现有活动连接收到的目标事件可转发，空闲时与回合结束、连接关闭后的评估结果收不到，
   已有目标可用 /goal show 查询。
+- /status 的忙碌、发送中、待恢复在当前 Alma 0.4.3076 真实会话上的显示尚未观察，现有验证只覆盖
+  run-status 字段映射与纯数据文案；宿主取消与服务器实际停止的区别以本文件与 lody-turn.txt 的规则为准。
 - steering 已由 CLI 入口传 turnCapabilities: { steer: true } 接线：后端用无副作用探针确认
   createAlmaSession 真的暴露 steer 后才宣告；cancelSubagent 仍为 false，因为原生 Task 停用，
   不凭方法存在宣称可发起或可读子任务。

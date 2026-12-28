@@ -232,11 +232,28 @@ export function mapStopReason(reason) {
   return 'end_turn';
 }
 
+function positiveRunCount(value) {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0;
+}
+
 export function isThreadGenerationIdle(status) {
   if (!status || typeof status !== 'object') return false;
-  if (status.activity && typeof status.activity === 'object' && typeof status.activity.generating === 'boolean') {
-    return status.activity.generating === false;
+  if (status.busy === true) return false;
+  const activity = status.activity && typeof status.activity === 'object' && !Array.isArray(status.activity) ? status.activity : null;
+  if (activity) {
+    if (activity.generating === true) return false;
+    if (
+      positiveRunCount(activity.sending) ||
+      positiveRunCount(activity.queuedSteers) ||
+      positiveRunCount(activity.pendingResumes) ||
+      positiveRunCount(activity.backgroundShells) ||
+      positiveRunCount(activity.backgroundTasks) ||
+      activity.goalRunning === true
+    ) {
+      return false;
+    }
   }
+  if (activity && typeof activity.generating === 'boolean') return activity.generating === false;
   if (typeof status.busy === 'boolean') return status.busy === false;
   return false;
 }
