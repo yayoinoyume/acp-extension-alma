@@ -158,6 +158,52 @@ function parseSlashCommand(blocks, text) {
   return { kind: "call", toolName, args };
 }
 
+const LODY_AGENT_SENDER_FIRST_LINE = "[Lody] This message was sent by another agent, not by a human.";
+const LODY_CROSS_MACHINE_LINE = "Requester Machine: different machine (local file:// paths on this machine are not reachable by the requester).";
+const LODY_DELEGATED_READ_ONLY_COMMANDS = new Set(["/tools", "/status", "/goal", "/goal show"]);
+
+function isLodySourceSessionLine(value) {
+  if (!value || /[\u0000-\u001f\u007f]/.test(value)) return false;
+  const match = /^(?:"[^"]+" \([^\s()"]+\)|[^\s,()"]+)(?:, (.+))?$/.exec(value);
+  if (!match) return false;
+  if (match[1] === undefined) return true;
+  const agent = match[1];
+  if (!agent) return false;
+  if (!agent.includes("\"")) return true;
+  if (agent.startsWith("Agent Role ")) return /^Agent Role "[^"]+"$/.test(agent);
+  const marker = " · ";
+  const index = agent.lastIndexOf(marker);
+  if (index === -1) return false;
+  const name = agent.slice(0, index);
+  const role = agent.slice(index + marker.length);
+  return name.length > 0 && !name.includes("\"") && /^Agent Role "[^"]+"$/.test(role);
+}
+
+export function planLodyDelegatedCommand(input) {
+  if (!isPlainObject(input) || input.isLodyHost !== true) return null;
+  if (!Array.isArray(input.blocks) || input.blocks.length !== 1) return null;
+  const block = input.blocks[0];
+  if (!isPlainObject(block) || block.type !== "text" || typeof block.text !== "string") return null;
+  if (typeof input.text !== "string" || input.text !== block.text) return null;
+  const lines = block.text.split("\n");
+  if (lines.length !== 4 && lines.length !== 5) return null;
+  if (lines[0] !== LODY_AGENT_SENDER_FIRST_LINE) return null;
+  if (!lines[1].startsWith("Source Session: ")) return null;
+  if (!isLodySourceSessionLine(lines[1].slice("Source Session: ".length))) return null;
+  let bodyIndex;
+  if (lines.length === 5) {
+    if (lines[2] !== LODY_CROSS_MACHINE_LINE) return null;
+    if (lines[3] !== "") return null;
+    bodyIndex = 4;
+  } else {
+    if (lines[2] !== "") return null;
+    bodyIndex = 3;
+  }
+  const command = lines[bodyIndex];
+  if (!LODY_DELEGATED_READ_ONLY_COMMANDS.has(command)) return null;
+  return { text: command, blocks: [{ type: "text", text: command }] };
+}
+
 function mapMcpContent(result) {
   if (!isPlainObject(result) || !Array.isArray(result.content)) return "";
   const parts = [];
@@ -400,6 +446,7 @@ export function serveAcp(options) {
   const timeouts = { ...DEFAULT_TIMEOUTS, ...(isPlainObject(options.timeouts) ? options.timeouts : {}) };
 
   let initialized = false;
+  let lodyHost = false;
   let inputEnded = false;
   let closing = false;
   let cleanupPromise = null;
@@ -590,6 +637,7 @@ export function serveAcp(options) {
     clientCapabilities = readClientCapabilities(params.clientCapabilities);
     const clientInfo = isPlainObject(params.clientInfo) ? params.clientInfo : {};
     const clientInfoName = typeof clientInfo.name === "string" ? clientInfo.name.trim().toLowerCase() : "";
+    lodyHost = clientInfoName === "lody";
     if (useBackend && typeof backend.setTurnSelectionPolicy === "function") {
       backend.setTurnSelectionPolicy({ requireExplicitSelection: clientInfoName === "lody" });
     }
@@ -1291,7 +1339,11 @@ export function serveAcp(options) {
     let stopReason = "end_turn";
     let failure = null;
     try {
-      const command = parseSlashCommand(parsed.blocks, parsed.text);
+      const delegated = planLodyDelegatedCommand({ isLodyHost: lodyHost, blocks: parsed.blocks, text: parsed.text });
+      const delegatedCommand = delegated && (session.backend || delegated.text === "/tools") ? delegated : null;
+      const promptBlocks = delegatedCommand ? delegatedCommand.blocks : parsed.blocks;
+      const promptText = delegatedCommand ? delegatedCommand.text : parsed.text;
+      const command = parseSlashCommand(promptBlocks, promptText);
       if (goalControl !== null) {
         stopReason = await runGoalControl(session, active, emit, goalControl);
       } else if (command) {
@@ -1303,8 +1355,8 @@ export function serveAcp(options) {
           if (session.backend) {
             const filter = session.updateFilter;
             const promptArgs = {
-              text: parsed.text,
-              blocks: parsed.blocks,
+              text: promptText,
+              blocks: promptBlocks,
               signal: controller.signal,
               onUpdate: (update) => {
                 const clean = filter(update);
