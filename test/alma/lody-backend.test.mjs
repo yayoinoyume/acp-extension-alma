@@ -1,0 +1,454 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdir, readFile, realpath, rm, rmdir, symlink, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import * as backendModule from '../../src/alma/backend.mjs';
+import {
+  createAlmaBackend,
+  goalSnapshot,
+  resolveAdditionalDirectories,
+  resolvePermissionMode,
+  resolvePromptClient,
+  resolveSignal,
+  resolveTurnSupport,
+} from '../../src/alma/backend.mjs';
+import { buildHistoryResult } from '../../src/alma/history.mjs';
+import * as historyModule from '../../src/alma/history.mjs';
+import { createAlmaSession } from '../../src/alma/session.mjs';
+import { distillTitle, shouldForwardTitleUpdate, stripHostWrappers } from '../../src/alma/titles.mjs';
+import * as commandsModule from '../../src/alma/commands.mjs';
+import { AVAILABLE_COMMANDS, formatGoal, formatStatus, parseLocalCommand } from '../../src/alma/commands.mjs';
+
+const ENDPOINT = 'http://127.0.0.1:23001';
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+const WORK_ROOT = path.join(REPO_ROOT, '.work', 'lody-backend');
+
+async function workspace(t, label) {
+  const root = path.join(WORK_ROOT, label + '-' + randomUUID().slice(0, 8));
+  const created = { files: [], dirs: [], links: [] };
+  await mkdir(WORK_ROOT, { recursive: true });
+  await mkdir(root);
+  created.dirs.push(root);
+  t.after(async () => {
+    for (const file of created.files) await rm(file, { force: true });
+    for (const link of created.links) await rm(link, { force: true });
+    for (const dir of created.dirs.slice().reverse()) await rmdir(dir).catch(() => {});
+    await rmdir(WORK_ROOT).catch(() => {});
+    await rmdir(path.join(REPO_ROOT, '.work')).catch(() => {});
+  });
+  return { root, created };
+}
+
+async function makeDir(ws, name) {
+  const full = path.join(ws.root, name);
+  await mkdir(full);
+  ws.created.dirs.push(full);
+  return full;
+}
+
+async function makeFile(ws, name, content) {
+  const full = path.join(ws.root, name);
+  await writeFile(full, content, 'utf8');
+  ws.created.files.push(full);
+  return full;
+}
+
+function recordName(sessionId) {
+  return createHash('sha256').update(sessionId, 'utf8').digest('hex') + '.json';
+}
+
+async function writeRecord(ws, stateDir, record) {
+  ws.stateDir ??= await makeDir(ws, 'state');
+  await makeFile(ws, path.join('state', recordName(record.sessionId)), JSON.stringify(record));
+}
+
+function ownedRecord(sessionId, overrides) {
+  return {
+    version: 1,
+    sessionId,
+    endpoint: ENDPOINT,
+    cwd: '/srv/work',
+    workspaceId: 'ws-1',
+    workspacePath: '/srv/work',
+    threadId: 'thread-1',
+    ...overrides,
+  };
+}
+
+test('titles strip host wrappers from the title input only', () => {
+  const body = '把登录页面的报错修一下。另外顺手看看测试。';
+  const wrapped = '<project_context>' + '\n' + '# AGENTS.md' + '\n' + '这些是宿主注入的项目规则，不该成为标题。' + '\n' + '</project_context>' + '\n' + body;
+  assert.equal(stripHostWrappers(wrapped), body);
+  assert.equal(distillTitle(wrapped), '把登录页面的报错修一下');
+  const notice = '[Thread notice — posted by an outside process with `alma thread notify`, not typed by the user]' + '\n' + '帮我查一下端口占用';
+  assert.equal(distillTitle(notice), '帮我查一下端口占用');
+  assert.equal(distillTitle('# AGENTS.md' + '\n' + '   ' + '\n' + '真实问题：构建失败'), '真实问题：构建失败');
+});
+
+test('title distillation stays within the thread title budget', () => {
+  const long = '请帮我把这个仓库里所有和登录相关的页面错误都仔细检查一遍并给出修复方案还要补充测试并在提交前确认所有验收命令都能通过';
+  const title = distillTitle(long);
+  assert.ok(title.length <= 50);
+  assert.ok(title.length < long.length);
+  assert.ok(title.endsWith('…'));
+  assert.equal(distillTitle('/compact'), '');
+  assert.equal(distillTitle('   '), '');
+  assert.equal(distillTitle('修构建'), '修构建');
+});
+
+test('locked titles keep the manual rename and drop late generated ones', () => {
+  const generated = { sessionUpdate: 'session_info_update', title: '自动标题', _meta: { lody: { titleSource: 'generated' } } };
+  const explicit = { sessionUpdate: 'session_info_update', title: '人工标题', _meta: { lody: { titleSource: 'explicit' } } };
+  const chunk = { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'x' } };
+  assert.equal(shouldForwardTitleUpdate(generated, false), true);
+  assert.equal(shouldForwardTitleUpdate(generated, true), false);
+  assert.equal(shouldForwardTitleUpdate(explicit, true), true);
+  assert.equal(shouldForwardTitleUpdate(chunk, true), true);
+  assert.equal(shouldForwardTitleUpdate(null, true), true);
+});
+
+test('local command routing keeps unknown slash commands for the model', () => {
+  assert.deepEqual(parseLocalCommand('/compact'), { name: 'compact', args: '' });
+  assert.deepEqual(parseLocalCommand('  /status  '), { name: 'status', args: '' });
+  assert.deepEqual(parseLocalCommand('/goal'), { name: 'goal', action: 'show' });
+  assert.deepEqual(parseLocalCommand('/goal show'), { name: 'goal', action: 'show' });
+  assert.deepEqual(parseLocalCommand('/goal show 目标详情'), { name: 'goal', action: 'show' });
+  assert.deepEqual(parseLocalCommand('/goal pause'), { name: 'goal', action: 'pause' });
+  assert.deepEqual(parseLocalCommand('/goal resume'), { name: 'goal', action: 'resume' });
+  assert.deepEqual(parseLocalCommand('/goal 把测试补齐并跑一遍'), { name: 'goal', action: 'set', objective: '把测试补齐并跑一遍' });
+  assert.equal(parseLocalCommand('/tools'), null);
+  assert.equal(parseLocalCommand('/tool echo {}'), null);
+  assert.equal(parseLocalCommand('普通消息'), null);
+  assert.equal(parseLocalCommand(undefined), null);
+  assert.deepEqual(AVAILABLE_COMMANDS.map((command) => command.name), ['status', 'goal']);
+  for (const command of AVAILABLE_COMMANDS) assert.equal(typeof command.description, 'string');
+  const goalCommand = AVAILABLE_COMMANDS.find((command) => command.name === 'goal');
+  assert.equal(goalCommand.input.hint, 'show | clear');
+});
+
+test('command output is readable and reports real results', () => {
+  assert.equal(formatGoal(null), '当前线程没有目标。');
+  assert.equal(formatGoal({ objective: '过验收', status: 'active' }), '目标: 过验收' + '\n' + '状态: 进行中');
+  const status = formatStatus({ title: '线程 A', activity: { generating: true, queuedSteers: 1, backgroundTasks: 2 } });
+  assert.ok(status.includes('线程: 线程 A'));
+  assert.ok(status.includes('生成中: 是'));
+  assert.ok(status.includes('排队插话: 1'));
+});
+
+test('history replay follows the active path and produces ACP updates', () => {
+  const thread = { id: 'thread-1', metadata: { activePath: ['m1', 'm2'] } };
+  const messages = [
+    {
+      id: 'm1',
+      threadId: 'thread-1',
+      message: { role: 'user', parts: [{ type: 'text', text: '你好' }, { type: 'file', mediaType: 'image/png', url: 'data:image/png;base64,AAAA' }] },
+    },
+    {
+      id: 'm2',
+      threadId: 'thread-1',
+      message: {
+        role: 'assistant',
+        parts: [
+          { type: 'text', text: '答' },
+          { type: 'reasoning', text: '想' },
+          { type: 'dynamic-tool', toolName: 'Bash', toolCallId: 'call-1', state: 'output-available', input: { command: 'ls' } },
+        ],
+      },
+    },
+    { id: 'child', threadId: 'thread-1', parentToolCallId: 'call-1', message: { role: 'assistant', parts: [] } },
+  ];
+  const result = buildHistoryResult(thread, messages);
+  assert.equal(result.messageCount, 2);
+  assert.deepEqual(result.updates.map((update) => update.sessionUpdate), [
+    'user_message_chunk',
+    'user_message_chunk',
+    'agent_message_chunk',
+    'agent_thought_chunk',
+    'tool_call',
+  ]);
+  assert.deepEqual(result.updates[1].content, { type: 'image', mimeType: 'image/png', data: 'AAAA' });
+  assert.equal(result.updates[4].toolCallId, 'call-1');
+  assert.equal(result.updates[4].title, 'Bash');
+  assert.equal(result.updates[4].status, 'completed');
+  assert.deepEqual(result.updates[4].rawInput, { command: 'ls' });
+});
+
+test('history replay refuses incomplete threads and bad message bodies', () => {
+  const thread = { id: 'thread-1', metadata: { activePath: ['m1', 'missing'] } };
+  const messages = [{ id: 'm1', threadId: 'thread-1', message: { role: 'user', parts: [] } }];
+  assert.throws(() => buildHistoryResult(thread, messages), (err) => err.code === 'ALMA_BAD_RESPONSE');
+  const broken = { id: 'thread-1', metadata: { activePath: ['m1'] } };
+  assert.throws(
+    () => buildHistoryResult(broken, [{ id: 'm1', threadId: 'thread-1', message: { role: 'user', parts: 'nope' } }]),
+    (err) => err.code === 'ALMA_BAD_RESPONSE'
+  );
+});
+
+test('capabilities and lodySupport advertise only wired features', async (t) => {
+  const ws = await workspace(t, 'capabilities');
+  const stateDir = path.join(ws.root, 'state');
+  const backend = createAlmaBackend({ stateDir });
+  const lody = backend.agentCapabilities._meta.lody;
+  assert.deepEqual(lody.goal, { version: 1, actions: ['clear'], controlActions: ['clear'] });
+  assert.equal(Object.hasOwn(lody.goal, 'promptActions'), false);
+  assert.equal(lody.compaction, undefined);
+  assert.deepEqual(lody.sessionHistory, { version: 1 });
+  assert.deepEqual(lody.sessionArchive, { version: 1, mode: 'title-marker' });
+  assert.equal(lody.usage.version, 1);
+  assert.equal(lody.sessionTitle.version, 1);
+  assert.equal(lody.steering, undefined);
+  assert.equal(lody.subagents, undefined);
+  assert.equal(backend.agentCapabilities.loadSession, true);
+  assert.deepEqual(backend.agentCapabilities.sessionCapabilities.fork, {});
+  assert.deepEqual(backend.agentCapabilities.sessionCapabilities.additionalDirectories, {});
+  assert.deepEqual(backend.lodySupport, {
+    permissionMode: true,
+    planMode: false,
+    client: true,
+    extensions: ['goal', 'sessionHistory'],
+  });
+  const acpAllowed = ['steering', 'tasks', 'subagents', 'goal', 'sessionHistory'];
+  for (const name of backend.lodySupport.extensions) assert.ok(acpAllowed.includes(name), 'extension outside ACP whitelist: ' + name);
+  const stateless = createAlmaBackend({});
+  for (const name of stateless.lodySupport.extensions) assert.ok(acpAllowed.includes(name), 'extension outside ACP whitelist: ' + name);
+  assert.equal(stateless.agentCapabilities.loadSession, false);
+  assert.equal(stateless.agentCapabilities._meta.lody.sessionHistory, undefined);
+  assert.equal(stateless.agentCapabilities._meta.lody.sessionArchive, undefined);
+  assert.deepEqual(stateless.agentCapabilities._meta.lody.goal, lody.goal);
+  assert.deepEqual(stateless.lodySupport, {
+    permissionMode: true,
+    planMode: false,
+    client: true,
+    extensions: ['goal'],
+  });
+  for (const name of ['openSession', 'listSessions', 'readHistory', 'setTitle', 'setArchived', 'setTurnSelectionPolicy']) {
+    assert.equal(typeof stateless[name], 'function');
+  }
+});
+
+test('turn flags declare features only when the real factory exposes them', async (t) => {
+  const factory = createAlmaSession({ sessionId: 'factory-probe-' + randomUUID().slice(0, 8), cwd: REPO_ROOT, baseUrl: ENDPOINT });
+  const hasSteer = typeof factory.steer === 'function';
+  const hasCancel = typeof factory.cancelSubagent === 'function';
+  await factory.close();
+  const requested = createAlmaBackend({ turnCapabilities: { steer: true, cancelSubagent: true } });
+  assert.equal(Object.hasOwn(requested.agentCapabilities._meta.lody, 'steering'), hasSteer);
+  assert.equal(Object.hasOwn(requested.agentCapabilities._meta.lody, 'subagents'), hasCancel);
+  assert.deepEqual(requested.lodySupport.extensions, ['goal', ...(hasSteer ? ['steering'] : []), ...(hasCancel ? ['subagents'] : [])]);
+  const ws = await workspace(t, 'flags');
+  const stateful = createAlmaBackend({ stateDir: ws.root, turnCapabilities: { steer: true, cancelSubagent: true } });
+  assert.deepEqual(stateful.lodySupport.extensions, [
+    'goal',
+    'sessionHistory',
+    ...(hasSteer ? ['steering'] : []),
+    ...(hasCancel ? ['subagents'] : []),
+  ]);
+  assert.deepEqual(resolveTurnSupport({ steer: false, cancelSubagent: false }, { steer() {}, cancelSubagent() {} }), { steer: false, cancelSubagent: false });
+  assert.deepEqual(resolveTurnSupport({ steer: true, cancelSubagent: true }, {}), { steer: false, cancelSubagent: false });
+  assert.deepEqual(resolveTurnSupport({ steer: true, cancelSubagent: false }, { steer() {}, cancelSubagent() {} }), { steer: true, cancelSubagent: false });
+  assert.deepEqual(resolveTurnSupport({ steer: true, cancelSubagent: true }, { steer() {}, cancelSubagent() {} }), { steer: true, cancelSubagent: true });
+  assert.deepEqual(resolveTurnSupport({ steer: true, cancelSubagent: true }, null), { steer: false, cancelSubagent: false });
+  assert.throws(() => createAlmaBackend({ turnCapabilities: { steer: 'yes' } }), (err) => err.code === 'ALMA_INVALID_PARAMS');
+  assert.throws(() => createAlmaBackend({ turnCapabilities: { list: true } }), (err) => err.code === 'ALMA_INVALID_PARAMS');
+  assert.throws(() => createAlmaBackend({ turnCapabilities: 'steer' }), (err) => err.code === 'ALMA_INVALID_PARAMS');
+});
+
+test('prompt client and signals are validated before reaching the turn', async (t) => {
+  const ws = await workspace(t, 'client');
+  assert.equal(resolvePromptClient(undefined), null);
+  assert.equal(resolvePromptClient(null), null);
+  const client = { requestPermission() {}, elicit() {} };
+  assert.equal(resolvePromptClient(client), client);
+  assert.throws(() => resolvePromptClient('client'), (err) => err.code === 'ALMA_INVALID_PARAMS');
+  assert.throws(() => resolvePromptClient({ elicit() {} }), (err) => err.code === 'ALMA_INVALID_PARAMS');
+  assert.throws(() => resolvePromptClient({ requestPermission() {}, exec() {} }), (err) => err.code === 'ALMA_INVALID_PARAMS');
+  assert.throws(() => resolvePromptClient({ requestPermission() {}, elicit: 'x' }), (err) => err.code === 'ALMA_INVALID_PARAMS');
+  assert.equal(resolveSignal(undefined, 'steer'), undefined);
+  assert.equal(resolveSignal(null, 'steer'), undefined);
+  const controller = new AbortController();
+  assert.equal(resolveSignal(controller.signal, 'steer'), controller.signal);
+  assert.throws(() => resolveSignal({}, 'steer'), (err) => err.code === 'ALMA_INVALID_PARAMS');
+  assert.throws(() => resolveSignal('x', 'steer'), (err) => err.code === 'ALMA_INVALID_PARAMS');
+  assert.throws(() => createAlmaBackend({ openNativeTools: 'nope' }), (err) => err.code === 'ALMA_INVALID_PARAMS');
+  assert.equal(typeof createAlmaBackend({ openNativeTools() {} }).openSession, 'function');
+  assert.deepEqual(await resolveAdditionalDirectories([ws.root], ws.root), [ws.root]);
+});
+
+
+test('history response omits an unknown title instead of sending null', () => {
+  const base = {
+    sessionId: 'session-1',
+    threadId: 'thread-1',
+    updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'x' } }],
+    messageCount: 1,
+  };
+  const named = historyModule.buildHistoryResponse({ ...base, title: '标题' });
+  assert.equal(named.title, '标题');
+  for (const key of ['sessionId', 'threadId', 'updates', 'messageCount']) assert.equal(Object.hasOwn(named, key), true);
+  for (const title of [undefined, null, 7, '', '   ']) {
+    const response = historyModule.buildHistoryResponse({ ...base, title });
+    assert.equal(Object.hasOwn(response, 'title'), false);
+    assert.equal(Object.hasOwn(response, 'sessionId'), true);
+  }
+});
+
+test('declared commands enter through validated content blocks only', () => {
+  assert.deepEqual(commandsModule.planLocalCommand({ text: '/status' }), { name: 'status', args: '' });
+  assert.deepEqual(commandsModule.planLocalCommand({ text: '/goal' }), { name: 'goal', action: 'show' });
+  assert.deepEqual(commandsModule.planLocalCommand({ blocks: [{ type: 'text', text: '/compact' }] }), { name: 'compact', args: '' });
+  assert.deepEqual(commandsModule.planLocalCommand({ blocks: [{ type: 'text', text: '/compact' }], text: '普通消息' }), { name: 'compact', args: '' });
+  assert.equal(commandsModule.planLocalCommand({ blocks: [{ type: 'text', text: '普通消息' }], text: '/compact' }), null);
+  assert.equal(commandsModule.planLocalCommand({ blocks: [{ type: 'text', text: '/status' }, { type: 'text', text: '/goal' }] }), null);
+  assert.equal(commandsModule.planLocalCommand({ blocks: [{ type: 'text', text: '/status' }, { type: 'image', mimeType: 'image/png', data: 'AA==' }] }), null);
+  assert.equal(commandsModule.planLocalCommand({ blocks: [{ type: 'resource', resource: { uri: 'file:///x', text: '/status' } }] }), null);
+  assert.equal(commandsModule.planLocalCommand({ blocks: [{ type: 'text', text: '[resource_link name="/status"]' }], text: '/status' }), null);
+  assert.equal(commandsModule.planLocalCommand({ blocks: [] }), null);
+  assert.equal(commandsModule.planLocalCommand({ text: '/unknown-command' }), null);
+  assert.equal(commandsModule.planLocalCommand({ text: '普通消息' }), null);
+  assert.equal(commandsModule.planLocalCommand({}), null);
+});
+
+test('goal controls refuse pausing and resuming before any write', () => {
+  for (const goal of [null, { objective: 'x', status: 'active' }, { objective: 'x', status: 'paused' }, { objective: '已达成', status: 'complete' }]) {
+    for (const action of ['pause', 'resume']) {
+      const denied = backendModule.planGoalControl(goal, action);
+      assert.equal(denied.allowed, false, action + ' must stay unavailable');
+      assert.equal(denied.code, 'ALMA_UNSUPPORTED');
+      assert.equal(typeof denied.message, 'string');
+    }
+  }
+  assert.equal(backendModule.planGoalControl(null, 'show').allowed, true);
+  assert.equal(backendModule.planGoalControl({ objective: 'x', status: 'active' }, 'show').allowed, true);
+  assert.equal(backendModule.planGoalControl(null, 'clear').allowed, true);
+  assert.equal(backendModule.planGoalControl({ objective: 'x', status: 'complete' }, 'clear').allowed, true);
+  const set = backendModule.planGoalControl({ objective: 'x', status: 'active' }, 'set');
+  assert.equal(set.allowed, false);
+  assert.equal(set.code, 'ALMA_UNSUPPORTED');
+  assert.equal(backendModule.planGoalControl(null, 'set').allowed, false);
+});
+
+test('compaction stays unavailable while the summary model cannot be bound', () => {
+  assert.equal(commandsModule.planLocalCommand({ blocks: [{ type: 'text', text: '/compact' }] }).name, 'compact');
+  assert.equal(AVAILABLE_COMMANDS.some((command) => command.name === 'compact'), false);
+  const backend = createAlmaBackend({});
+  assert.equal(backend.agentCapabilities._meta.lody.compaction, undefined);
+  assert.equal(backend.lodySupport.extensions.includes('compaction'), false);
+});
+
+test('permission mode survives an unavailable empty reasoning effort', () => {
+  const denied = backendModule.createSelectionState();
+  backendModule.applyInitialConfig(null, denied, { reasoning_effort: '', permission_mode: 'deny' }, false);
+  assert.equal(denied.permissionMode, 'deny');
+  assert.equal(denied.reasoningEffort, null);
+  const automatic = backendModule.createSelectionState();
+  backendModule.applyInitialConfig(null, automatic, { reasoning_effort: '', permission_mode: 'auto' }, false);
+  assert.equal(automatic.permissionMode, 'auto');
+  const plain = backendModule.createSelectionState();
+  backendModule.applyInitialConfig(null, plain, { permission_mode: 'ask' }, false);
+  assert.equal(plain.permissionMode, 'ask');
+});
+
+test('additional directories resolve symlinks before the workspace check', async (t) => {
+  const ws = await workspace(t, 'realpath');
+  const outside = await workspace(t, 'realpath-outside');
+  const inside = await makeDir(ws, 'inside');
+  const link = path.join(ws.root, 'escape');
+  await symlink(outside.root, link);
+  const linked = path.join(ws.root, 'inside-link');
+  await symlink(inside, linked);
+  ws.created.links.push(link);
+  ws.created.links.push(linked);
+  await assert.rejects(() => resolveAdditionalDirectories([link], ws.root), (err) => err.code === 'ALMA_UNSUPPORTED');
+  const expected = await realpath(inside);
+  assert.deepEqual(await resolveAdditionalDirectories([inside], ws.root), [expected]);
+  assert.deepEqual(await resolveAdditionalDirectories([linked], ws.root), [expected]);
+});
+test('history read rejects sessions this backend does not own', async (t) => {
+  const ws = await workspace(t, 'history');
+  const stateDir = path.join(ws.root, 'state');
+  const backend = createAlmaBackend({ stateDir });
+  await writeRecord(ws, stateDir, ownedRecord('foreign-endpoint', { endpoint: 'http://127.0.0.1:29999' }));
+  await writeRecord(ws, stateDir, ownedRecord('foreign-workspace', { workspacePath: '/srv/other' }));
+  await writeRecord(ws, stateDir, ownedRecord('valid-shaped'));
+  const rejectsAsMissing = async (sessionId) => {
+    await assert.rejects(() => backend.readHistory({ sessionId }), (err) => err.code === 'ALMA_NOT_FOUND');
+  };
+  await rejectsAsMissing('foreign-endpoint');
+  await rejectsAsMissing('foreign-workspace');
+  await rejectsAsMissing('unknown');
+  await assert.rejects(() => backend.readHistory({ sessionId: 'valid-shaped', extra: true }), (err) => err.code === 'ALMA_INVALID_PARAMS');
+  await assert.rejects(() => backend.readHistory({ sessionId: 'valid-shaped', signal: 'nope' }), (err) => err.code === 'ALMA_INVALID_PARAMS');
+  await assert.rejects(() => backend.readHistory({}), (err) => err.code === 'ALMA_INVALID_PARAMS');
+  const stateless = createAlmaBackend({});
+  await assert.rejects(() => stateless.readHistory({ sessionId: 'valid-shaped' }), (err) => err.code === 'ALMA_UNSUPPORTED');
+  const otherBackend = createAlmaBackend({ stateDir, baseUrl: 'http://127.0.0.1:23002' });
+  await assert.rejects(() => otherBackend.readHistory({ sessionId: 'valid-shaped' }), (err) => err.code === 'ALMA_NOT_FOUND');
+  await assert.rejects(() => backend.setTitle({ sessionId: 'unknown', title: 'x' }), (err) => err.code === 'ALMA_NOT_FOUND');
+});
+
+test('session open rejects unsupported context before touching Alma', async (t) => {
+  const ws = await workspace(t, 'open');
+  const stateDir = path.join(ws.root, 'state');
+  const backend = createAlmaBackend({ stateDir });
+  await assert.rejects(
+    () => backend.openSession({ action: 'new', sessionId: 's1', cwd: ws.root, systemPrompt: 'be nice' }),
+    (err) => err.code === 'ALMA_UNSUPPORTED'
+  );
+  await assert.rejects(
+    () => backend.openSession({ action: 'new', sessionId: 's1', cwd: ws.root, additionalDirectories: ['relative/dir'] }),
+    (err) => err.code === 'ALMA_INVALID_PARAMS'
+  );
+  await assert.rejects(
+    () => backend.openSession({ action: 'new', sessionId: 's1', cwd: ws.root, additionalDirectories: [path.join(ws.root, '..')] }),
+    (err) => err.code === 'ALMA_UNSUPPORTED'
+  );
+  await makeDir(ws, 'inside');
+  await assert.rejects(
+    () => backend.openSession({ action: 'load', sessionId: 'missing', cwd: ws.root, additionalDirectories: [path.join(ws.root, 'inside')] }),
+    (err) => err.code === 'ALMA_NOT_FOUND'
+  );
+});
+
+test('additional directories must be real and inside the session workspace', async (t) => {
+  const ws = await workspace(t, 'dirs');
+  const inside = await makeDir(ws, 'inside');
+  await makeFile(ws, 'file.txt', 'x');
+  assert.deepEqual(await resolveAdditionalDirectories([inside, inside], ws.root), [inside]);
+  assert.deepEqual(await resolveAdditionalDirectories(undefined, ws.root), []);
+  await assert.rejects(() => resolveAdditionalDirectories('nope', ws.root), (err) => err.code === 'ALMA_INVALID_PARAMS');
+  await assert.rejects(() => resolveAdditionalDirectories([path.join(ws.root, 'missing')], ws.root), (err) => err.code === 'ALMA_INVALID_PARAMS');
+  await assert.rejects(() => resolveAdditionalDirectories([path.join(ws.root, 'file.txt')], ws.root), (err) => err.code === 'ALMA_INVALID_PARAMS');
+  await assert.rejects(
+    () => resolveAdditionalDirectories(new Array(17).fill(inside), ws.root),
+    (err) => err.code === 'ALMA_INVALID_PARAMS'
+  );
+  const outside = await workspace(t, 'dirs-outside');
+  await assert.rejects(
+    () => resolveAdditionalDirectories([outside.root], ws.root),
+    (err) => err.code === 'ALMA_UNSUPPORTED'
+  );
+  await assert.rejects(
+    () => resolveAdditionalDirectories([inside], path.join(ws.root, 'missing')),
+    (err) => err.code === 'ALMA_INVALID_PARAMS'
+  );
+});
+
+test('permission mode and goal snapshots use the real Alma vocabulary', () => {
+  assert.equal(resolvePermissionMode(undefined), 'ask');
+  assert.equal(resolvePermissionMode('AUTO'), 'auto');
+  assert.equal(resolvePermissionMode(' deny '), 'deny');
+  assert.throws(() => resolvePermissionMode('yolo'), (err) => err.code === 'ALMA_INVALID_PARAMS');
+  assert.throws(() => resolvePermissionMode(true), (err) => err.code === 'ALMA_INVALID_PARAMS');
+  assert.deepEqual(goalSnapshot({ condition: '过验收', setAt: 1700000000000 }), {
+    objective: '过验收',
+    status: 'active',
+    createdAtEpochSeconds: 1700000000,
+  });
+  assert.equal(goalSnapshot({ condition: '过验收', pausedAt: 5 }).status, 'paused');
+  assert.equal(goalSnapshot({ condition: '过验收', achievedAt: 5 }).status, 'complete');
+  assert.equal(goalSnapshot(null), null);
+  assert.equal(goalSnapshot({ condition: '' }), null);
+});

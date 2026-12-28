@@ -7,23 +7,47 @@ import {
   resolveTimeouts,
   requestJson,
   workspacePathMatches,
-  mapToolStatus,
-  isToolPart,
-  toolNameOf,
 } from './shared.mjs';
 import { createAlmaSession } from './session.mjs';
+import { orderActiveMessages as getActiveMessages, buildHistoryReplay as buildReplay, buildHistoryResult, buildHistoryResponse } from './history.mjs';
+import { distillTitle, shouldForwardTitleUpdate } from './titles.mjs';
+import { AVAILABLE_COMMANDS, planLocalCommand, formatGoal, formatStatus } from './commands.mjs';
 
 const RECORD_VERSION = 1;
 const PAGE_SIZE = 50;
 const KNOWN_REASONING_EFFORTS = new Set(['off', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']);
-const OPEN_SESSION_KEYS = new Set(['action', 'sessionId', 'cwd', 'signal', 'sourceSessionId', 'turnId', 'initialConfig']);
+const OPEN_SESSION_KEYS = new Set([
+  'action',
+  'sessionId',
+  'cwd',
+  'signal',
+  'sourceSessionId',
+  'turnId',
+  'initialConfig',
+  'additionalDirectories',
+  'systemPrompt',
+]);
 const TURN_POLICY_KEYS = new Set(['requireExplicitSelection']);
-const PROMPT_KEYS = new Set(['text', 'blocks', 'signal', 'onUpdate', 'onNotification']);
+const PROMPT_KEYS = new Set(['text', 'blocks', 'signal', 'onUpdate', 'onNotification', 'client']);
+const CLIENT_KEYS = new Set(['requestPermission', 'elicit']);
+const TURN_CAPABILITY_KEYS = new Set(['steer', 'cancelSubagent']);
+const STEER_KEYS = new Set(['steerId', 'blocks', 'signal']);
+const CANCEL_SUBAGENT_KEYS = new Set(['taskId', 'reason', 'signal']);
 const CONFIG_KEYS = new Set(['configId', 'value', 'signal']);
 const TITLE_KEYS = new Set(['title', 'signal']);
 const TITLE_BACKEND_KEYS = new Set(['sessionId', 'title', 'signal']);
 const LIST_KEYS = new Set(['cwd', 'cursor', 'signal']);
 const ARCHIVE_KEYS = new Set(['sessionId', 'archived', 'signal']);
+const HISTORY_KEYS = new Set(['sessionId', 'signal']);
+const GOAL_KEYS = new Set(['action', 'objective', 'signal']);
+const PERMISSION_MODES = new Set(['ask', 'auto', 'deny']);
+const PERMISSION_MODE_DEFAULT = 'ask';
+const MAX_ADDITIONAL_DIRECTORIES = 16;
+const PERMISSION_MODE_OPTIONS = [
+  { value: 'ask', name: 'Ask', description: 'Ask before running a tool in this session' },
+  { value: 'auto', name: 'Auto', description: 'Run approved tools without asking again' },
+  { value: 'deny', name: 'Deny', description: 'No tools run in this session' },
+];
 const ARCHIVE_TITLE_MAX = 500;
 const USAGE_COUNTERS = [
   'inputTokens',
@@ -47,6 +71,165 @@ function assertAllowedKeys(value, allowed, label) {
   for (const key of Object.keys(value)) {
     if (!allowed.has(key)) throw almaError('Unsupported ' + label + ' field: ' + key, 'ALMA_INVALID_PARAMS');
   }
+}
+
+export function resolvePermissionMode(value) {
+  if (value === undefined || value === null) return PERMISSION_MODE_DEFAULT;
+  if (typeof value !== 'string') throw almaError('permission mode must be a string', 'ALMA_INVALID_PARAMS');
+  const normalized = value.trim().toLowerCase();
+  if (!PERMISSION_MODES.has(normalized)) throw almaError('Unsupported permission mode: ' + value, 'ALMA_INVALID_PARAMS');
+  return normalized;
+}
+
+function buildPermissionOption(state) {
+  return {
+    id: 'permission_mode',
+    name: 'Permission mode',
+    description: 'Alma tool permissions for this session',
+    category: '_permission',
+    type: 'select',
+    currentValue: state.permissionMode,
+    options: PERMISSION_MODE_OPTIONS.map((option) => ({ ...option })),
+  };
+}
+
+export function goalSnapshot(goal) {
+  if (!isPlainObject(goal) || typeof goal.condition !== 'string' || !goal.condition) return null;
+  const status = goal.achievedAt ? 'complete' : goal.pausedAt ? 'paused' : 'active';
+  const snapshot = { objective: goal.condition, status };
+  if (typeof goal.setAt === 'number' && Number.isFinite(goal.setAt) && goal.setAt > 0) {
+    snapshot.createdAtEpochSeconds = Math.floor(goal.setAt / 1000);
+  }
+  return snapshot;
+}
+
+function isDescendant(root, candidate) {
+  const resolvedRoot = path.resolve(root);
+  const resolvedCandidate = path.resolve(candidate);
+  if (resolvedRoot === resolvedCandidate) return true;
+  const rel = path.relative(resolvedRoot, resolvedCandidate);
+  return Boolean(rel) && rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel);
+}
+
+export async function resolveAdditionalDirectories(value, cwd) {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value)) throw almaError('additionalDirectories must be an array', 'ALMA_INVALID_PARAMS');
+  if (value.length > MAX_ADDITIONAL_DIRECTORIES) {
+    throw almaError('additionalDirectories supports at most ' + MAX_ADDITIONAL_DIRECTORIES + ' entries', 'ALMA_INVALID_PARAMS');
+  }
+  let resolvedCwd;
+  try {
+    resolvedCwd = await fsp.realpath(path.resolve(cwd));
+  } catch {
+    throw almaError('additionalDirectories requires a readable session directory', 'ALMA_INVALID_PARAMS');
+  }
+  const directories = [];
+  for (const entry of value) {
+    if (typeof entry !== 'string' || !entry.trim() || !path.isAbsolute(entry.trim())) {
+      throw almaError('additionalDirectories entries must be absolute paths', 'ALMA_INVALID_PARAMS');
+    }
+    let resolved;
+    try {
+      resolved = await fsp.realpath(path.resolve(entry.trim()));
+    } catch {
+      throw almaError('additionalDirectories entry is not readable: ' + entry.trim(), 'ALMA_INVALID_PARAMS');
+    }
+    if (!isDescendant(resolvedCwd, resolved) && !workspacePathMatches(resolved, resolvedCwd)) {
+      throw almaError('Alma threads share one workspace; directory is outside the session workspace: ' + resolved, 'ALMA_UNSUPPORTED');
+    }
+    let stat;
+    try {
+      stat = await fsp.stat(resolved);
+    } catch {
+      throw almaError('additionalDirectories entry is not readable: ' + resolved, 'ALMA_INVALID_PARAMS');
+    }
+    if (!stat.isDirectory()) throw almaError('additionalDirectories entry is not a directory: ' + resolved, 'ALMA_INVALID_PARAMS');
+    if (!directories.includes(resolved)) directories.push(resolved);
+  }
+  return directories;
+}
+
+function rejectSystemPrompt(value) {
+  if (value === undefined || value === null) return;
+  if (typeof value !== 'string') throw almaError('systemPrompt must be a string', 'ALMA_INVALID_PARAMS');
+  if (!value.trim()) return;
+  throw almaError('Alma threads have no per-session system prompt channel', 'ALMA_UNSUPPORTED');
+}
+
+export function resolvePromptClient(value) {
+  if (value === undefined || value === null) return null;
+  if (!isPlainObject(value)) throw almaError('prompt client must be an object', 'ALMA_INVALID_PARAMS');
+  for (const key of Object.keys(value)) {
+    if (!CLIENT_KEYS.has(key)) throw almaError('Unsupported prompt client field: ' + key, 'ALMA_INVALID_PARAMS');
+  }
+  if (typeof value.requestPermission !== 'function') throw almaError('prompt client requires requestPermission', 'ALMA_INVALID_PARAMS');
+  if (value.elicit !== undefined && typeof value.elicit !== 'function') throw almaError('prompt client elicit must be a function', 'ALMA_INVALID_PARAMS');
+  return value;
+}
+
+export function resolveTurnSupport(requested, session) {
+  return {
+    steer: requested.steer === true && Boolean(session) && typeof session.steer === 'function',
+    cancelSubagent: requested.cancelSubagent === true && Boolean(session) && typeof session.cancelSubagent === 'function',
+  };
+}
+
+export function resolveSignal(value, label) {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== 'object' || typeof value.aborted !== 'boolean') {
+    throw almaError(label + ' signal must be an AbortSignal', 'ALMA_INVALID_PARAMS');
+  }
+  return value;
+}
+
+function resolveTurnCapabilities(value) {
+  if (value === undefined || value === null) return { steer: false, cancelSubagent: false };
+  assertAllowedKeys(value, TURN_CAPABILITY_KEYS, 'turnCapabilities');
+  const out = { steer: false, cancelSubagent: false };
+  for (const key of Object.keys(value)) {
+    if (typeof value[key] !== 'boolean') throw almaError('turnCapabilities.' + key + ' must be a boolean', 'ALMA_INVALID_PARAMS');
+    out[key] = value[key];
+  }
+  return out;
+}
+
+function probeTurnSupport(baseUrl, timeouts) {
+  try {
+    const probe = createAlmaSession({
+      sessionId: 'capability-probe-' + randomUUID(),
+      cwd: process.cwd(),
+      baseUrl: baseUrl.toString(),
+      timeouts,
+    });
+    Promise.resolve(probe.close()).catch(() => {});
+    return probe;
+  } catch {
+    return null;
+  }
+}
+
+function resolveOpenNativeTools(value) {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== 'function') throw almaError('openNativeTools must be a function', 'ALMA_INVALID_PARAMS');
+  return value;
+}
+
+export function planGoalControl(goal, action) {
+  if (action === 'set') {
+    return {
+      allowed: false,
+      code: 'ALMA_UNSUPPORTED',
+      message: 'Alma starts a goal turn with its own thread tools and approvals; this adapter cannot constrain it, so goal set is unavailable',
+    };
+  }
+  if (action === 'pause' || action === 'resume') {
+    return {
+      allowed: false,
+      code: 'ALMA_UNSUPPORTED',
+      message: 'Alma has no atomic conditional goal update, so pausing or resuming can recreate a goal and start a turn; this adapter only offers showing and clearing the goal',
+    };
+  }
+  return { allowed: true };
 }
 
 function resolveStateDir(options) {
@@ -322,14 +505,21 @@ function buildConfigOptions(catalog, state, requireExplicitSelection) {
       options: levelOptions,
     });
   }
+  options.push(buildPermissionOption(state));
   return options;
 }
 
-function applyInitialConfig(catalog, state, initialConfig, requireExplicitSelection) {
+export function applyInitialConfig(catalog, state, initialConfig, requireExplicitSelection) {
   if (initialConfig === undefined || initialConfig === null) return;
   if (!isPlainObject(initialConfig)) throw almaError('initialConfig must be an object', 'ALMA_INVALID_PARAMS');
   for (const key of Object.keys(initialConfig)) {
-    if (key !== 'model' && key !== 'reasoning_effort') throw almaError('Unsupported initial config option: ' + key, 'ALMA_INVALID_PARAMS');
+    if (key === 'plan_mode') {
+      if (typeof initialConfig.plan_mode !== 'boolean') throw almaError('initial config value for plan_mode must be a boolean', 'ALMA_INVALID_PARAMS');
+      continue;
+    }
+    if (key !== 'model' && key !== 'reasoning_effort' && key !== 'permission_mode') {
+      throw almaError('Unsupported initial config option: ' + key, 'ALMA_INVALID_PARAMS');
+    }
     if (typeof initialConfig[key] !== 'string') throw almaError('initial config value for ' + key + ' must be a string', 'ALMA_INVALID_PARAMS');
   }
   if (Object.prototype.hasOwnProperty.call(initialConfig, 'model')) {
@@ -348,19 +538,23 @@ function applyInitialConfig(catalog, state, initialConfig, requireExplicitSelect
     const value = initialConfig.reasoning_effort;
     const option = buildConfigOptions(catalog, state, requireExplicitSelection).find((item) => item.id === 'reasoning_effort');
     if (!option) {
-      if (value === '') {
-        state.reasoningEffort = null;
-        return;
-      }
-      throw almaError('reasoning_effort is not available for the selected model', 'ALMA_INVALID_PARAMS');
+      if (value !== '') throw almaError('reasoning_effort is not available for the selected model', 'ALMA_INVALID_PARAMS');
+      state.reasoningEffort = null;
+    } else {
+      if (!option.options.some((item) => item.value === value)) throw almaError('Invalid reasoning_effort value: ' + value, 'ALMA_INVALID_PARAMS');
+      state.reasoningEffort = value === '' ? null : value;
     }
-    if (!option.options.some((item) => item.value === value)) throw almaError('Invalid reasoning_effort value: ' + value, 'ALMA_INVALID_PARAMS');
-    state.reasoningEffort = value === '' ? null : value;
+  }
+  if (Object.prototype.hasOwnProperty.call(initialConfig, 'permission_mode')) {
+    state.permissionMode = resolvePermissionMode(initialConfig.permission_mode);
+  }
+  if (initialConfig.plan_mode === true) {
+    throw almaError('Alma has no controllable read-only plan mode for this session', 'ALMA_UNSUPPORTED');
   }
 }
 
-function createSelectionState() {
-  return { model: null, reasoningEffort: null, verified: true };
+export function createSelectionState() {
+  return { model: null, reasoningEffort: null, verified: true, permissionMode: PERMISSION_MODE_DEFAULT, planMode: false };
 }
 
 function buildSessionState(catalog, threadRow) {
@@ -485,83 +679,6 @@ function mapPromptBlocks(blocks) {
   return { parts, titleText: titleText.trim() };
 }
 
-function getActiveMessages(thread, messages) {
-  const list = Array.isArray(messages) ? messages : [];
-  const hasActivePath = Boolean(thread.metadata) && Array.isArray(thread.metadata.activePath);
-  if (hasActivePath) {
-    const pathIds = thread.metadata.activePath.filter((id) => typeof id === 'string' && id);
-    if (pathIds.length === 0) return [];
-    const byId = new Map();
-    for (const message of list) {
-      if (!isPlainObject(message) || message.threadId !== thread.id) continue;
-      if (typeof message.id !== 'string' || !message.id) continue;
-      byId.set(message.id, message);
-    }
-    const ordered = [];
-    for (const id of pathIds) {
-      const message = byId.get(id);
-      if (!message) throw almaError('Alma thread history is incomplete', 'ALMA_BAD_RESPONSE');
-      if (message.parentToolCallId) continue;
-      ordered.push(message);
-    }
-    return ordered;
-  }
-  return list
-    .filter((message) => isPlainObject(message) && message.threadId === thread.id && !message.parentToolCallId)
-    .slice()
-    .sort((a, b) => {
-      const at = typeof a.timestamp === 'string' ? a.timestamp : '';
-      const bt = typeof b.timestamp === 'string' ? b.timestamp : '';
-      if (at !== bt) return at < bt ? -1 : 1;
-      const ai = typeof a.id === 'string' ? a.id : '';
-      const bi = typeof b.id === 'string' ? b.id : '';
-      return ai < bi ? -1 : ai > bi ? 1 : 0;
-    });
-}
-
-function buildReplay(thread, messages) {
-  const ordered = getActiveMessages(thread, messages);
-  const updates = [];
-  for (const message of ordered) {
-    const id = message.id;
-    if (typeof id !== 'string' || !id) continue;
-    const body = isPlainObject(message.message) ? message.message : null;
-    if (!body || typeof body.role !== 'string' || !Array.isArray(body.parts)) {
-      throw almaError('Alma returned an invalid message history', 'ALMA_BAD_RESPONSE');
-    }
-    if (body.role === 'user') {
-      for (const part of body.parts) {
-        if (!isPlainObject(part)) continue;
-        if (part.type === 'text' && typeof part.text === 'string' && part.text.length > 0) {
-          updates.push({ sessionUpdate: 'user_message_chunk', messageId: id, content: { type: 'text', text: part.text } });
-        } else if (part.type === 'file' && typeof part.url === 'string' && typeof part.mediaType === 'string') {
-          const match = /^data:(image\/[a-z0-9.+-]+);base64,(.+)$/i.exec(part.url);
-          if (match && match[2]) {
-            updates.push({ sessionUpdate: 'user_message_chunk', messageId: id, content: { type: 'image', mimeType: match[1], data: match[2] } });
-          }
-        }
-      }
-    } else if (body.role === 'assistant') {
-      for (let index = 0; index < body.parts.length; index++) {
-        const part = body.parts[index];
-        if (!isPlainObject(part)) continue;
-        if (part.type === 'text' && typeof part.text === 'string' && part.text.length > 0) {
-          updates.push({ sessionUpdate: 'agent_message_chunk', messageId: id, content: { type: 'text', text: part.text } });
-        } else if (part.type === 'reasoning' && typeof part.text === 'string' && part.text.length > 0) {
-          updates.push({ sessionUpdate: 'agent_thought_chunk', messageId: id, content: { type: 'text', text: part.text } });
-        } else if (isToolPart(part)) {
-          const toolCallId = typeof part.toolCallId === 'string' && part.toolCallId ? part.toolCallId : id + ':' + index;
-          const name = toolNameOf(part);
-          const update = { sessionUpdate: 'tool_call', toolCallId, title: name, name, status: mapToolStatus(part.state) };
-          if (part.input !== undefined) update.rawInput = part.input;
-          updates.push(update);
-        }
-      }
-    }
-  }
-  return updates;
-}
-
 function archiveMarker(sessionId) {
   return ' [alma-acp:' + createHash('sha256').update(sessionId, 'utf8').digest('hex').slice(0, 8) + ']';
 }
@@ -611,7 +728,15 @@ async function verifyOwnership({ record, cwd, endpoint, baseUrl, timeouts, signa
   return { workspace, thread, messages };
 }
 
-function buildCapabilities(hasStateDir) {
+function buildLodyExtensions(hasStateDir, turnSupport) {
+  const names = ['goal'];
+  if (hasStateDir) names.push('sessionHistory');
+  if (turnSupport.steer) names.push('steering');
+  if (turnSupport.cancelSubagent) names.push('subagents');
+  return names;
+}
+
+function buildCapabilities(hasStateDir, turnSupport) {
   return {
     loadSession: hasStateDir,
     promptCapabilities: { image: true, audio: false, embeddedContext: true },
@@ -621,13 +746,17 @@ function buildCapabilities(hasStateDir) {
       options: {},
       title: {},
       ...(hasStateDir ? { resume: {}, list: {}, fork: {} } : {}),
+      additionalDirectories: {},
     },
     _meta: {
       lody: {
         usage: { version: 1 },
         sessionTitle: { version: 1 },
         subagentEvents: { version: 1 },
-        ...(hasStateDir ? { forkAtTurn: { version: 1 }, sessionArchive: { version: 1, mode: 'title-marker' } } : {}),
+        goal: { version: 1, actions: ['clear'], controlActions: ['clear'] },
+        ...(turnSupport.steer ? { steering: { version: 1, transport: 'request', upstreamTurn: 'same', configPolicy: 'active' } } : {}),
+        ...(turnSupport.cancelSubagent ? { subagents: { version: 1, lifecycle: true, cancel: true } } : {}),
+        ...(hasStateDir ? { forkAtTurn: { version: 1 }, sessionHistory: { version: 1 }, sessionArchive: { version: 1, mode: 'title-marker' } } : {}),
       },
     },
   };
@@ -639,6 +768,11 @@ export function createAlmaBackend(options = {}) {
   const timeouts = resolveTimeouts(options.timeouts);
   const stateDir = resolveStateDir(options);
   const endpointKey = baseUrl.origin;
+  const turnCapabilities = resolveTurnCapabilities(options.turnCapabilities);
+  const factoryTurnSupport = turnCapabilities.steer || turnCapabilities.cancelSubagent
+    ? resolveTurnSupport(turnCapabilities, probeTurnSupport(baseUrl, timeouts))
+    : { steer: false, cancelSubagent: false };
+  const openNativeTools = resolveOpenNativeTools(options.openNativeTools);
   let turnSelectionPolicy = { requireExplicitSelection: false };
   const openSessions = new Map();
   const recordChains = new Map();
@@ -677,6 +811,8 @@ export function createAlmaBackend(options = {}) {
     if (signal !== undefined && (typeof signal !== 'object' || signal === null || typeof signal.aborted !== 'boolean')) {
       throw almaError('openSession signal must be an AbortSignal', 'ALMA_INVALID_PARAMS');
     }
+    const additionalDirectories = await resolveAdditionalDirectories(args.additionalDirectories, cwd);
+    rejectSystemPrompt(args.systemPrompt);
     checkAbort(signal);
     if (action === 'fork') {
       if (typeof args.sourceSessionId !== 'string' || !args.sourceSessionId) throw almaError('fork requires sourceSessionId', 'ALMA_INVALID_PARAMS');
@@ -693,6 +829,8 @@ export function createAlmaBackend(options = {}) {
     let threadInfo = null;
     let replay;
     let state;
+    const titleState = { applied: null, explicit: false };
+    let sessionTurnSupport = { steer: false, cancelSubagent: false };
 
     if (action === 'new') {
       if (stateDir) {
@@ -794,6 +932,119 @@ export function createAlmaBackend(options = {}) {
     }
     checkAbort(signal);
 
+    async function currentThread(threadSignal) {
+      checkAbort(threadSignal);
+      const info = internalSession.getThreadInfo();
+      if (!info || typeof info.threadId !== 'string' || !info.threadId || typeof info.workspaceId !== 'string' || !info.workspaceId) {
+        throw almaError('This Alma session has no thread yet; send a message first', 'ALMA_INVALID_PARAMS');
+      }
+      const threads = await requestJson(
+        baseUrl,
+        'GET',
+        '/api/threads?ids=' + encodeURIComponent(info.threadId),
+        undefined,
+        { timeoutMs: timeouts.requestMs, signal: threadSignal }
+      );
+      checkAbort(threadSignal);
+      if (!Array.isArray(threads) || threads.length !== 1) throw almaError('Alma session was not found', 'ALMA_NOT_FOUND');
+      const thread = threads[0];
+      if (!isPlainObject(thread) || thread.id !== info.threadId || thread.workspaceId !== info.workspaceId) {
+        throw almaError('Alma session was not found', 'ALMA_NOT_FOUND');
+      }
+      return thread;
+    }
+
+    async function readGoalState(goalSignal) {
+      const thread = await currentThread(goalSignal);
+      const payload = await requestJson(
+        baseUrl,
+        'GET',
+        '/api/threads/' + encodeURIComponent(thread.id) + '/goal',
+        undefined,
+        { timeoutMs: timeouts.requestMs, signal: goalSignal }
+      );
+      checkAbort(goalSignal);
+      if (!isPlainObject(payload)) throw almaError('Alma returned an invalid goal response', 'ALMA_BAD_RESPONSE');
+      return goalSnapshot(payload.goal);
+    }
+
+    async function applyGoal(action, goalSignal) {
+      const denied = planGoalControl(null, action);
+      if (!denied.allowed) throw almaError(denied.message, denied.code);
+      if (action !== 'clear') throw almaError('Unsupported goal action: ' + action, 'ALMA_INVALID_PARAMS');
+      const thread = await currentThread(goalSignal);
+      const cleared = await requestJson(
+        baseUrl,
+        'DELETE',
+        '/api/threads/' + encodeURIComponent(thread.id) + '/goal',
+        undefined,
+        { timeoutMs: timeouts.requestMs, signal: goalSignal }
+      );
+      checkAbort(goalSignal);
+      if (!isPlainObject(cleared)) throw almaError('Alma returned an invalid goal response', 'ALMA_BAD_RESPONSE');
+      return { goal: null, cleared: typeof cleared.cleared === 'string' && cleared.cleared ? cleared.cleared : null };
+    }
+
+    async function readRunStatus(statusSignal) {
+      const thread = await currentThread(statusSignal);
+      const status = await requestJson(
+        baseUrl,
+        'GET',
+        '/api/threads/' + encodeURIComponent(thread.id) + '/run-status',
+        undefined,
+        { timeoutMs: timeouts.requestMs, signal: statusSignal }
+      );
+      checkAbort(statusSignal);
+      if (!isPlainObject(status)) throw almaError('Alma returned an invalid run status', 'ALMA_BAD_RESPONSE');
+      return status;
+    }
+
+    async function runLocalCommand(command, promptOptions) {
+      const commandSignal = promptOptions.signal;
+      const emit = async (line) => {
+        if (typeof promptOptions.onUpdate !== 'function') return;
+        await promptOptions.onUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: line } });
+      };
+      if (command.name === 'status') {
+        await emit(formatStatus(await readRunStatus(commandSignal)));
+        return { stopReason: 'end_turn' };
+      }
+      if (command.name === 'compact') {
+        throw almaError('Alma picks its own summary model for compaction and this adapter cannot bind it, so /compact is unavailable', 'ALMA_UNSUPPORTED');
+      }
+      if (command.action === 'show') {
+        await emit(formatGoal(await readGoalState(commandSignal)));
+        return { stopReason: 'end_turn' };
+      }
+      if (command.action === 'clear') {
+        const applied = await applyGoal('clear', commandSignal);
+        await emit(applied.cleared ? '目标已清除: ' + applied.cleared : '当前线程本来就没有目标。');
+        return { stopReason: 'end_turn' };
+      }
+      const denied = planGoalControl(null, command.action);
+      throw almaError(denied.message, denied.code);
+    }
+
+    async function announceFirstTitle(args) {
+      if (!args.title || titleState.explicit || titleState.applied !== null) return;
+      if (typeof args.onUpdate !== 'function') return;
+      let thread;
+      try {
+        thread = await currentThread(args.signal);
+      } catch {
+        return;
+      }
+      const current = typeof thread.title === 'string' ? thread.title.trim() : '';
+      if (!current) return;
+      titleState.applied = current;
+      if (current !== args.title) return;
+      try {
+        await args.onUpdate({ sessionUpdate: 'session_info_update', title: current, _meta: { lody: { titleSource: 'generated' } } });
+      } catch {}
+    }
+
+    titleState.applied = threadRow && typeof threadRow.title === 'string' && threadRow.title ? threadRow.title : null;
+
     const ledger = getUsageLedger(sessionId);
     let closed = false;
     let internalSession;
@@ -801,10 +1052,21 @@ export function createAlmaBackend(options = {}) {
       get configOptions() {
         return buildConfigOptions(catalog, state, turnSelectionPolicy.requireExplicitSelection === true);
       },
+      get availableCommands() {
+        return AVAILABLE_COMMANDS.map((command) => ({
+          ...command,
+          ...(command.input ? { input: { ...command.input } } : {}),
+        }));
+      },
       ...(action === 'load' ? { replay } : {}),
       async prompt(promptArgs) {
         const promptOptions = promptArgs === undefined ? {} : promptArgs;
         assertAllowedKeys(promptOptions, PROMPT_KEYS, 'prompt');
+        if (closed) throw almaError('Alma session is closed', 'ALMA_SESSION_CLOSED');
+        if (promptOptions.signal !== undefined) checkAbort(promptOptions.signal);
+        const client = resolvePromptClient(promptOptions.client);
+        const command = planLocalCommand({ text: promptOptions.text, blocks: promptOptions.blocks });
+        if (command) return runLocalCommand(command, promptOptions);
         let parts;
         let text;
         let titleText;
@@ -818,12 +1080,19 @@ export function createAlmaBackend(options = {}) {
           text = promptOptions.text;
           titleText = promptOptions.text;
         }
-        return internalSession.prompt({
-          ...(parts !== undefined ? { parts, titleText } : { text, titleText }),
+        const distilledTitle = distillTitle(titleText);
+        const onUpdate = promptOptions.onUpdate === undefined
+          ? undefined
+          : (update) => (shouldForwardTitleUpdate(update, titleState.explicit) ? promptOptions.onUpdate(update) : Promise.resolve());
+        const result = await internalSession.prompt({
+          ...(parts !== undefined ? { parts, titleText: distilledTitle } : { text, titleText: distilledTitle }),
+          ...(client ? { client } : {}),
           signal: promptOptions.signal,
-          onUpdate: promptOptions.onUpdate,
+          onUpdate,
           onNotification: promptOptions.onNotification,
         });
+        await announceFirstTitle({ title: distilledTitle, onUpdate, signal: promptOptions.signal });
+        return result;
       },
       async cancel() {
         return internalSession.cancel();
@@ -839,8 +1108,17 @@ export function createAlmaBackend(options = {}) {
         assertAllowedKeys(configOptions, CONFIG_KEYS, 'setConfigOption');
         if (closed) throw almaError('Alma session is closed', 'ALMA_SESSION_CLOSED');
         if (configOptions.signal !== undefined) checkAbort(configOptions.signal);
-        if (typeof configOptions.configId !== 'string' || typeof configOptions.value !== 'string') {
-          throw almaError('setConfigOption requires string configId and value', 'ALMA_INVALID_PARAMS');
+        if (typeof configOptions.configId !== 'string' || !configOptions.configId) {
+          throw almaError('setConfigOption requires a configId', 'ALMA_INVALID_PARAMS');
+        }
+        if (configOptions.configId === 'plan_mode') {
+          if (typeof configOptions.value !== 'boolean') {
+            throw almaError('setConfigOption requires a boolean plan_mode value', 'ALMA_INVALID_PARAMS');
+          }
+          throw almaError('Alma has no controllable read-only plan mode for this session', 'ALMA_UNSUPPORTED');
+        }
+        if (typeof configOptions.value !== 'string') {
+          throw almaError('setConfigOption requires a string value for ' + configOptions.configId, 'ALMA_INVALID_PARAMS');
         }
         if (!catalog || catalog.models.length === 0) throw almaError('Alma model options are unavailable', 'ALMA_INVALID_PARAMS');
         const options = buildConfigOptions(catalog, state, turnSelectionPolicy.requireExplicitSelection === true);
@@ -855,14 +1133,72 @@ export function createAlmaBackend(options = {}) {
           normalizeSelection(catalog, state);
         } else if (configOptions.configId === 'reasoning_effort') {
           state.reasoningEffort = configOptions.value === '' ? null : configOptions.value;
+        } else if (configOptions.configId === 'permission_mode') {
+          state.permissionMode = configOptions.value;
         }
         return { configOptions: buildConfigOptions(catalog, state, turnSelectionPolicy.requireExplicitSelection === true) };
+      },
+      async steer(steerArgs) {
+        const args = steerArgs === undefined ? {} : steerArgs;
+        assertAllowedKeys(args, STEER_KEYS, 'steer');
+        if (closed) throw almaError('Alma session is closed', 'ALMA_SESSION_CLOSED');
+        if (!sessionTurnSupport.steer) throw almaError('Alma steering is not wired into this backend', 'ALMA_UNSUPPORTED');
+        if (typeof args.steerId !== 'string' || !args.steerId || args.steerId.length > 512) {
+          throw almaError('steer requires a non-empty steerId', 'ALMA_INVALID_PARAMS');
+        }
+        const signal = resolveSignal(args.signal, 'steer');
+        const mapped = mapPromptBlocks(args.blocks);
+        const result = await internalSession.steer({ steerId: args.steerId, parts: mapped.parts, signal });
+        if (!isPlainObject(result) || (result.outcome !== 'injected' && result.outcome !== 'failed')) {
+          throw almaError('Alma steering returned an invalid outcome', 'ALMA_BAD_RESPONSE');
+        }
+        return { outcome: result.outcome };
+      },
+      async cancelSubagent(cancelArgs) {
+        const args = cancelArgs === undefined ? {} : cancelArgs;
+        assertAllowedKeys(args, CANCEL_SUBAGENT_KEYS, 'cancelSubagent');
+        if (closed) throw almaError('Alma session is closed', 'ALMA_SESSION_CLOSED');
+        if (!sessionTurnSupport.cancelSubagent) throw almaError('Alma subagent cancellation is not wired into this backend', 'ALMA_UNSUPPORTED');
+        if (typeof args.taskId !== 'string' || !args.taskId || args.taskId.length > 512) {
+          throw almaError('cancelSubagent requires a non-empty taskId', 'ALMA_INVALID_PARAMS');
+        }
+        if (args.reason !== undefined && (typeof args.reason !== 'string' || args.reason.length > 500)) {
+          throw almaError('cancelSubagent reason must be a string of at most 500 characters', 'ALMA_INVALID_PARAMS');
+        }
+        const signal = resolveSignal(args.signal, 'cancelSubagent');
+        await internalSession.cancelSubagent({
+          taskId: args.taskId,
+          ...(args.reason !== undefined ? { reason: args.reason } : {}),
+          signal,
+        });
+        return {};
+      },
+      async goal(goalArgs) {
+        const args = goalArgs === undefined ? {} : goalArgs;
+        assertAllowedKeys(args, GOAL_KEYS, 'goal');
+        if (closed) throw almaError('Alma session is closed', 'ALMA_SESSION_CLOSED');
+        const action = args.action;
+        if (action !== 'set' && action !== 'pause' && action !== 'resume' && action !== 'clear') {
+          throw almaError('goal action must be set, pause, resume or clear', 'ALMA_INVALID_PARAMS');
+        }
+        const signal = args.signal;
+        if (signal !== undefined && (typeof signal !== 'object' || signal === null || typeof signal.aborted !== 'boolean')) {
+          throw almaError('goal signal must be an AbortSignal', 'ALMA_INVALID_PARAMS');
+        }
+        const denied = planGoalControl(null, action);
+        if (!denied.allowed) throw almaError(denied.message, denied.code);
+        if (args.objective !== undefined) throw almaError('objective is only valid for goal set', 'ALMA_INVALID_PARAMS');
+        await applyGoal(action, signal);
+        return { goal: null };
       },
       async setTitle(titleArgs) {
         const titleOptions = titleArgs === undefined ? {} : titleArgs;
         assertAllowedKeys(titleOptions, TITLE_KEYS, 'setTitle');
         if (closed) throw almaError('Alma session is closed', 'ALMA_SESSION_CLOSED');
-        return internalSession.setTitle({ title: titleOptions.title, signal: titleOptions.signal });
+        const renamed = await internalSession.setTitle({ title: titleOptions.title, signal: titleOptions.signal });
+        titleState.explicit = true;
+        if (renamed && typeof renamed.title === 'string' && renamed.title) titleState.applied = renamed.title;
+        return renamed;
       },
     };
     internalSession = createAlmaSession({
@@ -872,7 +1208,14 @@ export function createAlmaBackend(options = {}) {
       timeouts,
       signal,
       ...(threadInfo ? { threadId: threadInfo.threadId, workspaceId: threadInfo.workspaceId, workspacePath: threadInfo.workspacePath } : {}),
-      getTurnOptions: () => ({ model: state.model, reasoningEffort: state.reasoningEffort, verified: state.model ? state.verified : true }),
+      getTurnOptions: () => ({
+        model: state.model,
+        reasoningEffort: state.reasoningEffort,
+        verified: state.model ? state.verified : true,
+        permissionMode: state.permissionMode,
+        planMode: state.planMode,
+        additionalDirectories,
+      }),
       ...(stateDir && action === 'new'
         ? {
             ensureRecord: async (info) => {
@@ -888,10 +1231,12 @@ export function createAlmaBackend(options = {}) {
             },
           }
         : {}),
+      ...(openNativeTools ? { openNativeTools } : {}),
       requireExplicitSelection: turnSelectionPolicy.requireExplicitSelection === true,
       initialTitle: threadRow && typeof threadRow.title === 'string' ? threadRow.title : undefined,
       usageLedger: ledger,
     });
+    sessionTurnSupport = resolveTurnSupport(turnCapabilities, internalSession);
     openSessions.set(sessionId, session);
     return session;
   }
@@ -1071,8 +1416,52 @@ export function createAlmaBackend(options = {}) {
     return {};
   }
 
+  async function readHistory(rawArgs) {
+    const args = rawArgs === undefined ? {} : rawArgs;
+    assertAllowedKeys(args, HISTORY_KEYS, 'readHistory');
+    if (!stateDir) throw almaError('Alma session persistence is not enabled', 'ALMA_UNSUPPORTED');
+    if (typeof args.sessionId !== 'string' || !args.sessionId) throw almaError('readHistory requires sessionId', 'ALMA_INVALID_PARAMS');
+    const signal = args.signal;
+    if (signal !== undefined && (typeof signal !== 'object' || signal === null || typeof signal.aborted !== 'boolean')) {
+      throw almaError('readHistory signal must be an AbortSignal', 'ALMA_INVALID_PARAMS');
+    }
+    checkAbort(signal);
+    if (openSessions.has(args.sessionId)) {
+      throw almaError('Session is already open; its history is replayed by load', 'ALMA_INVALID_PARAMS');
+    }
+    const record = await readRecord(stateDir, args.sessionId);
+    if (!record) throw almaError('Alma session was not found', 'ALMA_NOT_FOUND');
+    if (record.endpoint !== endpointKey) throw almaError('Alma session was not found', 'ALMA_NOT_FOUND');
+    if (!workspacePathMatches(record.workspacePath, record.cwd)) throw almaError('Alma session was not found', 'ALMA_NOT_FOUND');
+    const verified = await verifyOwnership({
+      record,
+      cwd: record.cwd,
+      endpoint: endpointKey,
+      baseUrl,
+      timeouts,
+      signal,
+      needMessages: true,
+      rejectBusy: false,
+    });
+    const result = buildHistoryResult(verified.thread, verified.messages);
+    return buildHistoryResponse({
+      sessionId: record.sessionId,
+      threadId: record.threadId,
+      title: verified.thread.title,
+      updates: result.updates,
+      messageCount: result.messageCount,
+    });
+  }
+
   return {
-    agentCapabilities: buildCapabilities(Boolean(stateDir)),
+    agentCapabilities: buildCapabilities(Boolean(stateDir), factoryTurnSupport),
+    lodySupport: {
+      permissionMode: true,
+      planMode: false,
+      client: true,
+      extensions: buildLodyExtensions(Boolean(stateDir), factoryTurnSupport),
+    },
+    readHistory,
     openSession,
     listSessions,
     setTitle,
