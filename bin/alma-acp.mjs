@@ -46,7 +46,8 @@ function usageText() {
     "--check-model 只能与 --check 同用，只读核对当时 tool 与 memory 两项模型是否等于给定型号，",
     "并显示各自是否自动选择；不输出服务返回的真实型号、原始响应或错误正文。",
     "该结果只是当时这两项的快照，未核对技能、压缩、路由等其他路径，不授权实聊。",
-    "只有两项均可核实且与给定型号精确相等时返回 0，其余非匹配状态返回非零。",
+    "--check-model 不能与 --help、--version、-h、-v 混用；混用直接拒绝，退出码 2，不会跳过诊断返回 0。",
+    "只有两项均可核实且与给定型号精确相等时返回 0，其余非匹配状态返回非零，参数错误返回 2。",
     "",
     "完整中文说明与限制见: " + USAGE_PATH,
     "（包内相对路径 docs/usage.txt）",
@@ -111,7 +112,10 @@ function parseArgs(argv) {
     }
     throw new Error("未知参数: " + arg);
   }
-  if (options.checkModel !== undefined && !options.check) throw new Error("--check-model 只能与 --check 一起使用");
+  if (options.checkModel !== undefined) {
+    if (!options.check) throw new Error("--check-model 只能与 --check 一起使用");
+    if (options.help || options.version) throw new Error("--check-model 不能与 --help 或 --version 一起使用");
+  }
   return options;
 }
 

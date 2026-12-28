@@ -1,6 +1,5 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFile } from "node:child_process";
@@ -34,14 +33,6 @@ async function runCli(args, timeout = 10000) {
       timedOut: err.killed === true || err.signal === "SIGTERM",
     };
   }
-}
-
-async function closedPort() {
-  const server = http.createServer();
-  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const port = server.address().port;
-  await new Promise((resolve) => server.close(resolve));
-  return port;
 }
 
 test("the model diagnostic plans only the two read-only Alma endpoints", () => {
@@ -131,7 +122,7 @@ test("only two verified exact matches pass the aggregate decision", () => {
   for (const results of rejected) assert.equal(auxModelCheckMatched(results), false);
 });
 
-test("model checks reuse endpoint validation and map request failures to unknown", async () => {
+test("model checks reuse endpoint validation and map failed requests to unknown for both endpoints", async () => {
   await assert.rejects(
     () => checkAuxModels({ host: "0.0.0.0", port: 23001, expectedModel: MODEL, timeoutMs: 500 }),
     (err) => err.code === "ALMA_INVALID_ENDPOINT"
@@ -144,12 +135,14 @@ test("model checks reuse endpoint validation and map request failures to unknown
     () => checkAuxModels({ host: "127.0.0.1", port: 23001, expectedModel: MODEL, timeouts: { requestMs: 0 } }),
     (err) => err.code === "ALMA_INVALID_ARGUMENT"
   );
-  const port = await closedPort();
+  const controller = new AbortController();
+  controller.abort();
   const unavailable = await checkAuxModels({
     host: "127.0.0.1",
-    port,
+    port: 23001,
     expectedModel: MODEL,
     timeoutMs: 1000,
+    signal: controller.signal,
   });
   assert.deepEqual(unavailable, {
     tool: { status: "unknown", autoSelected: null },
@@ -177,11 +170,32 @@ test("invalid check-model usage fails fast instead of starting ACP", async () =>
   }
 });
 
+test("check-model cannot be mixed with help or version flags", async () => {
+  const cases = [
+    ["--check", "--check-model", MODEL, "--help"],
+    ["--help", "--check", "--check-model", MODEL],
+    ["--check", "--check-model", MODEL, "-h"],
+    ["-h", "--check", "--check-model", MODEL],
+    ["--check", "--check-model", MODEL, "--version"],
+    ["--version", "--check", "--check-model", MODEL],
+    ["--check", "--check-model", MODEL, "-v"],
+    ["-v", "--check", "--check-model", MODEL],
+  ];
+  for (const args of cases) {
+    const result = await runCli(args, 5000);
+    assert.equal(result.timedOut, false, JSON.stringify(args));
+    assert.equal(result.code, 2, JSON.stringify(args));
+    assert.equal(result.stdout, "", JSON.stringify(args));
+    assert.match(result.stderr, /不能与/, JSON.stringify(args));
+    assert.equal(result.stderr.includes(MODEL), false, JSON.stringify(args));
+  }
+});
+
 test("help explains the two-item snapshot boundary and no chat authorization", async () => {
   const result = await runCli(["--help"], 5000);
   assert.equal(result.code, 0);
   assert.equal(result.stderr, "");
-  for (const token of ["--check-model", "快照", "技能", "压缩", "路由", "不授权"]) {
+  for (const token of ["--check-model", "快照", "技能", "压缩", "路由", "不授权", "--version"]) {
     assert.ok(result.stdout.includes(token), token);
   }
 });
@@ -195,13 +209,13 @@ test("ordinary --check stays a single health check without model diagnostics", a
   assert.doesNotMatch(result.stdout, /tool:|memory:|自动选择/);
 });
 
-test("check-model stops after health failure without printing model lines", async () => {
-  const port = await closedPort();
-  const result = await runCli(["--check", "--host", "127.0.0.1", "--port", String(port), "--check-model", MODEL], 10000);
+test("check-model local non-loopback rejection prints no model lines or error body", async () => {
+  const result = await runCli(["--check", "--host", "0.0.0.0", "--port", "23001", "--check-model", MODEL], 10000);
   assert.equal(result.timedOut, false);
   assert.equal(result.code, 1);
   assert.equal(result.stdout, "");
-  assert.match(result.stderr, /check failed/);
+  assert.equal(result.stderr, "alma-acp: check failed (ALMA_INVALID_ENDPOINT)\n");
+  assert.equal(result.stderr.includes(MODEL), false);
 });
 
 test("real CLI reports only the two snapshot lines and follows the exact-match exit rule", async () => {

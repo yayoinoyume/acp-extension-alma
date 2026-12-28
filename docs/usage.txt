@@ -40,6 +40,8 @@ JSON-RPC 帧，诊断信息写 stderr。
 辅助模型只读诊断（--check-model）:
 - 必须同时带 --check；缺值、空白、重复或不带 --check 都直接拒绝（退出码 2），
   不会退回启动 ACP stdio 模式。
+- 不得与 --help、--version、-h、-v 混用；混用一律拒绝（退出码 2），
+  不会因为帮助或版本先返回 0 而跳过诊断。普通 --help/--version 不受影响。
 - 先做一次普通健康探测；健康成功后分别只读请求官方端点
   GET /api/tool-model 与 GET /api/tool-model/memory，不访问 /api/tool-model/test
   或任何生成、测试端点，不创建会话或线程，不发送任何模型请求。
@@ -139,8 +141,8 @@ src/alma/*.mjs、docs/usage.txt 与 docs/lody-*.txt（四份组内说明）。
 九、常见错误
 ------------
 - Alma endpoint must point at a loopback address：--host 不是回环地址。
-- --check-model 只能与 --check 一起使用 / 缺少参数值 / 只能指定一次 / 不能包含空白：
-  参数被拒绝，退出码 2，不会启动 ACP。
+- --check-model 只能与 --check 一起使用 / 缺少参数值 / 只能指定一次 / 不能包含空白 /
+  不能与 --help、--version、-h、-v 混用：参数被拒绝，退出码 2，不会启动 ACP。
 - Alma request failed ... ECONNREFUSED：Alma 未启动或端口不对，先用 --check 探测。
 - Alma session was not found：记录不存在，或端点/cwd/工作区/线程不匹配。
 - Alma model options are unavailable：/api/models 不可用，先恢复目录再选型号。
