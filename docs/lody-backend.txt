@@ -35,11 +35,15 @@ ACP 协议分发、MCP、回合与原生工具分别由 ACP / TURN / TOOLS 组�
   additionalDirectories?, systemPrompt? })
   initialConfig 允许 model、reasoning_effort（字符串）、permission_mode（ask|auto|deny）、plan_mode（布尔）。
   additionalDirectories：绝对路径数组，最多 16 项，去重，必须是真实目录；cwd 与每个条目都先做 realpath，
+  本组已不再声明 sessionCapabilities.additionalDirectories（Alma 线程是单工作区，没有真正可消费的第二根），
+  ACP 因此对非空输入直接以 -32602 拒绝；后端保留同一校验只为防直接调用方，不做“宣告了但没用上”。
   再按真实路径判定“cwd 之下或同一仓库根”，符号链接指向外部目录一律以 ALMA_UNSUPPORTED 拒绝，
   绝不当成第二个可访问根（cwd 自身不可解析时报 ALMA_INVALID_PARAMS）。
   systemPrompt：Alma 线程接口没有逐会话系统提示通道，非空值以 ALMA_UNSUPPORTED 明确拒绝（列入上游限制）。
-- session.configOptions：model、按模型能力出现的 reasoning_effort，以及 permission_mode（category=_permission，
-  选项 Ask/Auto/Deny，默认 Ask）。plan_mode 不下发，因为无法核实只读机制。
+- session.configOptions：model 与按模型能力出现的 reasoning_effort（仅 /api/models 可用时），
+  以及 permission_mode（category=_permission，选项 Ask/Auto/Deny，默认 Ask）。
+  permission_mode 恒定存在：/api/models 为空时仍可把本会话收紧到 deny。
+  plan_mode 不下发，因为无法核实只读机制。
 - session.setConfigOption({ configId, value, signal })：permission_mode 只接受字符串值；plan_mode 只做类型校验，
   任何布尔值都以 ALMA_UNSUPPORTED 说明不可控。其它未知 configId 仍报错。
 - session.availableCommands：ACP AvailableCommand 数组，当前为 status、goal（含 input.hint）；/compact 不宣告（见第四节）。
@@ -70,7 +74,7 @@ ACP 协议分发、MCP、回合与原生工具分别由 ACP / TURN / TOOLS 组�
   goal{version:1,actions:[clear],controlActions:[clear]}（不列 promptActions；pause/resume/set 都不宣称），
   持久化开启时再加 forkAtTurn、sessionHistory、sessionArchive(mode=title-marker)。
   不宣告 compaction：本版本无法证明摘要模型与会话已核实模型一致（见第四节）。
-- 会话级 getTurnOptions() 返回 { model, reasoningEffort, verified, permissionMode, planMode, additionalDirectories }。
+- 会话级 getTurnOptions() 返回 { model, reasoningEffort, verified, permissionMode, planMode }。
 - backend.lodySupport = { permissionMode: true, planMode: false, client: true, extensions: [...] }；
   extensions 不是 _meta.lody 的键清单，而是“本轮新接线功能”的子集，只允许 steering、tasks、subagents、
   goal、sessionHistory 这五个名字（ACP 侧 extensions 白名单）。当前实际输出：
@@ -123,8 +127,8 @@ ACP 协议分发、MCP、回合与原生工具分别由 ACP / TURN / TOOLS 组�
 - ACP（7e7742d0 已接）：projectLodyExtensions 已投影 goal/sessionHistory；handleHistoryRead 已分发
   _lody/session/history/read（逐条 session/update 后返回 {}）；handleGoal 已分发 _lody/session/goal；
   available_commands_update 已在 session/new 与通知里合并 availableCommands；session_info_update 已透出。
-  剩余点：本组声明了 sessionCapabilities.additionalDirectories，ACP 若只投影已知键则仍不会下发，
-  需要编排者确认；systemPrompt 本组明确不支持，不应声明。
+  已决：本组不再声明 sessionCapabilities.additionalDirectories（无力真正消费），ACP 对非空输入直接拒绝；
+  systemPrompt 本组明确不支持，也不声明。
 - TURN：在 prompt 开头与型号同一时刻取一次 getTurnOptions()，把 permissionMode/planMode 传给
   options.openNativeTools 的入参，并对 deny 强制 noTools。集成时创建后端须传
   turnCapabilities: { steer: <真实实现是否有 steer>, cancelSubagent: <真实实现是否有 cancelSubagent> }，
@@ -150,11 +154,12 @@ permission_mode 与 goal 快照映射；不启动假服务、不建线程、不�
 - /goal set、/goal pause、/goal resume 与 /compact 一律不执行：set 会启动不经过本适配器权限的 Alma 目标回合；
   pause/resume 无法证明只切换暂停位（Alma 的 GET→PUT 窗口会重建目标并可能起回合）；compact 无法绑定摘要模型。
   四者都只给明确错误与替代（在 Alma 自己界面里操作），并列为上游限制。
-- additionalDirectories 按 realpath 判定，但仍只做校验与透传（Alma 线程是单工作区），
-  不把目录字符串当作已授予的访问权；本组已在 sessionCapabilities 声明，ACP 是否投影待确认。
+- additionalDirectories 按 realpath 判定，但仍只做校验（Alma 线程是单工作区），
+  不把目录字符串当作已授予的访问权；本组已撤销该能力宣告，ACP 对非空输入明确拒绝。
 - 额外目录与 systemPrompt 的宿主侧真实传参形态、goal/compact/history 在真实 Lody 界面的可见结果，均未真机验证。
-- steering / subagents 本分支不宣告：当前相邻工厂 createAlmaSession 还没有这两个方法，能力探针因此返回 false。
-  TURN 分支合入并提供方法、且集成方传 turnCapabilities 后才会宣告，属于跨组接线点而不是本分支缺陷。
+- steering 已由 CLI 入口传 turnCapabilities: { steer: true } 接线：后端用无副作用探针确认
+  createAlmaSession 真的暴露 steer 后才宣告；cancelSubagent 仍为 false，因为原生 Task 停用，
+  不凭方法存在宣称可发起或可读子任务。
 - 首次标题通知需要额外一次只读线程查询：成功后不再重复；线程标题为空时下一轮还会再查一次（只读）。
   若该查询持续失败，标题仍由 Alma 的既有事件兜底。
 - 压缩摘要模型、Alma 自动标题模型都由 Alma 自己的全局设置决定，本适配器只能拒绝在未核实/deny 时触发，

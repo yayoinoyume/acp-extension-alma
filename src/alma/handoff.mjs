@@ -106,10 +106,6 @@ export function createHandoffState(input) {
   function remember(requestId) {
     settled.delete(requestId);
     settled.set(requestId, clock());
-    while (settled.size > SETTLED_LIMIT) {
-      const oldest = settled.keys().next().value;
-      settled.delete(oldest);
-    }
   }
 
   function claim(request) {
@@ -121,6 +117,7 @@ export function createHandoffState(input) {
     if (typeof requestThread !== 'string' || !requestThread) return false;
     if (requestThread !== input.threadId) return false;
     if (pending.has(requestId) || settled.has(requestId)) return false;
+    if (settled.size >= SETTLED_LIMIT) return false;
     pending.set(requestId, { deadline: clock() + ttl, responding: false, attempted: false });
     return true;
   }
@@ -364,17 +361,17 @@ function buildAnswers(content, questions) {
 export function buildQuestionResponse(requestId, raw, rawQuestions) {
   if (typeof requestId !== 'string' || !requestId) throw almaError('Question response requires a requestId', 'ALMA_INVALID_PARAMS');
   const declined = { requestId, response: { action: 'decline', answers: [] } };
-  if (!isPlainObject(raw)) return declined;
+  if (!isPlainObject(raw)) return { ...declined, problem: 'the host returned no answer object' };
   if (raw.action === 'decline') return declined;
   if (raw.action === 'cancel') return { requestId, response: { action: 'cancel', answers: [] } };
-  if (raw.action !== 'accept') return declined;
+  if (raw.action !== 'accept') return { ...declined, problem: 'the host answer was not recognised' };
   let questions;
   try {
     questions = normalizeQuestions(rawQuestions);
-  } catch {
-    return declined;
+  } catch (err) {
+    return { ...declined, problem: err && typeof err.message === 'string' ? sanitizeSnippet(err.message, 200) : 'Alma sent an unusable question form' };
   }
   const answers = buildAnswers(raw.content, questions);
-  if (!answers) return declined;
+  if (!answers) return { ...declined, problem: 'the host answer did not match the question form' };
   return { requestId, response: { action: 'accept', answers } };
 }

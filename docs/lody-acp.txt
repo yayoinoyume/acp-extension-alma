@@ -27,6 +27,8 @@ initialize 返回的 agentCapabilities 由后端能力与客户端能力求交�
 - 没有 lodySupport 时，新增扩展能力一律不宣告，相关方法返回 -32601。
 - additionalDirectories / systemPrompt 只有在后端 sessionCapabilities 声明、且
   lodySupport 表明已接入本套联动时才向宿主宣告；未宣告的参数请求保持明确拒绝。
+  当前真实后端两者都不声明：additionalDirectories 因 Alma 单工作区无法真正消费已撤销宣告，
+  非空输入一律 -32602；systemPrompt 无逐会话通道。
 - compaction、worktreeProject、tasks.list、subagents.list/output、rate_limits/get
   没有可调用的控制契约，不宣告；MCP http/sse 仍不宣告。
 

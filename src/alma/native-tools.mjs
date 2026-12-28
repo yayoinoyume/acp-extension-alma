@@ -23,6 +23,8 @@ const COMMAND_RESTRICTION =
 const QUESTION_REASON = '提问表单通道不可用：Alma 提问订阅未建立，未启用 AskUserQuestion';
 const ELICIT_REASON = '提问表单通道不可用：宿主未协商 elicitation 能力，未启用 AskUserQuestion';
 const READ_ONLY_TAIL = '仅保留只读工具';
+const NOTICE_MEMORY = 256;
+const noticeSeen = new Map();
 
 export const NATIVE_TOOL_SETS = Object.freeze({
   readOnly: Object.freeze(['Read', 'Glob', 'Grep', 'WebSearch', 'WebFetch']),
@@ -32,6 +34,20 @@ export const NATIVE_TOOL_SETS = Object.freeze({
 });
 
 export const CHANNEL_STATES = Object.freeze(['unavailable', 'unproven', 'confirmed']);
+
+export function shouldOfferQuestions(input) {
+  if (!isPlainObject(input)) throw almaError('Question channel input must be an object', 'ALMA_INVALID_PARAMS');
+  if (!Array.isArray(input.catalog)) throw almaError('Alma tool catalog must be an array', 'ALMA_INVALID_PARAMS');
+  const permissionMode = input.permissionMode === undefined ? 'ask' : input.permissionMode;
+  if (permissionMode !== 'ask' && permissionMode !== 'auto' && permissionMode !== 'deny') {
+    throw almaError('permissionMode must be ask, auto or deny', 'ALMA_INVALID_PARAMS');
+  }
+  const planMode = input.planMode === undefined ? false : input.planMode;
+  if (typeof planMode !== 'boolean') throw almaError('planMode must be a boolean', 'ALMA_INVALID_PARAMS');
+  if (typeof input.canElicit !== 'boolean') throw almaError('canElicit must be a boolean', 'ALMA_INVALID_PARAMS');
+  if (permissionMode === 'deny' || planMode || !input.canElicit) return false;
+  return input.catalog.some((name) => name === 'AskUserQuestion');
+}
 
 export function channelStateOf(evidence) {
   if (!isPlainObject(evidence)) throw almaError('Channel evidence must be an object', 'ALMA_INVALID_PARAMS');
@@ -171,7 +187,13 @@ export async function openNativeTools(raw) {
   const client = raw.client === undefined || raw.client === null ? null : raw.client;
   const canElicit = client !== null && typeof client.elicit === 'function';
   const notify = (note) => {
-    if (!note || typeof raw.onUpdate !== 'function') return;
+    if (!note) return;
+    if (raw.sessionId) {
+      if (noticeSeen.get(raw.sessionId) === note) return;
+      noticeSeen.set(raw.sessionId, note);
+      while (noticeSeen.size > NOTICE_MEMORY) noticeSeen.delete(noticeSeen.keys().next().value);
+    }
+    if (typeof raw.onUpdate !== 'function') return;
     try {
       raw.onUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '⚠ ' + note } });
     } catch {}
@@ -186,7 +208,7 @@ export async function openNativeTools(raw) {
     notify('工具目录读取失败（' + reason + '）：本轮不启用任何原生工具，普通对话可继续。');
     return { fields: { ...DENY_FIELDS }, close: async () => {} };
   }
-  const wantsQuestions = !planMode && canElicit;
+  const wantsQuestions = shouldOfferQuestions({ catalog, permissionMode, planMode, canElicit });
   const questionsWs = wantsQuestions ? await tryConnect(baseUrl, 'questions', raw.signal) : null;
   const questionsState = channelStateOf({ connected: questionsWs !== null && questionsWs.readyState === WS_OPEN, frames: false });
   if (questionsState === 'unavailable') closeSocket(questionsWs);
@@ -283,9 +305,12 @@ export async function openNativeTools(raw) {
       if (canElicit) {
         const params = buildElicitParams(request);
         const requestSignal = AbortSignal.any([signal, controller.signal]);
-        response = buildQuestionResponse(requestId, await client.elicit({ params, signal: requestSignal }), request.questions).response;
+        const built = buildQuestionResponse(requestId, await client.elicit({ params, signal: requestSignal }), request.questions);
+        if (built.problem) notify('提问表单不可用（' + built.problem + '）：已拒绝该提问，未改写任何答案。');
+        response = built.response;
       }
-    } catch {
+    } catch (err) {
+      notify('提问表单不可用（' + sanitizeSnippet(err && err.message ? err.message : String(err)) + '）：已拒绝该提问，未改写任何答案。');
       response = { action: 'decline', answers: [] };
     } finally {
       inflight.delete(requestId);

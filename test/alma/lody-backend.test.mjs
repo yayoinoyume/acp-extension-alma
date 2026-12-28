@@ -203,7 +203,7 @@ test('capabilities and lodySupport advertise only wired features', async (t) => 
   assert.equal(lody.subagents, undefined);
   assert.equal(backend.agentCapabilities.loadSession, true);
   assert.deepEqual(backend.agentCapabilities.sessionCapabilities.fork, {});
-  assert.deepEqual(backend.agentCapabilities.sessionCapabilities.additionalDirectories, {});
+  assert.equal('additionalDirectories' in backend.agentCapabilities.sessionCapabilities, false);
   assert.deepEqual(backend.lodySupport, {
     permissionMode: true,
     planMode: false,

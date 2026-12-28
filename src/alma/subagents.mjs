@@ -7,10 +7,19 @@ export function subagentSupport() {
   return { stream: ['text', 'thought', 'tool'], progress: false, outputRead: 'final_tail', cancel: true };
 }
 
-export function selectFinalParts(parts, alreadyStreamedText) {
+export function selectFinalEntries(parts, alreadyStreamedText) {
   if (!Array.isArray(parts)) return [];
-  if (!alreadyStreamedText) return parts;
-  return parts.filter((part) => isToolPart(part));
+  const entries = [];
+  for (let index = 0; index < parts.length; index++) {
+    const part = parts[index];
+    if (alreadyStreamedText && !isToolPart(part)) continue;
+    entries.push([index, part]);
+  }
+  return entries;
+}
+
+export function selectFinalParts(parts, alreadyStreamedText) {
+  return selectFinalEntries(parts, alreadyStreamedText).map((entry) => entry[1]);
 }
 
 function outputMarker(value) {
@@ -210,6 +219,11 @@ export function createSubagentRegistry(options = {}) {
     return typeof threadId === 'string' && task.threadId === threadId;
   }
 
+  function isRunning(taskId) {
+    const task = tasks.get(taskId);
+    return Boolean(task) && !TERMINAL_STATES.has(task.state);
+  }
+
   function close(taskId, state, reason) {
     const task = tasks.get(taskId);
     if (!task) return false;
@@ -249,5 +263,5 @@ export function createSubagentRegistry(options = {}) {
     return out;
   }
 
-  return { setThread, observeAdded, acceptDeltas, observeCompleted, observeTool, observeToolPart, observeToolDelta, openTools, owns, close, closeAll, get, live };
+  return { setThread, observeAdded, acceptDeltas, observeCompleted, observeTool, observeToolPart, observeToolDelta, openTools, owns, isRunning, close, closeAll, get, live };
 }

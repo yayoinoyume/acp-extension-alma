@@ -18,7 +18,7 @@ import {
   turnSelectionFields,
 } from './shared.mjs';
 import { createSteerRegistry } from './steering.mjs';
-import { createSubagentRegistry, selectFinalParts, subagentSupport } from './subagents.mjs';
+import { createSubagentRegistry, selectFinalEntries, subagentSupport } from './subagents.mjs';
 
 export async function probeAlma(options = {}) {
   const baseUrl = resolveEndpoint(options);
@@ -712,9 +712,8 @@ export function createAlmaSession(options = {}) {
     return observed.toolCallId;
   }
 
-  function emitSubagentParts(turn, runId, subagentMessageId, parts, marks) {
-    for (let index = 0; index < parts.length; index++) {
-      const part = parts[index];
+  function emitSubagentParts(turn, runId, subagentMessageId, entries, marks) {
+    for (const [index, part] of entries) {
       if (!part || typeof part !== 'object') continue;
       if (part.type === 'text') {
         if (typeof part.text !== 'string' || !part.text) continue;
@@ -771,19 +770,19 @@ export function createAlmaSession(options = {}) {
     const subagentMessageId = typeof context.subagentMessageId === 'string' && context.subagentMessageId ? context.subagentMessageId : null;
     if (type === 'subagent_message_added') {
       const added = subagents.observeAdded(data);
-      if (!added.task) return;
+      if (!added.task || !added.fresh) return;
       pushNotification(turn, '_lody/subagents/event', { version: 1, sessionId: options.sessionId, runId: added.task.taskId, type: 'snapshot', snapshot: subagentSnapshot(added.task) });
-      if (!added.fresh || !subagentMessageId) return;
+      if (!subagentMessageId) return;
       if (data.message && Array.isArray(data.message.parts)) {
         const marks = { textEmitted: false };
         subagentMarks.set(subagentMessageId, marks);
-        emitSubagentParts(turn, added.task.taskId, subagentMessageId, data.message.parts, marks);
+        emitSubagentParts(turn, added.task.taskId, subagentMessageId, data.message.parts.map((part, index) => [index, part]), marks);
       }
       return;
     }
     if (type === 'subagent_message_delta') {
       if (!subagentMessageId) return;
-      if (!subagents.get(context.taskId)) return;
+      if (!subagents.isRunning(context.taskId)) return;
       const fresh = subagents.acceptDeltas(subagentMessageId, data.deltas);
       if (fresh.length === 0) return;
       let marks = subagentMarks.get(subagentMessageId);
@@ -795,20 +794,22 @@ export function createAlmaSession(options = {}) {
       return;
     }
     if (type === 'subagent_message_completed') {
-      const task = subagents.get(context.taskId);
-      if (!task) return;
+      if (!subagents.isRunning(context.taskId)) {
+        if (subagentMessageId) subagentMarks.delete(subagentMessageId);
+        return;
+      }
       const marks = subagentMessageId ? subagentMarks.get(subagentMessageId) : null;
-      const finalParts = data.finalMessage ? selectFinalParts(data.finalMessage.parts, Boolean(marks && marks.textEmitted)) : [];
-      if (subagentMessageId && finalParts.length > 0) {
-        emitSubagentParts(turn, context.taskId, subagentMessageId, finalParts, marks || { textEmitted: false });
+      const finalEntries = data.finalMessage ? selectFinalEntries(data.finalMessage.parts, Boolean(marks && marks.textEmitted)) : [];
+      if (subagentMessageId && finalEntries.length > 0) {
+        emitSubagentParts(turn, context.taskId, subagentMessageId, finalEntries, marks || { textEmitted: false });
       }
       const leftover = subagents.openTools(context.taskId);
-      subagents.observeCompleted(data);
+      const closedTask = subagents.observeCompleted(data);
+      if (!closedTask.closed) return;
       for (const toolCallId of leftover) {
         emitSubagentOutput(turn, context.taskId, { sessionUpdate: 'tool_call_update', toolCallId, status: 'failed' });
       }
       if (subagentMessageId) subagentMarks.delete(subagentMessageId);
-      const closedTask = subagents.get(context.taskId) || task;
       pushNotification(turn, '_lody/subagents/event', {
         version: 1,
         sessionId: options.sessionId,

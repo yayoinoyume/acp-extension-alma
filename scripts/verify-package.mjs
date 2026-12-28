@@ -19,6 +19,10 @@ const workRoot = path.join(root, ".work");
 const expectedEntries = [
   "package/LICENSE",
   "package/bin/alma-acp.mjs",
+  "package/docs/lody-acp.txt",
+  "package/docs/lody-backend.txt",
+  "package/docs/lody-tools.txt",
+  "package/docs/lody-turn.txt",
   "package/docs/usage.txt",
   "package/package.json",
   "package/src/acp/blocks.mjs",
@@ -167,7 +171,7 @@ async function main() {
       .sort();
     assert.deepEqual(entries, expectedEntries);
     for (const entry of entries) {
-      assert.equal(/^package\/(test|scripts|\.work|\.git|docs\/(?!usage\.txt$))/.test(entry), false, "unexpected package entry: " + entry);
+      assert.equal(/^package\/(test|scripts|\.work|\.git|docs\/(?!usage\.txt$|lody-(acp|backend|tools|turn)\.txt$))/.test(entry), false, "unexpected package entry: " + entry);
     }
 
     execFileSync("tar", ["-xzf", tgzPath, "-C", unpackDir], { timeout: 15000, maxBuffer: 4 * 1024 * 1024 });

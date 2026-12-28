@@ -126,7 +126,7 @@ async function main() {
   }
   let backend;
   try {
-    backend = createAlmaBackend({ host: options.host, port: options.port, stateDir: options.stateDir, openNativeTools });
+    backend = createAlmaBackend({ host: options.host, port: options.port, stateDir: options.stateDir, openNativeTools, turnCapabilities: { steer: true } });
   } catch (err) {
     process.stderr.write("alma-acp: " + safeMessage(err) + "\n");
     process.exitCode = 1;

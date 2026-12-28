@@ -298,7 +298,17 @@ function backendLodyCapabilities(backend, client, lodySupport) {
   return out;
 }
 
-function backendCapabilities(backend, client, lodySupport) {
+export function effectivePermissionMode(sessionObject) {
+  const options = sessionObject && Array.isArray(sessionObject.configOptions) ? sessionObject.configOptions : null;
+  if (!options) return "ask";
+  for (const option of options) {
+    if (!isPlainObject(option) || option.id !== "permission_mode") continue;
+    if (typeof option.currentValue === "string" && PERMISSION_MODES.has(option.currentValue)) return option.currentValue;
+  }
+  return "ask";
+}
+
+export function backendCapabilities(backend, client, lodySupport) {
   const declared = backend.agentCapabilities;
   const prompt = isPlainObject(declared.promptCapabilities) ? declared.promptCapabilities : {};
   const session = isPlainObject(declared.sessionCapabilities) ? declared.sessionCapabilities : {};
@@ -1077,11 +1087,19 @@ export function serveAcp(options) {
     }
   }
 
+  async function refuseDeniedTool(session, active, emit, toolCallId, tool) {
+    const message = "Tool " + tool.qualifiedName + " was not executed: this session denies tools.";
+    await emit({ sessionUpdate: "tool_call_update", toolCallId, status: "failed", content: [toolTextContent(message)] });
+    await emit({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: message } });
+    return active.cancelled ? "cancelled" : "end_turn";
+  }
+
   async function executeToolCommand(session, active, emit, tool, args) {
     const toolCallId = "tool-" + randomUUID();
     const title = "Call tool " + tool.qualifiedName;
     const toolCall = { toolCallId, title, kind: "other", status: "pending", rawInput: args };
     await emit({ sessionUpdate: "tool_call", ...toolCall });
+    if (effectivePermissionMode(session.session) === "deny") return await refuseDeniedTool(session, active, emit, toolCallId, tool);
     if (active.cancelled) {
       await emit({ sessionUpdate: "tool_call_update", toolCallId, status: "failed", content: [toolTextContent("Tool call cancelled")] });
       return "cancelled";
@@ -1128,6 +1146,7 @@ export function serveAcp(options) {
       await emit({ sessionUpdate: "tool_call_update", toolCallId, status: "failed", content: [toolTextContent("Tool call cancelled")] });
       return "cancelled";
     }
+    if (effectivePermissionMode(session.session) === "deny") return await refuseDeniedTool(session, active, emit, toolCallId, tool);
     await emit({ sessionUpdate: "tool_call_update", toolCallId, status: "in_progress" });
     let result;
     try {

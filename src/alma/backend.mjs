@@ -467,16 +467,16 @@ function normalizeSelection(catalog, state) {
 }
 
 function buildConfigOptions(catalog, state, requireExplicitSelection) {
-  if (!catalog || catalog.models.length === 0) return [];
-  const modelOptions = [{ value: '', name: requireExplicitSelection ? 'No model selected' : 'Alma default' }];
-  for (const model of catalog.models) {
-    const option = { value: model.value, name: model.name };
-    if (model.description) option.description = model.description;
-    modelOptions.push(option);
-  }
-  const currentModel = typeof state.model === 'string' && modelOptions.some((option) => option.value === state.model) ? state.model : '';
-  const options = [
-    {
+  const options = [];
+  if (catalog && catalog.models.length > 0) {
+    const modelOptions = [{ value: '', name: requireExplicitSelection ? 'No model selected' : 'Alma default' }];
+    for (const model of catalog.models) {
+      const option = { value: model.value, name: model.name };
+      if (model.description) option.description = model.description;
+      modelOptions.push(option);
+    }
+    const currentModel = typeof state.model === 'string' && modelOptions.some((option) => option.value === state.model) ? state.model : '';
+    options.push({
       id: 'model',
       name: 'Model',
       description: 'Alma model used for subsequent messages',
@@ -484,26 +484,26 @@ function buildConfigOptions(catalog, state, requireExplicitSelection) {
       type: 'select',
       currentValue: currentModel,
       options: modelOptions,
-    },
-  ];
-  const selected = currentModel ? catalog.byValue.get(currentModel) : null;
-  const levels = selected && selected.reasoning ? selected.levels : [];
-  if (levels.length > 0) {
-    const levelOptions = [{ value: '', name: 'Alma default' }];
-    for (const level of levels) levelOptions.push({ value: level, name: level });
-    const currentEffort =
-      typeof state.reasoningEffort === 'string' && levelOptions.some((option) => option.value === state.reasoningEffort)
-        ? state.reasoningEffort
-        : '';
-    options.push({
-      id: 'reasoning_effort',
-      name: 'Reasoning effort',
-      description: 'Reasoning effort for the selected model',
-      category: 'thought_level',
-      type: 'select',
-      currentValue: currentEffort,
-      options: levelOptions,
     });
+    const selected = currentModel ? catalog.byValue.get(currentModel) : null;
+    const levels = selected && selected.reasoning ? selected.levels : [];
+    if (levels.length > 0) {
+      const levelOptions = [{ value: '', name: 'Alma default' }];
+      for (const level of levels) levelOptions.push({ value: level, name: level });
+      const currentEffort =
+        typeof state.reasoningEffort === 'string' && levelOptions.some((option) => option.value === state.reasoningEffort)
+          ? state.reasoningEffort
+          : '';
+      options.push({
+        id: 'reasoning_effort',
+        name: 'Reasoning effort',
+        description: 'Reasoning effort for the selected model',
+        category: 'thought_level',
+        type: 'select',
+        currentValue: currentEffort,
+        options: levelOptions,
+      });
+    }
   }
   options.push(buildPermissionOption(state));
   return options;
@@ -746,7 +746,6 @@ function buildCapabilities(hasStateDir, turnSupport) {
       options: {},
       title: {},
       ...(hasStateDir ? { resume: {}, list: {}, fork: {} } : {}),
-      additionalDirectories: {},
     },
     _meta: {
       lody: {
@@ -811,7 +810,7 @@ export function createAlmaBackend(options = {}) {
     if (signal !== undefined && (typeof signal !== 'object' || signal === null || typeof signal.aborted !== 'boolean')) {
       throw almaError('openSession signal must be an AbortSignal', 'ALMA_INVALID_PARAMS');
     }
-    const additionalDirectories = await resolveAdditionalDirectories(args.additionalDirectories, cwd);
+    await resolveAdditionalDirectories(args.additionalDirectories, cwd);
     rejectSystemPrompt(args.systemPrompt);
     checkAbort(signal);
     if (action === 'fork') {
@@ -1120,7 +1119,6 @@ export function createAlmaBackend(options = {}) {
         if (typeof configOptions.value !== 'string') {
           throw almaError('setConfigOption requires a string value for ' + configOptions.configId, 'ALMA_INVALID_PARAMS');
         }
-        if (!catalog || catalog.models.length === 0) throw almaError('Alma model options are unavailable', 'ALMA_INVALID_PARAMS');
         const options = buildConfigOptions(catalog, state, turnSelectionPolicy.requireExplicitSelection === true);
         const option = options.find((item) => item.id === configOptions.configId);
         if (!option) throw almaError('Unknown config option: ' + configOptions.configId, 'ALMA_INVALID_PARAMS');
@@ -1214,7 +1212,6 @@ export function createAlmaBackend(options = {}) {
         verified: state.model ? state.verified : true,
         permissionMode: state.permissionMode,
         planMode: state.planMode,
-        additionalDirectories,
       }),
       ...(stateDir && action === 'new'
         ? {
