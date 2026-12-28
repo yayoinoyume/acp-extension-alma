@@ -94,6 +94,12 @@ ACP 协议分发、MCP、回合与原生工具分别由 ACP / TURN / TOOLS 组�
   turnCapabilities 严格键校验、逐项布尔，默认全 false；它是集成组唯一需要从实际 TURN 实现传入的参数。
   后端会用一个无副作用的能力探针（同一 createAlmaSession 工厂、只创建不启动回合、随即 close）核对方法是否存在，
   标记与工厂任缺一项都不宣告、不提供服务。
+- createCliBackend({ host, port, stateDir, openNativeTools })：正式 CLI 入口（bin/alma-acp.mjs）与新增安全测试
+  共用的唯一生产装配函数。它只接收这四个键，不接收 turnCapabilities，也不从命令行参数、配置文件或环境变量
+  读取插话开关；正式入口的 turnCapabilities 因此恒为默认全 false：不宣告同轮插话，_lody/session/steer
+  在 ACP 能力门处以 -32601 拒绝，不抵达发送路径。其余接线（goal、标题、permission_mode、历史、工具钩子、
+  型号与权限配置项）照常。库层 createAlmaBackend 的 caller-declared turnCapabilities 旧机制保持不变，
+  只对显式传入的直接调用方生效。
 
 四、命令语义（真实执行，不做样子）
 ----------------------------------
@@ -171,9 +177,9 @@ ACP 协议分发、MCP、回合与原生工具分别由 ACP / TURN / TOOLS 组�
   已决：本组不再声明 sessionCapabilities.additionalDirectories（无力真正消费），ACP 对非空输入直接拒绝；
   systemPrompt 本组明确不支持，也不声明。
 - TURN：在 prompt 开头与型号同一时刻取一次 getTurnOptions()，把 permissionMode/planMode 传给
-  options.openNativeTools 的入参，并对 deny 强制 noTools。集成时创建后端须传
-  turnCapabilities: { steer: <真实实现是否有 steer>, cancelSubagent: <真实实现是否有 cancelSubagent> }，
-  这是本组唯一要求集成方新增传参的地方；传 false 或漏传只会退化，不会误宣告。
+  options.openNativeTools 的入参，并对 deny 强制 noTools。库层直接调用方若要启用插话或子任务终止，
+  仍须显式传 turnCapabilities: { steer, cancelSubagent }（默认全 false；传 false 或漏传只退化，不会误宣告）；
+  正式 CLI 入口固定在 createCliBackend 内不传，命令行参数与配置都无法开启。
   TURN 发 _lody/session/steer_applied 时必须严格匹配当前 sessionId 与已登记的 steerId。
 - TOOLS：fields 只覆盖 noTools/tools/enabledMCPServerIds/readOnly，permission_mode=deny 时必须关闭工具。
 
@@ -206,9 +212,11 @@ ACP 的 normalizeGoalSnapshot、createUpdateFilter，覆盖真实 Alma 字段、
 - 目标实时状态与用量的真实 Lody 实聊观察（同线程目标更新、清空、跨会话隔离、实际型号显示）尚未验证，
   待第二段真机验收；仅现有活动连接收到的目标事件可转发，空闲时与回合结束、连接关闭后的评估结果收不到，
   已有目标可用 /goal show 查询。
-- steering 已由 CLI 入口传 turnCapabilities: { steer: true } 接线：后端用无副作用探针确认
-  createAlmaSession 真的暴露 steer 后才宣告；cancelSubagent 仍为 false，因为原生 Task 停用，
-  不凭方法存在宣称可发起或可读子任务。
+- 正式 CLI 入口不再宣告同轮插话：createCliBackend 以默认关闭插话装配后端，能力中没有 steering，
+  未协商的 _lody/session/steer 在 ACP 能力门处以 -32601 拒绝，不会抵达发送路径；库层 createAlmaBackend
+  仍保留调用方显式 turnCapabilities 的旧机制（探针确认 createAlmaSession 真的暴露 steer 后才宣告），
+  只对直接调用方生效。原因见 docs/lody-turn.txt 第四节的竞态、两类回退与工具权限丢失。
+  cancelSubagent 仍为 false，因为原生 Task 停用，不凭方法存在宣称可发起或可读子任务。
 - 首次标题通知需要额外一次只读线程查询：成功后不再重复；线程标题为空时下一轮还会再查一次（只读）。
   若该查询持续失败，标题仍由 Alma 的既有事件兜底。
 - 压缩摘要模型、Alma 自动标题模型都由 Alma 自己的全局设置决定，本适配器只能拒绝在未核实/deny 时触发，

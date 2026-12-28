@@ -1469,3 +1469,7 @@ export function createAlmaBackend(options = {}) {
     setTurnSelectionPolicy,
   };
 }
+
+export function createCliBackend({ host, port, stateDir, openNativeTools } = {}) {
+  return createAlmaBackend({ host, port, stateDir, openNativeTools });
+}
