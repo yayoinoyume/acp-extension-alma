@@ -14,6 +14,8 @@ ACP 协议分发、MCP、回合与原生工具分别由 ACP / TURN / TOOLS 组�
   实际存在：GET/PUT/DELETE /api/threads/:id/goal、POST /api/threads/:id/compact、
   GET /api/threads/:threadId/run-status、GET /api/threads/:threadId/messages、/api/threads?ids=。
   goal 存在线程 metadata.goal，字段为 condition、setAt、turnsEvaluated、achievedAt?、pausedAt?。
+  已用 token 数在 tokensSpent；目标变化时 Alma 广播 goal_updated，数据为 { threadId, goal }，
+  goal 为 null 表示显式清除。
   PUT 带 paused 时，**仅在目标仍未完成（HV 为真）**的情况下只切换暂停位、不产生回合；已完成或已被清空的
   目标会落到“新建目标 + startGoalTurn”，即重建目标并可能启动回合。该接口没有原子条件更新（CAS），
   所以本适配器不提供 pause/resume（见第四节），只提供查看与清除。
@@ -28,6 +30,8 @@ ACP 协议分发、MCP、回合与原生工具分别由 ACP / TURN / TOOLS 组�
   走带外请求，其余由宿主改发 /goal 斜线命令文本。
   标题：session/update 的 session_info_update 带 title 与 _meta.lody.titleSource（explicit|generated|fallback|unset）；
   声明了 sessionTitle 能力后，不带来源标记的标题不被宿主采信。
+  宿主也消费 session_info_update._meta.lody.goal：字段缺失忽略，null 表示清空，目标对象按
+  objective、status、tokenBudget?、tokensUsed? 等校验，非法值丢弃；同一通知没有 title 就不改标题。
 
 三、公开接口（JS 对象，按方法名稳定）
 --------------------------------------
@@ -107,7 +111,26 @@ ACP 协议分发、MCP、回合与原生工具分别由 ACP / TURN / TOOLS 组�
   不会出现在宿主按钮里，也不能被当作“已支持”。
 - 命令执行前没有线程（还没发过消息）时明确报错，不会为了命令去建线程或调用模型。
 
-五、标题规则
+五、目标实时状态与用量
+------------------------
+- 活跃回合期间，Alma 经现有 WebSocket 发来所属线程的 goal_updated 帧（data.threadId 与 data.goal）。
+  适配器用与查询相同的 goalSnapshot 转换 data.goal，再经 pushUpdate 发 session_info_update，只带
+  _meta.lody.goal（不带 title、不带正文）：不会改标题，也不会把目标内容当成聊天消息。发送前仍经过
+  ACP 的 normalizeGoalSnapshot 过滤，宿主按目标快照消费。
+- 字段映射：condition → objective；pausedAt / achievedAt → status（active / paused / complete，achieved 优先）；
+  setAt（毫秒）→ createdAtEpochSeconds（向下取整到秒）；tokensSpent 仅在非负安全整数（包括 0）时映射为
+  tokensUsed，其它值不映射该字段，但目标仍然有效。
+- 只认完整有效目标与明确的 null：
+  · data.goal 是有效目标对象 → 发送目标快照（objective、status，以及可用时的 tokensUsed、createdAtEpochSeconds）。
+  · data.goal === null → 发送 _meta.lody.goal = null，表示宿主清空目标显示。
+  · 缺少 goal 字段、目标不完整（无 condition，或 condition 为空/非字符串）、错线程（data.threadId 不等于
+    当前线程）、已取消回合或已结束回合的迟到帧 → 直接忽略，不产生伪清空，也不影响其它会话。
+- 复用现有连接与既有取消/结束守卫：不新开 WebSocket、不轮询、不延长连接。只覆盖活跃回合的现有连接
+  生命周期；空闲时（没有回合连接）不会收到或推送更新。
+- 只读既有目标：不开放 set、pause、resume 等会触发回合的新控制；原有 /goal、/goal show、/goal clear、
+  目标查询与 backend.goalSnapshot 导出保持不变（backend 只重导出 commands.mjs 的同一函数）。
+
+六、标题规则
 ------------
 1. 标题输入（不是正文）先剥离可识别宿主包装：<project_context>、<context>、<instructions>、<system-reminder> 等
    已知标签块、以 [Thread notice …] / [resource_link …] / [resource uri=…] 开头的宿主提示行，以及 .md 文件标题行。
@@ -124,11 +147,12 @@ ACP 协议分发、MCP、回合与原生工具分别由 ACP / TURN / TOOLS 组�
 7. 人工改名后锁定：setTitle 成功后置 explicit 锁，此后迟到或异来源的 session_info_update 被丢弃，
    只保留 titleSource=explicit 的更新，避免异步覆盖人工标题。
 
-六、跨组接线点（本组已完成的部分之外）
+七、跨组接线点（本组已完成的部分之外）
 ----------------------------------------
 - ACP（7e7742d0 已接）：projectLodyExtensions 已投影 goal/sessionHistory；handleHistoryRead 已分发
   _lody/session/history/read（逐条 session/update 后返回 {}）；handleGoal 已分发 _lody/session/goal；
-  available_commands_update 已在 session/new 与通知里合并 availableCommands；session_info_update 已透出。
+  available_commands_update 已在 session/new 与通知里合并 availableCommands；session_info_update 已透出并
+  保留 _meta.lody.goal（经 normalizeGoalSnapshot）。
   已决：本组不再声明 sessionCapabilities.additionalDirectories（无力真正消费），ACP 对非空输入直接拒绝；
   systemPrompt 本组明确不支持，也不声明。
 - TURN：在 prompt 开头与型号同一时刻取一次 getTurnOptions()，把 permissionMode/planMode 传给
@@ -138,15 +162,19 @@ ACP 协议分发、MCP、回合与原生工具分别由 ACP / TURN / TOOLS 组�
   TURN 发 _lody/session/steer_applied 时必须严格匹配当前 sessionId 与已登记的 steerId。
 - TOOLS：fields 只覆盖 noTools/tools/enabledMCPServerIds/readOnly，permission_mode=deny 时必须关闭工具。
 
-七、测试
+八、测试
 ----------
 node --test --test-concurrency=1 --test-reporter=spec test/alma/lody-backend.test.mjs
+node --test --test-concurrency=1 --test-reporter=spec test/alma/lody-goal.test.mjs
 测试只用工作树内 .work/ 的真实目录与纯数据边界：标题剥离/提炼/锁定、命令路由与输出、生成门禁、
 历史重放形状与拒绝、能力与 lodySupport 投影、工厂缺钩子的退化、归属拒绝、额外目录规则、
 permission_mode 与 goal 快照映射；不启动假服务、不建线程、不调用模型。
 临时目录由测试自己逐个创建，结束逐个删除文件和空目录，不在仓库留下产物。
+lody-goal.test.mjs 只做纯数据断言：直接导入生产的 goalSnapshot、goalUpdateFromFrame 与 ACP 的
+normalizeGoalSnapshot、createUpdateFilter，覆盖真实 Alma 字段、用量/0/非法值、暂停/达成、清空与无效帧；
+不启动服务、不建线程、不调用模型。
 
-八、未验证与上游限制
+九、未验证与上游限制
 ----------------------
 - plan_mode 未开放：本机 generate_response 虽然接受 readOnly 字段，但没有可核实的只读工具集语义，
   无法在不真机生成的前提下证明“只读”，因此不下发该选项、入参为 true 时明确拒绝。
@@ -159,6 +187,8 @@ permission_mode 与 goal 快照映射；不启动假服务、不建线程、不�
 - additionalDirectories 按 realpath 判定，但仍只做校验（Alma 线程是单工作区），
   不把目录字符串当作已授予的访问权；本组已撤销该能力宣告，ACP 对非空输入明确拒绝。
 - 额外目录与 systemPrompt 的宿主侧真实传参形态、goal/compact/history 在真实 Lody 界面的可见结果，均未真机验证。
+- 目标实时状态与用量的真实 Lody 实聊观察（同线程目标更新、清空、跨会话隔离、实际型号显示）尚未验证，
+  待第二段真机验收；空闲（没有活跃回合连接）期间不会收到或推送更新。
 - steering 已由 CLI 入口传 turnCapabilities: { steer: true } 接线：后端用无副作用探针确认
   createAlmaSession 真的暴露 steer 后才宣告；cancelSubagent 仍为 false，因为原生 Task 停用，
   不凭方法存在宣称可发起或可读子任务。
