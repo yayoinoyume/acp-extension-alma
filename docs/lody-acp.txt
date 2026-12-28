@@ -170,7 +170,8 @@ Lody 代发只读命令识别（仅宿主为 Lody）：
   MCP-Protocol-Version 与握手得到的 Mcp-Session-Id；响应可为 application/json 或
   text/event-stream，逐条解析并按请求 id 匹配，通知与其他 id 不冒充结果，EOF 未匹配即失败。
   限制：单响应 4 MiB、单 SSE 事件 1 MiB；不跟随重定向、不重试、不读取宿主环境。
-  失败信息只带服务器名与状态码，不含 URL、请求头、响应正文或会话 id。
+  HTTP 与协议层失败信息只带服务器名与状态码，不含 URL、请求头、响应正文或会话 id；
+  MCP JSON-RPC 错误仅沿用既有短消息（最多 500 字符）。
   关闭：中止所有未完成请求；仅当本次握手拿到过会话 id 时，才对同一 URL 发送一次
   2 秒内 DELETE，405/404 等失败按规范忽略。会话 id、凭据与协议状态只存在于当前连接。
   旧式 sse 传输、服务端到客户端的采样或反向工具调用仍不支持；stdio 行为不变。
@@ -179,8 +180,9 @@ Lody 代发只读命令识别（仅宿主为 Lody）：
 ------------------------------
 - compaction 能力未被 Lody 客户端消费，且无控制方法，不宣告。
 - tasks.list、subagents.list/output、worktreeProject、rate_limits/get、MCP 旧式 sse 传输未实现未宣告。
-- Streamable HTTP 的 MCP 链路只做过纯数据解析、帧边界与投影断言，没有真机 Lody 内置服务、
-  外部 HTTP 服务或真实审批的端到端证据；该真机确认留给独立验收。
+- 已接线待真机确认（不计为实现完成）：Streamable HTTP 的 MCP 链路只做过纯数据解析、
+  帧边界与投影断言，没有真机 Lody 内置服务、外部 HTTP 服务或真实审批的端到端证据；
+  该真机确认留给独立验收。
 - 没有会话级模型工具注册机制；手工工具仍为 /tools 与 /tool，不把提示文本伪装成工具调用。
 
 九、本组测试与复测
