@@ -162,6 +162,7 @@ function parseSlashCommand(blocks, text) {
 const LODY_AGENT_SENDER_FIRST_LINE = "[Lody] This message was sent by another agent, not by a human.";
 const LODY_CROSS_MACHINE_LINE = "Requester Machine: different machine (local file:// paths on this machine are not reachable by the requester).";
 const LODY_DELEGATED_READ_ONLY_COMMANDS = new Set(["/tools", "/status", "/goal", "/goal show"]);
+const LODY_FIRST_TURN_TOOLS_REMINDER = "\n\nUse the available Lody MCP tools when relevant. Before first using lody_session_create or lody_automation in this conversation, read its lody_help({command}); for other Lody commands, read help when their rules are unclear or a call fails, and add detail:\"full\" for the complete signature.";
 
 function isLodySourceSessionLine(value) {
   if (!value || /[\u0000-\u001f\u007f]/.test(value)) return false;
@@ -186,7 +187,10 @@ export function planLodyDelegatedCommand(input) {
   const block = input.blocks[0];
   if (!isPlainObject(block) || block.type !== "text" || typeof block.text !== "string") return null;
   if (typeof input.text !== "string" || input.text !== block.text) return null;
-  const lines = block.text.split("\n");
+  const body = block.text.endsWith(LODY_FIRST_TURN_TOOLS_REMINDER)
+    ? block.text.slice(0, block.text.length - LODY_FIRST_TURN_TOOLS_REMINDER.length)
+    : block.text;
+  const lines = body.split("\n");
   if (lines.length !== 4 && lines.length !== 5) return null;
   if (lines[0] !== LODY_AGENT_SENDER_FIRST_LINE) return null;
   if (!lines[1].startsWith("Source Session: ")) return null;
