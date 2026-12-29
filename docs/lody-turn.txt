@@ -120,6 +120,11 @@ openNativeTools({
 - 终态核验：收到待核验的完成/停止/错误帧后，对 run-status 最多读取 3 次；只有读到
   可安全复用的空闲状态才写入 confirmedEnd。3 次都仍忙且没有读错误时，仍按已声明的
   终态给宿主完成/取消/错误反馈，但线程保持未确认，不标记已确认空闲，也不无界等待。
+  本核验适用于取消意图下的完成帧（即使带本回合有效 assistantMessageId 也不能凭 ID
+  确认空闲），以及缺少本回合有效完成 ID 的完成/停止/错误帧；取消完成帧被核验为
+  普通完成时仍按取消收尾，真实错误仍保留。非本回合、旧回合或异线程的完成 ID 一律
+  忽略。正常未取消且完成帧带本回合有效 assistantMessageId 时仍按原行为直接确认，
+  不等 run-status。
 - 可安全复用的判定：busy=true 即不空闲；activity 中 generating=true，或 sending、
   queuedSteers、pendingResumes、backgroundShells、backgroundTasks 任一为正数，或
   goalRunning=true，同样不空闲。旧版本只返回 activity.generating 或顶层 busy 时按
@@ -186,7 +191,8 @@ openNativeTools({
 
 lody-stop-status.test.mjs 只用生产纯函数覆盖：明确空闲、busy 与 generating 区别、
 sending/pendingResumes 等阻塞项、旧字段兼容、三次非空闲无异常不确认空闲且拒绝复用、
-取消正常终止、已有终态错误保留，以及 /status 文案。
+取消正常终止、取消完成帧匹配本回合 ID 仍须核验、正常未取消且匹配 ID 的直接完成保持、
+已有终态错误保留，以及 /status 文案。
 
 真实验收属于第二段：在真实 Lody + 真实 Alma 上核对长回合插话、取消、工具流与子任务，
 本文件不提供任何"已通过"结论。

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { isThreadGenerationIdle } from '../../src/alma/shared.mjs';
-import { assertThreadReusable, decideTerminalVerification } from '../../src/alma/session.mjs';
+import { assertThreadReusable, decideTerminalVerification, planGenerationCompletion } from '../../src/alma/session.mjs';
 import { formatStatus } from '../../src/alma/commands.mjs';
 
 const idleStatus = (overrides = {}) => ({
@@ -140,6 +140,47 @@ test('read failures keep the existing state error and cancellation fallback', ()
     { idle: false, failure: new Error('state boom') }
   );
   assert.deepEqual(cancelled, { outcome: 'cancelled', confirmed: false });
+});
+
+test('a cancelled completion with the current assistant id must be verified, not confirmed by id', () => {
+  const turn = { cancelRequested: true, messageIds: new Set(['m-1']), sawStart: true };
+  const data = { threadId: 'thread-1', assistantMessageId: 'm-1', turnEndReason: 'stop' };
+  assert.equal(planGenerationCompletion(turn, data), 'verify');
+  const busy = decideTerminalVerification(turn, { kind: 'completed', data }, { idle: false, failure: null });
+  assert.deepEqual(busy, { outcome: 'cancelled', confirmed: false });
+  assert.throws(() => assertThreadReusable({ ...idleStatus(), busy: true }), (err) => err.code === 'ALMA_UNCERTAIN_STOP');
+});
+
+test('a cancelled completion with the current assistant id is reusable only after confirmed idle', () => {
+  const turn = { cancelRequested: true, messageIds: new Set(['m-1']), sawStart: true };
+  const data = { threadId: 'thread-1', assistantMessageId: 'm-1', turnEndReason: 'stop' };
+  assert.equal(planGenerationCompletion(turn, data), 'verify');
+  const idle = decideTerminalVerification(turn, { kind: 'completed', data }, { idle: true, failure: null });
+  assert.deepEqual(idle, { outcome: 'cancelled', confirmed: true });
+  assert.doesNotThrow(() => assertThreadReusable(idleStatus()));
+});
+
+test('a cancelled completion with the current assistant id stays unconfirmed when the run-status read fails', () => {
+  const turn = { cancelRequested: true, messageIds: new Set(['m-1']), sawStart: true };
+  const data = { threadId: 'thread-1', assistantMessageId: 'm-1', turnEndReason: 'stop' };
+  assert.equal(planGenerationCompletion(turn, data), 'verify');
+  const failed = decideTerminalVerification(turn, { kind: 'completed', data }, { idle: false, failure: new Error('state boom') });
+  assert.deepEqual(failed, { outcome: 'cancelled', confirmed: false });
+});
+
+test('completion ids outside the current turn are ignored', () => {
+  const turn = { cancelRequested: true, messageIds: new Set(['m-current']), sawStart: true };
+  assert.equal(planGenerationCompletion(turn, { assistantMessageId: 'm-old', turnEndReason: 'stop' }), 'ignore');
+  assert.equal(planGenerationCompletion({ ...turn, cancelRequested: false }, { assistantMessageId: 'm-old' }), 'ignore');
+  assert.equal(planGenerationCompletion({ cancelRequested: false, messageIds: new Set(), sawStart: false }, {}), 'ignore');
+});
+
+test('a normal non-cancelled completion with the current assistant id still confirms directly', () => {
+  const turn = { cancelRequested: false, messageIds: new Set(['m-1']), sawStart: true };
+  const data = { threadId: 'thread-1', assistantMessageId: 'm-1', turnEndReason: 'stop' };
+  assert.equal(planGenerationCompletion(turn, data), 'confirm');
+  const direct = decideTerminalVerification(turn, { kind: 'completed', data }, { idle: true, failure: null });
+  assert.deepEqual(direct, { outcome: 'completed', stopReason: 'end_turn', confirmed: true });
 });
 
 test('status shows busy separately from generating and reports sending and pending resumes', () => {

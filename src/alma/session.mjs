@@ -161,6 +161,7 @@ export function decideTerminalVerification(turn, candidate, state = {}) {
     };
   }
   if (!verdict) return null;
+  if (verdict.outcome === 'completed' && turn && turn.cancelRequested) return { outcome: 'cancelled', confirmed };
   return { ...verdict, confirmed };
 }
 
@@ -168,6 +169,17 @@ export function assertThreadReusable(status) {
   if (!isThreadGenerationIdle(status)) {
     throw almaError('The previous Alma turn is still running; refusing to reuse the thread', 'ALMA_UNCERTAIN_STOP');
   }
+}
+
+export function planGenerationCompletion(turn, data) {
+  const assistantId = data && typeof data.assistantMessageId === 'string' && data.assistantMessageId ? data.assistantMessageId : '';
+  const cancelRequested = Boolean(turn && turn.cancelRequested);
+  if (assistantId) {
+    if (!turn || !turn.messageIds || !turn.messageIds.has(assistantId)) return 'ignore';
+    return cancelRequested ? 'verify' : 'confirm';
+  }
+  if (!cancelRequested && (!turn || (!turn.sawStart && (!turn.messageIds || turn.messageIds.size === 0)))) return 'ignore';
+  return 'verify';
 }
 
 function isThreadGeneratingNow(status) {
@@ -902,15 +914,7 @@ export function createAlmaSession(options = {}) {
       if (handleSteerFrame(turn, type, data)) return;
     }
     if (turn.cancelRequested) {
-      if (type === 'generation_completed') {
-        const assistantId = data && typeof data.assistantMessageId === 'string' && data.assistantMessageId ? data.assistantMessageId : '';
-        if (assistantId) {
-          if (!turn.messageIds.has(assistantId)) return;
-          turn.confirmedEnd = true;
-          finishTurn(turn, { stopReason: 'cancelled' });
-          return;
-        }
-      }
+      if (type === 'generation_completed' && planGenerationCompletion(turn, data) === 'ignore') return;
       const candidate =
         type === 'generation_stopped'
           ? { kind: 'stopped', data }
@@ -1002,13 +1006,12 @@ export function createAlmaSession(options = {}) {
       return;
     }
     if (type === 'generation_completed') {
-      const assistantId = data && typeof data.assistantMessageId === 'string' && data.assistantMessageId ? data.assistantMessageId : '';
-      if (assistantId) {
-        if (!turn.messageIds.has(assistantId)) return;
+      const action = planGenerationCompletion(turn, data);
+      if (action === 'ignore') return;
+      if (action === 'confirm') {
         applyConfirmedTerminal(turn, { kind: 'completed', data });
         return;
       }
-      if (!turn.sawStart && turn.messageIds.size === 0) return;
       queueTerminalVerification(turn, { kind: 'completed', data });
       return;
     }
