@@ -738,7 +738,7 @@ function buildCapabilities(hasStateDir, turnSupport) {
   return {
     loadSession: hasStateDir,
     promptCapabilities: { image: true, audio: false, embeddedContext: true },
-    mcpCapabilities: { http: false, sse: false },
+    mcpCapabilities: { http: true, sse: false },
     sessionCapabilities: {
       close: {},
       options: {},

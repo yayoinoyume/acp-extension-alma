@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { isAbsolute } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { connectMcpServers, McpError } from "./mcp.mjs";
+import { validateHttpEntry, createHttpConnection } from "./mcp-http.mjs";
 import { parsePromptBlocks } from "./blocks.mjs";
 import { createUpdateFilter, normalizeLodySessionConfig, normalizeConfigOptions, readClientCapabilities, PERMISSION_MODES } from "./updates.mjs";
 import {
@@ -370,7 +371,7 @@ export function effectivePermissionMode(sessionObject) {
   return "ask";
 }
 
-export function backendCapabilities(backend, client, lodySupport) {
+export function backendCapabilities(backend, client, lodySupport, httpMcp) {
   const declared = backend.agentCapabilities;
   const prompt = isPlainObject(declared.promptCapabilities) ? declared.promptCapabilities : {};
   const session = isPlainObject(declared.sessionCapabilities) ? declared.sessionCapabilities : {};
@@ -390,10 +391,11 @@ export function backendCapabilities(backend, client, lodySupport) {
     }
     sessionCapabilities.systemPrompt = systemPrompt;
   }
+  const mcp = isPlainObject(declared.mcpCapabilities) ? declared.mcpCapabilities : {};
   const capabilities = {
     loadSession: declared.loadSession === true,
     promptCapabilities: { image: prompt.image === true, audio: false, embeddedContext: prompt.embeddedContext === true },
-    mcpCapabilities: { http: false, sse: false },
+    mcpCapabilities: { http: mcp.http === true && httpMcp === true, sse: false },
     sessionCapabilities,
   };
   const lody = backendLodyCapabilities(backend, client, lodySupport);
@@ -447,6 +449,7 @@ export function serveAcp(options) {
 
   let initialized = false;
   let lodyHost = false;
+  let httpMcpSupport = false;
   let inputEnded = false;
   let closing = false;
   let cleanupPromise = null;
@@ -638,17 +641,30 @@ export function serveAcp(options) {
     const clientInfo = isPlainObject(params.clientInfo) ? params.clientInfo : {};
     const clientInfoName = typeof clientInfo.name === "string" ? clientInfo.name.trim().toLowerCase() : "";
     lodyHost = clientInfoName === "lody";
+    httpMcpSupport = useBackend && lodyHost;
     if (useBackend && typeof backend.setTurnSelectionPolicy === "function") {
       backend.setTurnSelectionPolicy({ requireExplicitSelection: clientInfoName === "lody" });
     }
     initialized = true;
-    const capabilities = useBackend ? backendCapabilities(backend, clientCapabilities, lodySupport) : legacyCapabilities();
+    const capabilities = useBackend ? backendCapabilities(backend, clientCapabilities, lodySupport, httpMcpSupport) : legacyCapabilities();
     negotiated = { capabilities, promptCapabilities: capabilities.promptCapabilities, lody: capabilities._meta ? capabilities._meta.lody : undefined };
     return {
       protocolVersion: PROTOCOL_VERSION,
       agentCapabilities: capabilities,
       authMethods: [],
       agentInfo: { name: "alma-acp", version: "0.1.0" },
+    };
+  }
+
+  function mcpSessionOptions(cwd, signal) {
+    const mcp = negotiated && isPlainObject(negotiated.capabilities) && isPlainObject(negotiated.capabilities.mcpCapabilities)
+      ? negotiated.capabilities.mcpCapabilities
+      : null;
+    return {
+      cwd,
+      handshakeTimeoutMs: timeouts.mcpMs,
+      signal,
+      http: mcp && mcp.http === true ? { validate: validateHttpEntry, connect: createHttpConnection } : null,
     };
   }
 
@@ -692,11 +708,7 @@ export function serveAcp(options) {
     try {
       let mcp;
       try {
-        creation.connectPromise = connectMcpServers(rawServers, {
-          cwd: params.cwd,
-          handshakeTimeoutMs: timeouts.mcpMs,
-          signal: abort.signal,
-        });
+        creation.connectPromise = connectMcpServers(rawServers, mcpSessionOptions(params.cwd, abort.signal));
         mcp = await creation.connectPromise;
       } catch (err) {
         if (creation.cancelled || creation.closed || closing || inputEnded) {
@@ -1576,11 +1588,7 @@ export function serveAcp(options) {
     try {
       let mcp;
       try {
-        creation.connectPromise = connectMcpServers(rawServers, {
-          cwd: params.cwd,
-          handshakeTimeoutMs: timeouts.mcpMs,
-          signal: abort.signal,
-        });
+        creation.connectPromise = connectMcpServers(rawServers, mcpSessionOptions(params.cwd, abort.signal));
         mcp = await creation.connectPromise;
       } catch (err) {
         if (creation.cancelled || closing || inputEnded) {

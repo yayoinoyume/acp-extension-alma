@@ -14,7 +14,7 @@ export class McpError extends Error {
   }
 }
 
-function isObject(value) {
+export function isObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
@@ -23,17 +23,22 @@ function serverLabel(raw, index) {
   return "#" + (index + 1);
 }
 
-function validateServer(raw, index) {
+function validateServer(raw, index, http) {
   const label = serverLabel(raw, index);
   if (!isObject(raw)) throw new McpError("Invalid MCP server entry " + label, "invalid_params");
-  if ((typeof raw.type === "string" && raw.type !== "stdio") || typeof raw.url === "string") {
-    throw new McpError("Unsupported MCP transport for server \"" + label + "\"", "unsupported_transport");
-  }
   if (typeof raw.name !== "string" || !raw.name.trim()) {
     throw new McpError("Invalid MCP server name for entry " + label, "invalid_params");
   }
   if (raw.name.includes("/")) {
     throw new McpError("Invalid MCP server name \"" + label + "\"", "invalid_params");
+  }
+  const type = typeof raw.type === "string" ? raw.type : "stdio";
+  if (type === "http") {
+    if (!http) throw new McpError("Unsupported MCP transport for server \"" + label + "\"", "unsupported_transport");
+    return { transport: "http", config: http.validate(raw, label) };
+  }
+  if (type !== "stdio" || typeof raw.url === "string") {
+    throw new McpError("Unsupported MCP transport for server \"" + label + "\"", "unsupported_transport");
   }
   if (typeof raw.command !== "string" || !raw.command.trim()) {
     throw new McpError("Invalid MCP command for server \"" + label + "\"", "invalid_params");
@@ -53,7 +58,71 @@ function validateServer(raw, index) {
     }
     env[item.name] = item.value;
   }
-  return { name: raw.name, command: raw.command, args, env };
+  return { transport: "stdio", config: { name: raw.name, command: raw.command, args, env } };
+}
+
+export async function handshake(options) {
+  const label = options.label;
+  const request = options.request;
+  const notify = options.notify;
+  const signal = options.signal;
+  const handshakeTimeoutMs = options.handshakeTimeoutMs === undefined ? 10000 : options.handshakeTimeoutMs;
+  const protocolVersion = typeof options.protocolVersion === "string" ? options.protocolVersion : MCP_PROTOCOL_VERSION;
+  if (signal && signal.aborted) throw new McpError("Cancelled", "cancelled");
+  const result = await request("initialize", {
+    protocolVersion,
+    capabilities: {},
+    clientInfo: { name: "alma-acp", version: "0.1.0" },
+  }, { timeoutMs: handshakeTimeoutMs, signal });
+  if (!isObject(result)) {
+    throw new McpError("MCP server \"" + label + "\" returned an invalid initialize result", "protocol");
+  }
+  if (typeof result.protocolVersion !== "string" || !MCP_SUPPORTED_VERSIONS.has(result.protocolVersion)) {
+    throw new McpError("MCP server \"" + label + "\" returned an unsupported protocol version", "protocol");
+  }
+  if (!isObject(result.capabilities)) {
+    throw new McpError("MCP server \"" + label + "\" returned invalid capabilities", "protocol");
+  }
+  const negotiatedVersion = result.protocolVersion;
+  if (typeof options.onProtocolVersion === "function") options.onProtocolVersion(negotiatedVersion);
+  const supportsTools = isObject(result.capabilities.tools);
+  if (signal && signal.aborted) throw new McpError("Cancelled", "cancelled");
+  await notify("notifications/initialized");
+  const tools = [];
+  if (!supportsTools) return { protocolVersion: negotiatedVersion, tools };
+  const seenCursors = new Set();
+  let cursor = undefined;
+  let pageCount = 0;
+  while (true) {
+    if (signal && signal.aborted) throw new McpError("Cancelled", "cancelled");
+    const res = await request("tools/list", cursor ? { cursor } : {}, { timeoutMs: handshakeTimeoutMs, signal });
+    if (!isObject(res) || !Array.isArray(res.tools)) {
+      throw new McpError("MCP server \"" + label + "\" returned an invalid tools list", "protocol");
+    }
+    for (const tool of res.tools) {
+      if (!isObject(tool) || typeof tool.name !== "string" || !tool.name) continue;
+      if (tools.some((item) => item.name === tool.name)) continue;
+      tools.push({
+        name: tool.name,
+        description: typeof tool.description === "string" ? tool.description : "",
+        inputSchema: isObject(tool.inputSchema) ? tool.inputSchema : undefined,
+      });
+    }
+    if (typeof res.nextCursor === "string" && res.nextCursor) {
+      if (seenCursors.has(res.nextCursor)) {
+        throw new McpError("MCP server \"" + label + "\" repeated a pagination cursor", "protocol");
+      }
+      seenCursors.add(res.nextCursor);
+      pageCount += 1;
+      if (pageCount >= MAX_PAGES) {
+        throw new McpError("MCP server \"" + label + "\" exceeded the pagination limit", "protocol");
+      }
+      cursor = res.nextCursor;
+    } else {
+      break;
+    }
+  }
+  return { protocolVersion: negotiatedVersion, tools };
 }
 
 function createConnection(config, handshakeTimeoutMs, cwd) {
@@ -229,58 +298,7 @@ function createConnection(config, handshakeTimeoutMs, cwd) {
   }
 
   async function initialize(signal) {
-    if (signal && signal.aborted) throw new McpError("Cancelled", "cancelled");
-    const result = await request("initialize", {
-      protocolVersion: MCP_PROTOCOL_VERSION,
-      capabilities: {},
-      clientInfo: { name: "alma-acp", version: "0.1.0" },
-    }, { timeoutMs: handshakeTimeoutMs, signal });
-    if (!isObject(result)) {
-      throw new McpError("MCP server \"" + label + "\" returned an invalid initialize result", "protocol");
-    }
-    if (typeof result.protocolVersion !== "string" || !MCP_SUPPORTED_VERSIONS.has(result.protocolVersion)) {
-      throw new McpError("MCP server \"" + label + "\" returned an unsupported protocol version", "protocol");
-    }
-    if (!isObject(result.capabilities)) {
-      throw new McpError("MCP server \"" + label + "\" returned invalid capabilities", "protocol");
-    }
-    const supportsTools = isObject(result.capabilities.tools);
-    if (signal && signal.aborted) throw new McpError("Cancelled", "cancelled");
-    await notify("notifications/initialized");
-    if (!supportsTools) return [];
-    const tools = [];
-    const seenCursors = new Set();
-    let cursor = undefined;
-    let pageCount = 0;
-    while (true) {
-      if (signal && signal.aborted) throw new McpError("Cancelled", "cancelled");
-      const res = await request("tools/list", cursor ? { cursor } : {}, { timeoutMs: handshakeTimeoutMs, signal });
-      if (!isObject(res) || !Array.isArray(res.tools)) {
-        throw new McpError("MCP server \"" + label + "\" returned an invalid tools list", "protocol");
-      }
-      for (const tool of res.tools) {
-        if (!isObject(tool) || typeof tool.name !== "string" || !tool.name) continue;
-        if (tools.some((item) => item.name === tool.name)) continue;
-        tools.push({
-          name: tool.name,
-          description: typeof tool.description === "string" ? tool.description : "",
-          inputSchema: isObject(tool.inputSchema) ? tool.inputSchema : undefined,
-        });
-      }
-      if (typeof res.nextCursor === "string" && res.nextCursor) {
-        if (seenCursors.has(res.nextCursor)) {
-          throw new McpError("MCP server \"" + label + "\" repeated a pagination cursor", "protocol");
-        }
-        seenCursors.add(res.nextCursor);
-        pageCount += 1;
-        if (pageCount >= MAX_PAGES) {
-          throw new McpError("MCP server \"" + label + "\" exceeded the pagination limit", "protocol");
-        }
-        cursor = res.nextCursor;
-      } else {
-        break;
-      }
-    }
+    const { tools } = await handshake({ label, request, notify, signal, handshakeTimeoutMs });
     return tools;
   }
 
@@ -355,20 +373,26 @@ export async function connectMcpServers(rawServers, options = {}) {
   if (typeof options.cwd !== "string" || !isAbsolute(options.cwd)) {
     throw new McpError("Invalid MCP working directory", "invalid_params");
   }
-  const configs = rawServers.map((raw, index) => validateServer(raw, index));
+  const http = options.http === undefined || options.http === null ? null : options.http;
+  if (http && (typeof http.validate !== "function" || typeof http.connect !== "function")) {
+    throw new TypeError("Invalid HTTP MCP connector");
+  }
+  const entries = rawServers.map((raw, index) => validateServer(raw, index, http));
   const names = new Set();
-  for (const config of configs) {
-    if (names.has(config.name)) {
-      throw new McpError("Duplicate MCP server name \"" + config.name + "\"", "invalid_params");
+  for (const entry of entries) {
+    if (names.has(entry.config.name)) {
+      throw new McpError("Duplicate MCP server name \"" + entry.config.name + "\"", "invalid_params");
     }
-    names.add(config.name);
+    names.add(entry.config.name);
   }
   const handshakeTimeoutMs = options.handshakeTimeoutMs === undefined ? 10000 : options.handshakeTimeoutMs;
   const signal = options.signal;
   const connections = [];
   try {
-    const results = await Promise.all(configs.map(async (config) => {
-      const connection = createConnection(config, handshakeTimeoutMs, options.cwd);
+    const results = await Promise.all(entries.map(async (entry) => {
+      const connection = entry.transport === "http"
+        ? http.connect(entry.config, { handshakeTimeoutMs, cwd: options.cwd })
+        : createConnection(entry.config, handshakeTimeoutMs, options.cwd);
       connections.push(connection);
       const tools = await connection.initialize(signal);
       return { connection, tools };

@@ -99,8 +99,9 @@ src/alma/*.mjs、docs/usage.txt 与 docs/lody-*.txt（四份组内说明）。
 
 七、能力对齐表（参照 Pi、Codex CLI、Claude Code 这类本地连接器）
 ---------------------------------------------------------------
-状态分三档：已接线待实测（代码已接通，缺真实宿主验收）；上游受限（Alma 或 Lody
-当前版本不给可控通道，已明确拒绝而非静默放开）；未实现（不宣告、不处理）。
+状态分四档：已接线待实测（代码已接通，缺真实宿主验收）；已接线待真机确认（本批只有
+纯数据断言，缺真实宿主端到端证据）；上游受限（Alma 或 Lody 当前版本不给可控通道，
+已明确拒绝而非静默放开）；未实现（不宣告、不处理）。
 
 - 多轮对话与流式文本/推理          已接线待实测
 - 工具调用流（tool_call/update）    已接线待实测
@@ -123,7 +124,8 @@ src/alma/*.mjs、docs/usage.txt 与 docs/lody-*.txt（四份组内说明）。
 - /compact                         上游受限（Alma 自选摘要模型，无法绑定型号，拒绝）
 - 子任务发起与读取                 未实现（原生 Task 停用；不宣告 subagents）
 - 音频输入                         未实现（明确拒绝）
-- MCP http/sse                     未实现
+- MCP Streamable HTTP（仅 Lody 下发） 已接线待真机确认（仅纯数据断言，无真机 HTTP 证据）
+- MCP 旧式 sse / 服务端反向调用      未实现
 - 原生（真正隐藏）归档             未实现（只有标题标记归档）
 
 八、未验证与限制
@@ -160,6 +162,7 @@ src/alma/*.mjs、docs/usage.txt 与 docs/lody-*.txt（四份组内说明）。
 - Alma threads share one workspace ...：additionalDirectories 越出会话工作区。
 - Permission denied / Permission request timed out：工具未获允许，未执行。
 - Output closed / Request cancelled：宿主断开或主动取消，适配器清理本次资源。
+- MCP server returned an error：HTTP MCP 的 JSON-RPC 错误已固定脱敏，不显示服务原文。
 
 所有错误信息做单行截断和脱敏，不输出凭据或用户内容。
 

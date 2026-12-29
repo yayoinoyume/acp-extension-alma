@@ -28,6 +28,7 @@ const expectedEntries = [
   "package/src/acp/blocks.mjs",
   "package/src/acp/extensions.mjs",
   "package/src/acp/index.mjs",
+  "package/src/acp/mcp-http.mjs",
   "package/src/acp/mcp.mjs",
   "package/src/acp/updates.mjs",
   "package/src/alma/backend.mjs",
