@@ -113,7 +113,7 @@ src/alma/*.mjs、docs/usage.txt 与 docs/lody-*.txt（四份组内说明）。
 - 历史读取与 load 回放              已接线待实测
 - /goal 查看与清除                  已接线待实测（不写目标、不起回合）
 - /status 只读运行状态              已接线待实测
-- 插话 steer（同一活动轮）          已接线待实测（须工厂探测通过才宣告）
+- 插话 steer（同一活动轮）          库层机制（正式 CLI 不宣告；迟到插话留不在同一回合）
 - 提问表单（AskUserQuestion）       已接线待实测（目录、权限、宿主表单三者齐备才订阅）
 - stdio MCP（每会话专属）           已接线待实测
 - 计划只读模式 plan_mode            上游受限（Alma 无会话级只读计划通道，明确拒绝）
@@ -133,6 +133,9 @@ src/alma/*.mjs、docs/usage.txt 与 docs/lody-*.txt（四份组内说明）。
 - 本批只允许型号 my3qodw0si3ojh05xlq:group/auto-deepseek-flash 做测试推理；
   它不写死为产品默认，也不写入任何配置。
 - 模型选择必须显式：建线程、每次发送、插话与任何会引发生成的入口都不回退到未选型号。
+- 同轮插话：正式 CLI 入口不宣告 steering（原因见 docs/lody-turn.txt 第四节的竞态、两类回退与工具权限丢失）；
+  库层 steer 只为显式传 turnCapabilities 的直接调用方保留。普通排队由宿主作为另一个回合处理，
+  不是同轮注入；先取消再发要等线程空闲；本适配器不自动补发，也不把排队或另起回合冒充插话。
 - Alma 每次都用自己的模型写回 thread.model；reasoningEffort 不在每次生成时回写。
 - 目录只在打开会话时读一次 /api/models；之后变化不实时复核。
 - 归档只改自己线程的标题标记（标题末尾 ' [alma-acp:<sha256 前 8 位>]'），
@@ -166,10 +169,13 @@ src/alma/*.mjs、docs/usage.txt 与 docs/lody-*.txt（四份组内说明）。
 
 该测试使用真实生产模块（backend、session、native-tools、handoff、subagents、
 acp/index）与本仓库内真实目录做只读边界查询，不建线程、不发送消息、不启动任何服务；
-指向无监听回环端口的后端只用于证明“空模型目录也不放开权限”。
+空模型目录的断言直接使用生产函数 buildConfigOptions(null, …)，其余后端查询指向真实 127.0.0.1:23001。
 
 其余组测试：test/acp/lody-acp.test.mjs、test/alma/lody-backend.test.mjs、
 test/alma/lody-tools.test.mjs、test/alma/lody-turn.test.mjs、
 test/alma/model-selection.test.mjs（读本机真实 Alma 的 GET /api/models，只读）、
 test/alma/lody-aux-model.test.mjs（生产判断函数纯数据断言、真实 CLI 只读诊断，
-以及普通 --version、-v 与 --check 未受影响的断言；版本号取真实 package.json）。
+以及普通 --version、-v 与 --check 未受影响的断言；版本号取真实 package.json）、
+test/integration/lody-steer-safety.test.mjs（正式入口与库层工厂的能力投影；不建线程、不联网）、
+test/alma/lody-goal.test.mjs（目标快照、用量映射与标题锁纯数据断言）、
+test/acp/lody-commands.test.mjs（Lody 代发只读命令识别与不提权边界）。
