@@ -11,7 +11,9 @@ import {
   buildHttpHeaders,
   createHttpConnection,
   createSseDecoder,
+  handshakeNotifyOptions,
   readHttpMcpResponse,
+  readSessionIdOrRelease,
   sessionIdFromHeaders,
   validateHttpEntry,
 } from "../../src/acp/mcp-http.mjs";
@@ -498,4 +500,74 @@ test("closed HTTP connections reject later requests without traffic and keep clo
   await closing;
   await assert.rejects(connection.callTool("x", {}), (err) => err instanceof McpError && err.code === "closed");
   await assert.rejects(connection.initialize(), (err) => err instanceof McpError && err.code === "closed");
+});
+
+function headerResponse(headers, chunks) {
+  const encoder = new TextEncoder();
+  let cancelled = false;
+  const stream = new ReadableStream({
+    start(controller) {
+      for (const chunk of chunks) controller.enqueue(encoder.encode(chunk));
+    },
+    cancel() {
+      cancelled = true;
+    },
+  });
+  return { response: new Response(stream, { headers }), stream, isCancelled: () => cancelled };
+}
+
+test("a bare SSE data line is an empty data value and keeps the per-event byte accounting", () => {
+  const bare = createSseDecoder();
+  assert.deepEqual(bare.push("data\n\n"), [""]);
+  const emptyValue = createSseDecoder();
+  assert.deepEqual(emptyValue.push("data:\n\n"), [""]);
+  const mixed = createSseDecoder();
+  assert.deepEqual(mixed.push("data: a\ndata\ndata: b\n\n"), ["a\n\nb"]);
+  const fieldOnly = createSseDecoder();
+  assert.deepEqual(fieldOnly.push("event\n\n"), []);
+  const eofBare = createSseDecoder();
+  assert.deepEqual(eofBare.push("data"), []);
+  assert.deepEqual(eofBare.end(), [""]);
+  const reset = createSseDecoder();
+  const half = "a".repeat(600000);
+  assert.deepEqual(reset.push("data: " + half + "\n\ndata\n\n"), [half, ""]);
+});
+
+test("an SSE stream that ends without a result or fails mid-stream still unlocks its reader", async () => {
+  const noResult = trackedResponse("text/event-stream", ['data: {"jsonrpc":"2.0","id":99,"result":{}}\n\n']);
+  const noResultErr = await failureOf(readHttpMcpResponse(noResult.response, { id: 7 }));
+  assert.ok(noResultErr instanceof McpError && noResultErr.code === "protocol");
+  assert.equal(noResult.stream.locked, false);
+  assert.equal(noResult.isCancelled(), false);
+
+  const broken = trackedResponse("text/event-stream", ['data: {"jsonrpc":"2.0",'], { fail: "marker-sse-failure" });
+  const brokenErr = await failureOf(readHttpMcpResponse(broken.response, { id: 7 }));
+  assert.ok(brokenErr instanceof McpError && brokenErr.code === "protocol");
+  assert.equal(brokenErr.message.includes("marker"), false);
+  assert.equal(broken.stream.locked, false);
+  assert.equal(broken.isCancelled(), false);
+});
+
+test("an invalid initialize session header releases the body before a sanitized error", async () => {
+  const invalid = headerResponse({ "content-type": "application/json", "mcp-session-id": "marker session" }, ['{"jsonrpc":"2.0","id":1,"result":{}}']);
+  const err = await failureOf(readSessionIdOrRelease(invalid.response));
+  assert.ok(err instanceof McpError && err.code === "protocol");
+  assert.equal(err.message.includes("marker"), false);
+  assert.equal(invalid.stream.locked, false);
+  assert.equal(invalid.isCancelled(), true);
+
+  const missing = headerResponse({ "content-type": "application/json" }, ['{"jsonrpc":"2.0","id":1,"result":{}}']);
+  assert.equal(await readSessionIdOrRelease(missing.response), null);
+  assert.equal(missing.stream.locked, false);
+  assert.equal(missing.isCancelled(), false);
+
+  const accepted = headerResponse({ "content-type": "application/json", "mcp-session-id": "marker-session" }, ['{"jsonrpc":"2.0","id":1,"result":{}}']);
+  assert.equal(await readSessionIdOrRelease(accepted.response), "marker-session");
+  assert.equal(accepted.isCancelled(), false);
+});
+
+test("the initialized notification uses the negotiated handshake timeout", () => {
+  const signal = new AbortController().signal;
+  assert.deepEqual(handshakeNotifyOptions(signal, 4321), { signal, timeoutMs: 4321 });
+  assert.deepEqual(handshakeNotifyOptions(undefined, 9000), { signal: undefined, timeoutMs: 9000 });
 });

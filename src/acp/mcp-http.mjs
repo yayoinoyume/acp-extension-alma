@@ -102,6 +102,19 @@ export function sessionIdFromHeaders(headers) {
   return value;
 }
 
+export async function readSessionIdOrRelease(response) {
+  try {
+    return sessionIdFromHeaders(response.headers);
+  } catch (err) {
+    await discardBody(response);
+    throw err;
+  }
+}
+
+export function handshakeNotifyOptions(signal, handshakeTimeoutMs) {
+  return { signal, timeoutMs: handshakeTimeoutMs };
+}
+
 function utf8ByteLength(text) {
   return Buffer.byteLength(text, "utf8");
 }
@@ -127,9 +140,8 @@ export function createSseDecoder() {
     }
     if (line.startsWith(":")) return;
     const index = line.indexOf(":");
-    if (index < 0) return;
-    const field = line.slice(0, index);
-    let value = line.slice(index + 1);
+    const field = index < 0 ? line : line.slice(0, index);
+    let value = index < 0 ? "" : line.slice(index + 1);
     if (value.startsWith(" ")) value = value.slice(1);
     if (field !== "data") return;
     const extra = utf8ByteLength(value) + (data.length > 0 ? 1 : 0);
@@ -305,11 +317,16 @@ async function readSseResult(response, id, signal, maxBytes) {
   const sse = createSseDecoder();
   let bytes = 0;
   let matched = null;
+  let finished = false;
+  let streamFailed = false;
   try {
     while (!matched) {
       if (signal && signal.aborted) throw new McpError("Cancelled", "cancelled");
       const { done, value } = await reader.read();
-      if (done) break;
+      if (done) {
+        finished = true;
+        break;
+      }
       bytes += value.byteLength;
       if (bytes > maxBytes) throw new McpError("MCP server response exceeded the size limit", "protocol");
       for (const payload of sse.push(decoder.decode(value, { stream: true }))) {
@@ -328,9 +345,10 @@ async function readSseResult(response, id, signal, maxBytes) {
   } catch (err) {
     if (err instanceof McpError) throw err;
     if (signal && signal.aborted) throw new McpError("Cancelled", "cancelled");
+    streamFailed = true;
     throw new McpError("MCP server response stream failed", "protocol");
   } finally {
-    await releaseReader(reader, true);
+    await releaseReader(reader, !finished && !streamFailed);
   }
 }
 
@@ -429,7 +447,7 @@ export function createHttpConnection(config, options = {}) {
           throw new McpError("MCP server \"" + label + "\" returned HTTP status " + response.status, "http");
         }
         if (sendOptions.isHandshake) {
-          const sessionId = sessionIdFromHeaders(response.headers);
+          const sessionId = await readSessionIdOrRelease(response);
           if (sessionId !== null) state.sessionId = sessionId;
         }
         if (!sendOptions.expectResponse) {
@@ -494,7 +512,7 @@ export function createHttpConnection(config, options = {}) {
     const { tools } = await handshake({
       label,
       request,
-      notify: (method, params) => notify(method, params, { signal }),
+      notify: (method, params) => notify(method, params, handshakeNotifyOptions(signal, handshakeTimeoutMs)),
       signal,
       handshakeTimeoutMs,
       protocolVersion: HTTP_PROTOCOL_VERSION,
