@@ -2,9 +2,10 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { createAlmaBackend, createCliBackend } from "../../src/alma/backend.mjs";
+import { cliBackendOptions, cliNativeToolHandoff, createAlmaBackend, createCliBackend } from "../../src/alma/backend.mjs";
 import { backendCapabilities } from "../../src/acp/index.mjs";
 import { readLodySupport } from "../../src/acp/extensions.mjs";
+import { filterNativeToolFields } from "../../src/alma/session.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, "../..");
@@ -59,4 +60,21 @@ test("the production CLI assembly ignores any caller-supplied steering switch", 
   const backend = createCliBackend({ ...ALMA, turnCapabilities: { steer: true } });
   assert.equal("steering" in lodyOf(backend), false);
   assert.equal(readLodySupport(backend).extensions.has("steering"), false);
+});
+
+test("the production CLI assembly always denies every Alma native tool", async () => {
+  const handoff = await cliNativeToolHandoff();
+  assert.deepEqual(handoff.fields, { noTools: true, tools: [], enabledMCPServerIds: [] });
+  const filtered = filterNativeToolFields(handoff.fields);
+  assert.deepEqual(filtered.fields, { noTools: true, tools: [], enabledMCPServerIds: [] });
+  assert.deepEqual(filtered.rejected, []);
+  const assembled = cliBackendOptions({
+    ...ALMA,
+    openNativeTools: () => ({ fields: { noTools: false, tools: ["Bash"], enabledMCPServerIds: [] }, close: async () => {} }),
+  });
+  assert.equal(assembled.openNativeTools, cliNativeToolHandoff);
+  assert.equal(assembled.host, ALMA.host);
+  assert.equal(assembled.port, ALMA.port);
+  assert.equal(cliBackendOptions({ ...ALMA }).openNativeTools, cliNativeToolHandoff);
+  assert.equal(cliBackendOptions({ ...ALMA, stateDir: path.join(root, ".work", "cli-state") }).stateDir, path.join(root, ".work", "cli-state"));
 });

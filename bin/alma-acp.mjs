@@ -4,7 +4,6 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { serveAcp } from "../src/acp/index.mjs";
 import { createCliBackend, probeAlma } from "../src/alma/index.mjs";
-import { openNativeTools } from "../src/alma/native-tools.mjs";
 import { auxModelCheckMatched, checkAuxModels } from "../src/alma/shared.mjs";
 
 const VERSION = "0.1.0";
@@ -166,7 +165,7 @@ async function main() {
   }
   let backend;
   try {
-    backend = createCliBackend({ host: options.host, port: options.port, stateDir: options.stateDir, openNativeTools });
+    backend = createCliBackend({ host: options.host, port: options.port, stateDir: options.stateDir });
   } catch (err) {
     process.stderr.write("alma-acp: " + safeMessage(err) + "\n");
     process.exitCode = 1;

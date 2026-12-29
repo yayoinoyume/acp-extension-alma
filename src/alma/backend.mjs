@@ -1470,6 +1470,15 @@ export function createAlmaBackend(options = {}) {
   };
 }
 
-export function createCliBackend({ host, port, stateDir, openNativeTools } = {}) {
-  return createAlmaBackend({ host, port, stateDir, openNativeTools });
+export function cliNativeToolHandoff() {
+  return Promise.resolve({ fields: { noTools: true, tools: [], enabledMCPServerIds: [] }, close: async () => {} });
+}
+
+export function cliBackendOptions(options = {}) {
+  resolveOpenNativeTools(options.openNativeTools);
+  return { host: options.host, port: options.port, stateDir: options.stateDir, openNativeTools: cliNativeToolHandoff };
+}
+
+export function createCliBackend(options = {}) {
+  return createAlmaBackend(cliBackendOptions(options));
 }
