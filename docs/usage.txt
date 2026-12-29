@@ -106,7 +106,7 @@ src/alma/*.mjs、docs/usage.txt 与 docs/lody-*.txt（四份组内说明）。
 缺真实宿主端到端证据）；上游受限（Alma 或 Lody 当前版本不给可控通道，已明确拒绝而非静默放开）；
 未实现（不宣告、不处理）。
 
-- 多轮对话与流式文本/推理          已实测（906c568，型号 my3qodw0si3ojh05xlq:group/auto-deepseek-flash）
+- 多轮对话与正文流式               已实测（906c568，型号 my3qodw0si3ojh05xlq:group/auto-deepseek-flash；推理流式未验）
 - 工具调用流（tool_call/update）    已接线待实测
 - 主动取消与取消后继续下一轮        已实测（906c568，精确取消后继续聊天）
 - 会话隔离（每会话独立端点/工作区） 已接线待实测
@@ -116,8 +116,8 @@ src/alma/*.mjs、docs/usage.txt 与 docs/lody-*.txt（四份组内说明）。
 - 标题（生成 + 手工锁）             已接线待实测
 - usage / 上下文用量                已接线待实测
 - 历史读取与 load 回放              已接线待实测
-- /goal 查看与清除                  已有线程 /goal show 已实测（906c568）；空线程中文说明仅纯数据；clear 未实测
-- /status 只读运行状态              已有线程已实测（906c568）；空线程中文说明仅纯数据
+- /goal 查看与清除                  已有线程 /goal show 已实测（906c568）；空线程中文说明为真实后端 openSession 模块级测试，未验宿主；clear 未实测
+- /status 只读运行状态              已有线程已实测（906c568）；空线程中文说明为真实后端 openSession 模块级测试，未验宿主
 - 插话 steer（同一活动轮）          库层机制（正式 CLI 不宣告；迟到插话留不在同一回合）
 - 提问表单（AskUserQuestion）       库能力，正式 CLI 不启用（CLI 不连原生目录与提问订阅）
 - stdio MCP（每会话专属）           已接线待实测

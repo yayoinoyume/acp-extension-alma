@@ -624,15 +624,50 @@ test("the tool listing keeps the original lines and adds one Chinese connection 
     transports: ["http"],
     tools: [{ qualifiedName: "s/t", description: "d" }],
     url: "http://127.0.0.1:9/mcp",
-    headers: [{ name: "X-Test-Marker", value: "marker-header" }],
+    headers: [{ name: "X-Test-Marker", value: "marker-header" }, { name: "X-Lody-Mcp-Session-Id", value: "marker-header-session" }],
     sessionId: "marker-session",
     args: ["--marker-arg"],
-    env: [{ name: "MARKER_ENV", value: "marker-env" }],
+    env: [{ name: "MARKER_ENV", value: "marker-env-value" }],
   });
   assert.equal(leaky, "本会话已连接的 MCP 服务　HTTP 1 个，stdio 0 个\n- s/t: d");
-  assert.equal(leaky.includes("marker"), false);
+  assert.equal(["127.0.0.1:9", "/mcp", "X-Test-Marker", "marker-header", "X-Lody-Mcp-Session-Id", "marker-header-session", "marker-session", "--marker-arg", "MARKER_ENV", "marker-env-value"].filter((secret) => leaky.includes(secret)).length, 0);
   assert.equal(
     renderMcpToolListing({ lody: true, transports: ["http"], tools: null }),
     "本会话已连接的 MCP 服务　HTTP 1 个，stdio 0 个\nNo tools available in this session.",
   );
+});
+
+test("two empty sessions keep independent transport copies and listings", async () => {
+  const first = await connectMcpServers([], { cwd: repoRoot });
+  const second = await connectMcpServers([], { cwd: repoRoot });
+  try {
+    assert.notEqual(first, second);
+    const firstCopy = first.establishedTransports();
+    const secondCopy = second.establishedTransports();
+    assert.deepEqual(firstCopy, []);
+    assert.deepEqual(secondCopy, []);
+    assert.notEqual(firstCopy, secondCopy);
+    assert.notEqual(first.establishedTransports(), first.establishedTransports());
+    firstCopy.push("http");
+    assert.deepEqual(first.establishedTransports(), []);
+    assert.deepEqual(second.establishedTransports(), []);
+    assert.deepEqual(secondCopy, []);
+    const firstListing = renderMcpToolListing({ lody: true, transports: ["http", "http"], tools: [{ qualifiedName: "a/one", description: "A one" }] });
+    const secondListing = renderMcpToolListing({ lody: true, transports: ["stdio"], tools: [{ qualifiedName: "b/one", description: "" }] });
+    assert.equal(firstListing, "本会话已连接的 MCP 服务　HTTP 2 个，stdio 0 个\n- a/one: A one");
+    assert.equal(secondListing, "本会话已连接的 MCP 服务　HTTP 0 个，stdio 1 个\n- b/one");
+    assert.equal(firstListing.includes("b/one"), false);
+    assert.equal(secondListing.includes("a/one"), false);
+    const firstAgain = renderMcpToolListing({ lody: true, transports: ["http", "http"], tools: [{ qualifiedName: "a/one", description: "A one" }] });
+    assert.equal(firstAgain, firstListing);
+    assert.equal(firstAgain.includes("stdio 1 个"), false);
+    assert.equal(secondListing.includes("HTTP 2 个"), false);
+    await first.close();
+    assert.deepEqual(first.establishedTransports(), []);
+    assert.deepEqual(second.establishedTransports(), []);
+    assert.deepEqual(secondCopy, []);
+    assert.equal(renderMcpToolListing({ lody: true, transports: second.establishedTransports(), tools: second.tools }), "本会话没有已连接的 MCP 服务\nNo tools available in this session.");
+  } finally {
+    await Promise.allSettled([first.close(), second.close()]);
+  }
 });

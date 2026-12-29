@@ -159,10 +159,10 @@ Lody 代发只读命令识别（仅宿主为 Lody）：
   /tools 仍照常列出这些内置服务提供的工具；只有清单确实为空时才回 “No tools available in this session.”。
 - Lody 宿主的 /tools 第一行固定是中文连接摘要，只给聚合数字：成功完成 initialize 与工具目录获取的
   HTTP 与 stdio 连接各几个，例“本会话已连接的 MCP 服务　HTTP 1 个，stdio 2 个”；两者都是 0 时写
-  “本会话没有已连接的 MCP 服务”。数字取自本会话实际持有的连接对象，不看声明、工具数量或 URL；
-  0 工具的成功连接照样计数；每个会话单独统计，摘要不含 URL、请求头、参数、会话 id 或环境，
-  也不宣称执行或审批成功。摘要之后逐行保留原有 “- server/name: description” 与无工具提示；
-  非 Lody 客户端不加摘要，输出与原来完全一致。
+  “本会话没有已连接的 MCP 服务”。数字来自本会话 initialize 成功后记录的传输类型，不是额外探活，
+  也不看声明、工具数量或 URL；0 工具的成功连接照样计数；每个会话单独统计，读取结果是独立副本；
+  摘要不含 URL、请求头、参数、会话 id 或环境，也不宣称执行或审批成功。摘要之后逐行保留原有
+  “- server/name: description” 与无工具提示；非 Lody 客户端不加摘要，输出与原来完全一致。
 - /tools 走会话 MCP 本地列表：直接读本会话已建立的工具清单发 agent_message_chunk 后 end_turn，
   不进入 BACKEND、不要求线程、不建线程、不调用模型。/status、/goal、/goal show 则进 BACKEND 原有
   命令路由并做线程归属校验；action=new 且尚未建立线程时不报错，改由同一更新通道回一句中文
