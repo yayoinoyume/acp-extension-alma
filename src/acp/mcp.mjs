@@ -388,13 +388,17 @@ export async function connectMcpServers(rawServers, options = {}) {
   const handshakeTimeoutMs = options.handshakeTimeoutMs === undefined ? 10000 : options.handshakeTimeoutMs;
   const signal = options.signal;
   const connections = [];
+  const established = [];
   try {
     const results = await Promise.all(entries.map(async (entry) => {
-      const connection = entry.transport === "http"
+      const httpTransport = entry.transport === "http";
+      const connection = httpTransport
         ? http.connect(entry.config, { handshakeTimeoutMs, cwd: options.cwd })
         : createConnection(entry.config, handshakeTimeoutMs, options.cwd);
       connections.push(connection);
       const tools = await connection.initialize(signal);
+      if (httpTransport) established.push("http");
+      else established.push("stdio");
       return { connection, tools };
     }));
     const allTools = [];
@@ -419,6 +423,9 @@ export async function connectMcpServers(rawServers, options = {}) {
     }
     return {
       tools: allTools,
+      establishedTransports() {
+        return established.slice();
+      },
       resolveTool(name) {
         if (typeof name !== "string" || !name) return { error: "invalid" };
         const exact = allTools.find((tool) => tool.qualifiedName === name);
@@ -437,4 +444,14 @@ export async function connectMcpServers(rawServers, options = {}) {
     await Promise.allSettled(connections.map((connection) => connection.close()));
     throw err;
   }
+}
+
+export function summarizeMcpConnections(transports) {
+  const counts = { http: 0, stdio: 0 };
+  if (!Array.isArray(transports)) return counts;
+  for (const transport of transports) {
+    if (transport === "http") counts.http += 1;
+    else if (transport === "stdio") counts.stdio += 1;
+  }
+  return counts;
 }

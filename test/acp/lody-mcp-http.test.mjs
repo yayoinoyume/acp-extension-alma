@@ -2,8 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
-import { McpError, connectMcpServers } from "../../src/acp/mcp.mjs";
-import { backendCapabilities } from "../../src/acp/index.mjs";
+import { McpError, connectMcpServers, summarizeMcpConnections } from "../../src/acp/mcp.mjs";
+import { backendCapabilities, renderMcpToolListing } from "../../src/acp/index.mjs";
 import { readLodySupport } from "../../src/acp/extensions.mjs";
 import { readClientCapabilities } from "../../src/acp/updates.mjs";
 import {
@@ -570,4 +570,69 @@ test("the initialized notification uses the negotiated handshake timeout", () =>
   const signal = new AbortController().signal;
   assert.deepEqual(handshakeNotifyOptions(signal, 4321), { signal, timeoutMs: 4321 });
   assert.deepEqual(handshakeNotifyOptions(undefined, 9000), { signal: undefined, timeoutMs: 9000 });
+});
+
+test("the established transport summary counts only http and stdio values", () => {
+  assert.deepEqual(summarizeMcpConnections([]), { http: 0, stdio: 0 });
+  assert.deepEqual(summarizeMcpConnections(["http"]), { http: 1, stdio: 0 });
+  assert.deepEqual(summarizeMcpConnections(["stdio", "stdio"]), { http: 0, stdio: 2 });
+  assert.deepEqual(summarizeMcpConnections(["http", "stdio", "http"]), { http: 2, stdio: 1 });
+  assert.deepEqual(summarizeMcpConnections(["sse", "", null, undefined, "HTTP", 1]), { http: 0, stdio: 0 });
+  assert.deepEqual(summarizeMcpConnections(null), { http: 0, stdio: 0 });
+  assert.deepEqual(summarizeMcpConnections("http"), { http: 0, stdio: 0 });
+});
+
+test("an empty server list reports no established transports and no connections", async () => {
+  const empty = await connectMcpServers([], { cwd: repoRoot });
+  try {
+    assert.deepEqual(empty.tools, []);
+    assert.deepEqual(empty.establishedTransports(), []);
+    assert.deepEqual(summarizeMcpConnections(empty.establishedTransports()), { http: 0, stdio: 0 });
+  } finally {
+    await empty.close();
+  }
+});
+
+test("the tool listing keeps the original lines and adds one Chinese connection summary for Lody only", () => {
+  const tools = [
+    { qualifiedName: "fixture-A/echo", description: "Echo text with server marker" },
+    { qualifiedName: "fixture-A/quiet", description: "" },
+  ];
+  assert.equal(
+    renderMcpToolListing({ lody: true, transports: ["stdio"], tools }),
+    "本会话已连接的 MCP 服务　HTTP 0 个，stdio 1 个\n- fixture-A/echo: Echo text with server marker\n- fixture-A/quiet",
+  );
+  assert.equal(
+    renderMcpToolListing({ lody: true, transports: ["http", "stdio", "http"], tools }),
+    "本会话已连接的 MCP 服务　HTTP 2 个，stdio 1 个\n- fixture-A/echo: Echo text with server marker\n- fixture-A/quiet",
+  );
+  assert.equal(
+    renderMcpToolListing({ lody: true, transports: ["http"], tools: [] }),
+    "本会话已连接的 MCP 服务　HTTP 1 个，stdio 0 个\nNo tools available in this session.",
+  );
+  assert.equal(
+    renderMcpToolListing({ lody: true, transports: [], tools: [] }),
+    "本会话没有已连接的 MCP 服务\nNo tools available in this session.",
+  );
+  assert.equal(
+    renderMcpToolListing({ lody: false, transports: ["http"], tools }),
+    "- fixture-A/echo: Echo text with server marker\n- fixture-A/quiet",
+  );
+  assert.equal(renderMcpToolListing({ lody: false, transports: [], tools: [] }), "No tools available in this session.");
+  const leaky = renderMcpToolListing({
+    lody: true,
+    transports: ["http"],
+    tools: [{ qualifiedName: "s/t", description: "d" }],
+    url: "http://127.0.0.1:9/mcp",
+    headers: [{ name: "X-Test-Marker", value: "marker-header" }],
+    sessionId: "marker-session",
+    args: ["--marker-arg"],
+    env: [{ name: "MARKER_ENV", value: "marker-env" }],
+  });
+  assert.equal(leaky, "本会话已连接的 MCP 服务　HTTP 1 个，stdio 0 个\n- s/t: d");
+  assert.equal(leaky.includes("marker"), false);
+  assert.equal(
+    renderMcpToolListing({ lody: true, transports: ["http"], tools: null }),
+    "本会话已连接的 MCP 服务　HTTP 1 个，stdio 0 个\nNo tools available in this session.",
+  );
 });

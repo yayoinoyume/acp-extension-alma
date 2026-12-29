@@ -202,27 +202,59 @@ test("multiple blocks, mixed blocks and block-text mismatch preserve the origina
   assert.equal(planLodyDelegatedCommand(nonText), null);
 });
 
-test("empty-thread local commands reject without creating a thread or starting a model turn", async () => {
+test("empty-thread status and goal views answer in Chinese while writes, aborts and other errors stay strict", async () => {
   const backend = createAlmaBackend({ ...ALMA });
   const session = await backend.openSession({ action: "new", sessionId: "lody-commands-" + process.pid + "-" + Date.now(), cwd: root });
   try {
+    const answers = new Map();
     for (const command of ["/status", "/goal", "/goal show"]) {
       const text = delegatedText(command);
       const input = frozenInput(text);
       const normalized = planLodyDelegatedCommand(input);
       assert.deepEqual(normalized, normalizedExpected(command));
       assert.equal(input.blocks[0].text, text);
-      const err = await errorOf(session.prompt({ text: normalized.text, blocks: normalized.blocks }));
-      assert.equal(err && err.code, "ALMA_INVALID_PARAMS", command);
-      assert.match(String(err && err.message), /no thread yet/);
+      const updates = [];
+      const result = await session.prompt({
+        text: normalized.text,
+        blocks: normalized.blocks,
+        onUpdate: (update) => {
+          updates.push(update);
+        },
+      });
+      assert.deepEqual(result, { stopReason: "end_turn" }, command);
+      assert.equal(updates.length, 1, command);
+      assert.equal(updates[0].sessionUpdate, "agent_message_chunk", command);
+      const answer = updates[0].content.text;
+      assert.match(answer, /Alma 线程/, command);
+      assert.match(answer, /普通消息/, command);
+      assert.doesNotMatch(answer, /成功|已执行|已批准|tool_call/, command);
+      answers.set(command, answer);
     }
-    const bare = await errorOf(session.prompt({ text: "/status" }));
-    assert.equal(bare && bare.code, "ALMA_INVALID_PARAMS");
-    assert.match(String(bare && bare.message), /no thread yet/);
-    const bareGoal = await errorOf(session.prompt({ blocks: [{ type: "text", text: "/goal show" }] }));
-    assert.equal(bareGoal && bareGoal.code, "ALMA_INVALID_PARAMS");
-    assert.match(String(bareGoal && bareGoal.message), /no thread yet/);
+    assert.equal(answers.get("/goal"), answers.get("/goal show"));
+    assert.match(answers.get("/status"), /状态/);
+    assert.doesNotMatch(answers.get("/status"), /目标/);
+    assert.match(answers.get("/goal show"), /当前尚无目标/);
+
+    const bareStatus = await session.prompt({ text: "/status" });
+    assert.deepEqual(bareStatus, { stopReason: "end_turn" });
+    const bareGoal = await session.prompt({ blocks: [{ type: "text", text: "/goal show" }] });
+    assert.deepEqual(bareGoal, { stopReason: "end_turn" });
     assert.equal(planLodyDelegatedCommand(frozenInput("/status")), null);
+
+    const clear = await errorOf(session.prompt({ text: "/goal clear" }));
+    assert.equal(clear && clear.code, "ALMA_INVALID_PARAMS");
+    assert.match(String(clear && clear.message), /no thread yet/);
+    for (const write of ["/goal pause", "/goal resume", "/goal set finish the audit"]) {
+      const err = await errorOf(session.prompt({ text: write }));
+      assert.equal(err && err.code, "ALMA_UNSUPPORTED", write);
+    }
+
+    const controller = new AbortController();
+    controller.abort();
+    const abortedStatus = await errorOf(session.prompt({ text: "/status", signal: controller.signal }));
+    assert.equal(abortedStatus && abortedStatus.code, "ALMA_ABORTED");
+    const abortedGoal = await errorOf(session.prompt({ blocks: [{ type: "text", text: "/goal show" }], signal: controller.signal }));
+    assert.equal(abortedGoal && abortedGoal.code, "ALMA_ABORTED");
   } finally {
     await session.close();
   }

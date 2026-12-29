@@ -929,6 +929,11 @@ export function createAlmaBackend(options = {}) {
     }
     checkAbort(signal);
 
+    function hasThread() {
+      const info = internalSession.getThreadInfo();
+      return Boolean(info && typeof info.threadId === 'string' && info.threadId && typeof info.workspaceId === 'string' && info.workspaceId);
+    }
+
     async function currentThread(threadSignal) {
       checkAbort(threadSignal);
       const info = internalSession.getThreadInfo();
@@ -1002,6 +1007,16 @@ export function createAlmaBackend(options = {}) {
         if (typeof promptOptions.onUpdate !== 'function') return;
         await promptOptions.onUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: line } });
       };
+      if (action === 'new' && !hasThread()) {
+        if (command.name === 'status') {
+          await emit('当前还没有 Alma 线程，先发送一条普通消息，再查看状态。');
+          return { stopReason: 'end_turn' };
+        }
+        if (command.name === 'goal' && command.action === 'show') {
+          await emit('当前尚无目标：还没有 Alma 线程，先发送一条普通消息。');
+          return { stopReason: 'end_turn' };
+        }
+      }
       if (command.name === 'status') {
         await emit(formatStatus(await readRunStatus(commandSignal)));
         return { stopReason: 'end_turn' };

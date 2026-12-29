@@ -110,13 +110,13 @@ src/alma/*.mjs、docs/usage.txt 与 docs/lody-*.txt（四份组内说明）。
 - 主动取消与取消后继续下一轮        已接线待实测
 - 会话隔离（每会话独立端点/工作区） 已接线待实测
 - 权限模式 ask/auto/deny            已接线待实测（每会话独立，含空模型目录；正式 CLI 下只管手动 /tool 审批）
-- 手动 /tools 与 /tool              已接线待实测（deny 时不申请许可、不执行）
+- 手动 /tools 与 /tool              已接线待实测（Lody 宿主首行给本会话 HTTP/stdio 连接数；deny 时不申请许可、不执行）
 - 原生工具（Read/Write/Bash 等）     正式 CLI 一律关闭（每轮显式 noTools:true、tools:[]、enabledMCPServerIds:[]）
 - 标题（生成 + 手工锁）             已接线待实测
 - usage / 上下文用量                已接线待实测
 - 历史读取与 load 回放              已接线待实测
-- /goal 查看与清除                  已接线待实测（不写目标、不起回合）
-- /status 只读运行状态              已接线待实测
+- /goal 查看与清除                  已接线待实测（不写目标、不起回合；空线程直接回中文说明）
+- /status 只读运行状态              已接线待实测（空线程直接回中文说明）
 - 插话 steer（同一活动轮）          库层机制（正式 CLI 不宣告；迟到插话留不在同一回合）
 - 提问表单（AskUserQuestion）       库能力，正式 CLI 不启用（CLI 不连原生目录与提问订阅）
 - stdio MCP（每会话专属）           已接线待实测
@@ -185,9 +185,9 @@ test/alma/lody-aux-model.test.mjs（生产判断函数纯数据断言、真实 C
 test/integration/lody-steer-safety.test.mjs（正式入口与库层工厂的能力投影、正式装配固定关闭原生工具；
 不建线程、不联网）、
 test/alma/lody-goal.test.mjs（目标快照、用量映射与标题锁纯数据断言）、
-test/acp/lody-commands.test.mjs（Lody 代发只读命令识别与不提权边界）、
+test/acp/lody-commands.test.mjs（Lody 代发只读命令识别、不提权边界与空线程中文答复）、
 test/acp/lody-delegated-first-turn.test.mjs（首回合固定尾注：代发与无头发送者两条路径的精确匹配边界）、
-test/acp/lody-mcp-http.test.mjs（HTTP MCP 纯数据读取器：帧、会话头、超时与读取器释放，不起服务）、
+test/acp/lody-mcp-http.test.mjs（HTTP MCP 纯数据读取器、连接汇总与 /tools 列表渲染：不起服务）、
 test/alma/lody-stop-status.test.mjs（/status 输出映射；真实会话显示未验）。
 
 端口只有一条：适配器、只读诊断与冻结验收命令都用同一个回环端口（默认 23001，--port 可改，

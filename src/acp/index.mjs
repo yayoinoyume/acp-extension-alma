@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { isAbsolute } from "node:path";
 import { StringDecoder } from "node:string_decoder";
-import { connectMcpServers, McpError } from "./mcp.mjs";
+import { connectMcpServers, McpError, summarizeMcpConnections } from "./mcp.mjs";
 import { validateHttpEntry, createHttpConnection } from "./mcp-http.mjs";
 import { parsePromptBlocks } from "./blocks.mjs";
 import { createUpdateFilter, normalizeLodySessionConfig, normalizeConfigOptions, readClientCapabilities, PERMISSION_MODES } from "./updates.mjs";
@@ -1293,10 +1293,11 @@ export function serveAcp(options) {
   async function runCommand(session, active, emit, command) {
     if (active.cancelled) return "cancelled";
     if (command.kind === "list") {
-      const lines = session.mcp.tools.length === 0
+      const toolLines = session.mcp.tools.length === 0
         ? "No tools available in this session."
         : session.mcp.tools.map((tool) => "- " + tool.qualifiedName + (tool.description ? ": " + tool.description : "")).join("\n");
-      await emit({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: lines } });
+      const text = renderMcpToolListing({ lody: lodyHost, transports: session.mcp.establishedTransports(), tools: session.mcp.tools });
+      await emit({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
       return active.cancelled ? "cancelled" : "end_turn";
     }
     if (command.kind === "usage") {
@@ -2093,4 +2094,16 @@ export function serveAcp(options) {
   }
 
   return done;
+}
+
+export function renderMcpToolListing(input) {
+  const args = isPlainObject(input) ? input : {};
+  const tools = Array.isArray(args.tools) ? args.tools : [];
+  const lines = tools.length === 0
+    ? "No tools available in this session."
+    : tools.map((tool) => "- " + tool.qualifiedName + (tool.description ? ": " + tool.description : "")).join("\n");
+  if (args.lody !== true) return lines;
+  const counts = summarizeMcpConnections(args.transports);
+  if (counts.http === 0 && counts.stdio === 0) return "本会话没有已连接的 MCP 服务\n" + lines;
+  return "本会话已连接的 MCP 服务　HTTP " + counts.http + " 个，stdio " + counts.stdio + " 个\n" + lines;
 }

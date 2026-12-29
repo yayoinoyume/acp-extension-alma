@@ -108,6 +108,9 @@ ACP 协议分发、MCP、回合与原生工具分别由 ACP / TURN / TOOLS 组�
   因此 /compact 在进入任何网络写之前就以 ALMA_UNSUPPORTED 拒绝（不触发摘要、不改设置、不换用别的模型），
   它也不再出现在 availableCommands 与 _meta.lody 能力里；Lody 因此不会自动发 /compact。
   替代：在 Alma 自己的界面里压缩，那里由用户直接看到它用的摘要模型。这是上游限制，需上游提供可绑定的摘要模型入口。
+- 空线程仅读：action=new 且还没有建立线程时，/status、/goal、/goal show 不查 API，直接经同一
+  onUpdate 通道回一句中文（尚无 Alma 线程，先发普通消息；当前尚无目标）后 end_turn；不建线程、
+  不推理、不写映射。已有线程的归属校验、网络错误、取消、关闭与 /goal clear 等写操作照旧报错。
 - /status：GET /api/threads/:id/run-status，输出标题、生成中、忙碌、非零发送中（sending）、
   排队插话、待恢复（pendingResumes）、后台任务/命令、目标回合与待回答。生成中只看
   activity.generating；忙碌对应服务器聚合的 busy，二者可能不同（例如 generating=false
