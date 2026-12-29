@@ -64,6 +64,8 @@ openNativeTools({
 - 字段被拒、返回值不合约时同样关闭已取得的交接资源，并以 ALMA_NATIVE_TOOLS 失败，
   不静默降级成无工具回合。
 - 没有钩子时以 noTools: true 发送：不启用不安全工具，如实呈现，不假装执行。
+- 正式 CLI 入口不使用本钩子：每轮固定发送显式 noTools:true、tools:[]、enabledMCPServerIds:[]，
+  不连接原生目录订阅与提问订阅（原因见 docs/lody-tools.txt 第十二节）。
 
 四、插话准入与真实协议（Alma 0.4.3076）
 --------------------------------------
@@ -88,15 +90,17 @@ openNativeTools({
   "socket 写成功"与"仅 queued"都不算应用。
 
 剩余上游限制（如实保留）：Alma 在判定线程并未真正生成时，会把 steer_generation
-退化成一条普通新回合（本机 0.4.3076 server.mjs 第 14816 行的 steering fallback；第 14816、14822 行
-写明的延迟后续只带 source=steering-followup）。竞态因此有两类回退：
+退化成一条普通新回合（本机 0.4.3076 server.mjs 的 steering fallback 分支：isGenerationActuallyLive
+判否时改走 appendAtPathEndViaGo，把内容写成 user-steer-<epoch ms> 的普通消息；该路径的延迟后续只带
+source=steering-followup）。行号随版本漂移，这里只以稳定符号定位。竞态因此有两类回退：
   1. 本地回退：第 2 步的本地空闲判断与第 3 步的只读 run-status 检查都发生在 ws.send 之前
-     （session.mjs 的准入与第 1261、1284 行），检查通过与真正发送之间线程仍可能转空闲，
+     （src/alma/session.mjs 的 fetchThreadGenerating 与 steer 准入），检查通过与真正发送之间线程仍可能转空闲，
      帧照样会发出，最终由服务端按退化路径处理；
   2. 服务端回退：服务端自己判定不活跃时退回普通新回合，这一判定无法由客户端消除。
 本组用第 2、3 步把"回合已结束但终态帧未到"的窗口压到最小，但不能宣称已消除上游原子性限制。
 退化路径还会丢工具权限，已在版本源码核实、未在真机观测到真实越权：
-  · 帧级：server.mjs 第 13988、14773、14946 行的 xEs/AEs 与线程工具恢复不继承 noTools，
+  · 帧级：server.mjs 的 xEs（保存交互回合设置）与 AEs（回填 toolKeys/enabledMCPServerIds）
+    及线程工具恢复都不继承 noTools，
     延迟后续只带 source=steering-followup，不带原工具白名单；
   · 回合级：固定版本 b4ff24765d66cf3c898db8dbc10360689a2f6d48 的
     server-go/internal/threads/localsteer.go:119–148 与 turns/settle.go:81–161 都会另构造

@@ -114,8 +114,17 @@ ACP 协议分发、MCP、回合与原生工具分别由 ACP / TURN / TOOLS 组�
   但 busy=true，或 sending/pendingResumes 非零）。缺失字段或零值不伪造输出，旧版本只
   返回 generating 或 busy 时照常显示。宿主收到取消只代表发出了停止请求，不代表服务器
   已实际停止；线程是否仍忙以 run-status 为准。
+- /status 显示的是「当前轮」与「线程」两件事，不能互相代替：生成中/忙碌描述本轮的即时活动状态，
+  而“线程能否被下一轮复用”要看 run-status 的可复用判定（busy、queuedSteers、pendingResumes、
+  backgroundShells/backgroundTasks、goalRunning 全部为空闲证据，见 docs/lody-turn.txt 第六节）。
+  本轮已结束但后台任务仍占着线程时，/status 可能显示不忙而线程仍不可复用；取消只能证明适配器
+  不再等待，不能证明服务器已停止。
 - /goal：/goal、/goal show（含 /goal show <任意文本>）都只读查看当前目标，参数不会被当成目标文本；
   /goal clear 删除目标。命令提示是 "show | clear"。
+  历史与首轮补充：首个 ACP 回合的宿主固定尾注曾让整段文本（命令 + 两个 LF + 289 字符说明）进入
+  parseLocalCommand，/goal show 因此被判成 set，随后由 BACKEND 在写请求之前以 ALMA_UNSUPPORTED 拒绝。
+  这只能说明目标没有被改写：不能据此说“已把目标改成说明文字”，也不能说该入口可用。
+  ACP 侧现在按文档 docs/lody-acp.txt 第六节先剥离唯一固定尾注再解析，同样的文本不再进入 set 分支。
   /goal pause、/goal resume、/goal <目标文本>（set）都在发任何写请求之前以 ALMA_UNSUPPORTED 拒绝，
   不会退回普通模型提示：set 会启动不经本适配器权限的目标回合；pause/resume 无法证明只切换暂停位
   （Alma 的 GET→PUT 窗口没有原子条件更新，目标完成/清空后会重建并可能起回合）。
@@ -147,9 +156,9 @@ ACP 协议分发、MCP、回合与原生工具分别由 ACP / TURN / TOOLS 组�
   因此这两类不会由本适配器发出，未作为已观测行为，也未在真实 Lody 会话里验证。
 - 复用现有连接与既有取消/结束守卫：不新开 WebSocket、不轮询、不延长连接，不新增生成或目标控制。
   只转发现有活动连接（活跃回合）里收到的事件：Alma 在回合结束后评估，连接关闭后才写入或广播的结果会错过，
-  之后可用 /goal show 查询已有目标。时序结论只核对过本机 Node 0.4.3076：server.mjs 第 11846 行 vns 的
-  第三个参数默认 0，第 14825 行评估调用为 vns(n, s)（不传第三个参数），所以该评估调用不增加计数，
-  已有的非零 tokensSpent 仍保留；不据此推广到 Go 路径或其他时序。
+  之后可用 /goal show 查询已有目标。时序结论只核对过本机 Node 0.4.3076：server.mjs 的 vns（求值结果合并，
+  第三个参数默认 0）在目标评估路径以 vns(n, s) 调用、不传第三个参数，所以该调用不增加计数，
+  已有的非零 tokensSpent 仍保留；不据此推广到 Go 路径或其他时序。行号随版本漂移，这里只以稳定符号定位。
 - 只读既有目标：不开放 set、pause、resume 等会触发回合的新控制；原有 /goal、/goal show、/goal clear、
   目标查询与 backend.goalSnapshot 导出保持不变（backend 只重导出 commands.mjs 的同一函数）。
 

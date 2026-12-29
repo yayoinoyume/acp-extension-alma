@@ -149,7 +149,7 @@ test("v2 probe negotiates v1 with intersected capabilities and no session side e
     assert.deepEqual(first.agentCapabilities, {
       loadSession: true,
       promptCapabilities: { image: true, audio: false, embeddedContext: true },
-      mcpCapabilities: { http: false, sse: false },
+      mcpCapabilities: { http: true, sse: false },
       sessionCapabilities: { close: {}, list: {}, resume: {}, fork: {}, archive: {}, title: {} },
       _meta: {
         lody: {

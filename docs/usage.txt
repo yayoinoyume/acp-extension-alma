@@ -57,6 +57,8 @@ JSON-RPC 帧，诊断信息写 stderr。
   无法确认）退出码为 1；参数错误为 2。
 - 该结果只是执行当时这两项的快照；未核对技能、压缩、路由、回复后自动建议、
   资源提取等其他路径，也不授权真实对话（实聊）或任何生成行为。
+- “无型号”只说明这两个字段当时没有显式型号，不等于不会调用辅助模型：同线程的记忆提取可以沿用
+  主型号，压缩与标题等路径各按 Alma 自己的设置决定型号，本诊断不对它们下结论。
 - 普通 --check 不带 --check-model 时输出与行为保持不变。
 
 三、在 Lody 自定义 ACP 命令中启动
@@ -107,15 +109,16 @@ src/alma/*.mjs、docs/usage.txt 与 docs/lody-*.txt（四份组内说明）。
 - 工具调用流（tool_call/update）    已接线待实测
 - 主动取消与取消后继续下一轮        已接线待实测
 - 会话隔离（每会话独立端点/工作区） 已接线待实测
-- 权限模式 ask/auto/deny            已接线待实测（每会话独立，含空模型目录）
+- 权限模式 ask/auto/deny            已接线待实测（每会话独立，含空模型目录；正式 CLI 下只管手动 /tool 审批）
 - 手动 /tools 与 /tool              已接线待实测（deny 时不申请许可、不执行）
+- 原生工具（Read/Write/Bash 等）     正式 CLI 一律关闭（每轮显式 noTools:true、tools:[]、enabledMCPServerIds:[]）
 - 标题（生成 + 手工锁）             已接线待实测
 - usage / 上下文用量                已接线待实测
 - 历史读取与 load 回放              已接线待实测
 - /goal 查看与清除                  已接线待实测（不写目标、不起回合）
 - /status 只读运行状态              已接线待实测
 - 插话 steer（同一活动轮）          库层机制（正式 CLI 不宣告；迟到插话留不在同一回合）
-- 提问表单（AskUserQuestion）       已接线待实测（目录、权限、宿主表单三者齐备才订阅）
+- 提问表单（AskUserQuestion）       库能力，正式 CLI 不启用（CLI 不连原生目录与提问订阅）
 - stdio MCP（每会话专属）           已接线待实测
 - 计划只读模式 plan_mode            上游受限（Alma 无会话级只读计划通道，明确拒绝）
 - 会话级 systemPrompt              上游受限（Alma 无线程级提示通道，明确拒绝）
@@ -179,6 +182,16 @@ test/alma/lody-tools.test.mjs、test/alma/lody-turn.test.mjs、
 test/alma/model-selection.test.mjs（读本机真实 Alma 的 GET /api/models，只读）、
 test/alma/lody-aux-model.test.mjs（生产判断函数纯数据断言、真实 CLI 只读诊断，
 以及普通 --version、-v 与 --check 未受影响的断言；版本号取真实 package.json）、
-test/integration/lody-steer-safety.test.mjs（正式入口与库层工厂的能力投影；不建线程、不联网）、
+test/integration/lody-steer-safety.test.mjs（正式入口与库层工厂的能力投影、正式装配固定关闭原生工具；
+不建线程、不联网）、
 test/alma/lody-goal.test.mjs（目标快照、用量映射与标题锁纯数据断言）、
-test/acp/lody-commands.test.mjs（Lody 代发只读命令识别与不提权边界）。
+test/acp/lody-commands.test.mjs（Lody 代发只读命令识别与不提权边界）、
+test/acp/lody-delegated-first-turn.test.mjs（首回合固定尾注：代发与无头发送者两条路径的精确匹配边界）、
+test/acp/lody-mcp-http.test.mjs（HTTP MCP 纯数据读取器：帧、会话头、超时与读取器释放，不起服务）、
+test/alma/lody-stop-status.test.mjs（/status 输出映射；真实会话显示未验）。
+
+端口只有一条：适配器、只读诊断与冻结验收命令都用同一个回环端口（默认 23001，--port 可改，
+但接受与诊断必须指向同一端口）。不存在第二个默认端口、遗留端口回退或自动换端口。
+test/acp/features.test.mjs 是旧的自建 ACP 客户端模拟用例，不在冻结验收命令内、本次也没有执行：
+它的 HTTP 能力断言只做静态同步（full 后端 + Lody 协商时 mcpCapabilities 为 http:true、sse:false），
+不能算已验证。

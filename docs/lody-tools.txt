@@ -17,9 +17,10 @@ resources/cli/alma 的实际行为为准，不引用未安装的上游版本。�
 已停用能力与原因
 ----------------
 - Bash、BashOutput、KillShell：本机 Alma 0.4.3076 在执行命令前可能先由上游策略放行
-  （server.mjs 第 7243 行 wci/GSa、第 9162 行 rQ/bci；另有第 9160 行附近的命令风险分析模型
-  与全局工具分析模型路径）。适配器无法强制每条命令都进入本会话审批，也无法约束这些分析模型，
-  因此**不向 Alma 发送命令工具**。没有任何通道状态（unavailable/unproven/confirmed）能解锁它们。
+  （server.mjs 的 wci/GSa 与 rQ/bci 两组判断，另有命令风险分析模型与全局工具分析模型路径；
+  行号随版本漂移，本文只以稳定符号定位）。适配器无法强制每条命令都进入本会话审批，
+  也无法约束这些分析模型，因此**不向 Alma 发送命令工具**。没有任何通道状态
+  （unavailable/unproven/confirmed）能解锁它们。
 - Task、TaskOutput：子任务可能自行执行命令并走另一套模型，适配器无法约束，一并停用。
 - ToolSearch、Skill、SlashCommand：可间接载入或执行未核对工具与脚本，停用。
 - Browser*、ChromeRelay*：依赖浏览器中继、可能操作真实浏览器，停用。
@@ -29,6 +30,12 @@ resources/cli/alma 的实际行为为准，不引用未安装的上游版本。�
 运行时不建立审批订阅，也不接管命令请求；不存在“把状态改成 confirmed 就放开命令”的路径。
 命令侧的回执构造与严格解析代码保留在 src/alma/handoff.mjs 并受测试覆盖，但当前不作为可用能力，
 也不会被 openNativeTools 激活。
+
+显式工具列表不是围栏（第 693 号取证）：Alma 0.4.3076 的 server.mjs 在 xNn（工具目录合并）里，
+除调用方给的 toolKeys 外还会并入 skillRequiredTools、fxt 与 extra；artifacts 开启时再并入
+「Write、Edit、Read、Glob、Bash、Skill」。同一版本的 Go 原生读取路径没有工作区围栏。
+结论：只传一份“只读清单”不能保证模型拿到的就是这份清单，所以正式 CLI 入口改为固定发送
+显式关闭的三元组，见第十二节；库接口（openNativeTools）保持原样。
 
 一、权限模式（permission_mode）
 -------------------------------
@@ -161,12 +168,28 @@ ask/auto 会带一条简短提示：“原生命令与子任务工具已停用�
 - 目录失败降级、中止与失败区分只在代码层实现，未做故障注入。
 - 未跑 npm test / npm run verify；未连接真实审批/提问通道。
 
-十一、接线点（供编排者）
-------------------------
-- bin/alma-acp.mjs 把 openNativeTools 传入 createAlmaBackend。
-- BACKEND 原样传给 createAlmaSession；TURN 在拿到 threadId 后、发送 generate_response 前调用：
+十一、库接口的接线点（不是正式 CLI 路径）
+----------------------------------------
+- 只对直接调用 createAlmaBackend / createAlmaSession 的调用方生效：把 openNativeTools 作为选项传入，
+  BACKEND 原样转交；TURN 在拿到 threadId 后、发送 generate_response 前调用：
   await openNativeTools({baseUrl, threadId, sessionId, cwd, model, permissionMode, planMode, client, signal, onUpdate})
   返回 {fields, close}；close 可 await、幂等。
 - fields 只含 noTools、tools、enabledMCPServerIds，均由本组按真实目录与固定允许清单计算，
   TURN 不得覆盖 model、用户内容与线程。
-- client 由 ACP 注入；仅使用 elicit（提问）。requestPermission 当前不使用。
+- client 由 ACP 注入；库路径只使用 elicit（提问），requestPermission 不使用。
+- 正式 CLI 不使用这条接线，见第十二节。
+
+十二、库接口与实际 CLI 的边界
+------------------------------
+- 正式入口（bin/alma-acp.mjs → createCliBackend）对所有权限模式都向 Alma 明确发送
+  noTools:true、tools:[]、enabledMCPServerIds:[]；它不导入、不连接原生目录订阅，也不订阅提问通道，
+  因此正式 CLI 不存在 AskUserQuestion 的可达路径。
+- 调用方即使给 createCliBackend 传 openNativeTools 也按“忽略”处理（与 steering 开关同策）；
+  传非法值仍以 ALMA_INVALID_PARAMS 拒绝。需要自定义原生工具的调用方直接使用 createAlmaBackend。
+- permission_mode 在正式 CLI 里只影响手动 /tool 的逐次审批与 deny 语义：/tools 列出会话 MCP 工具，
+  /tool 每次独立申请许可，deny 时不申请也不执行。它不再决定原生工具集合。
+- 原生工具代码（src/alma/native-tools.mjs、handoff 回执协议）保留并继续被测试覆盖，
+  但正式运行路径不激活；不要把“已停用”写成“已实现”，也不要把库接口能力当成 CLI 已交付。
+- 依据只到本机 0.4.3076 的源码符号（xNn、fxt、artifacts 名单）与 Go 读取路径，未做真机工具调用验证。
+- test/alma/lody-tools.test.mjs 里的「handoff 路径与本地时限取本机 Alma 0.4.3076 的真实端点」只断言
+  本仓库按该版本写死的路径与时限常量，没有连过真实端点；引用时不能当成实机证据。
