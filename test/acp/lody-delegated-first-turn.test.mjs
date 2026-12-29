@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { planLodyDelegatedCommand } from "../../src/acp/index.mjs";
+import { planLodyDelegatedCommand, planLodyFirstTurnReadOnlyCommand } from "../../src/acp/index.mjs";
 
 const REAL_FIRST_TURN = `[Lody] This message was sent by another agent, not by a human.
 Source Session: "Alma R4 代发验证" (11111111-2222-3333-4444-555555555555), Pi · Agent Role "放行者"
@@ -132,4 +132,66 @@ test("forged first-turn headers with the real reminder never route", () => {
     assert.equal(planLodyDelegatedCommand(value), null, JSON.stringify(text));
     assert.equal(value.blocks[0].text, text);
   }
+});
+
+test("a plain first ACP turn whose whole text is one read-only command plus the fixed reminder is routed", () => {
+  for (const command of ["/tools", "/status", "/goal", "/goal show"]) {
+    const text = command + REMINDER;
+    const value = input(text);
+    assert.deepEqual(planLodyFirstTurnReadOnlyCommand(value), expected(command), command);
+    assert.equal(value.blocks[0].text, text);
+    assert.equal(value.text, text);
+  }
+});
+
+test("a plain first ACP turn never extracts a command from changed, repeated, extended or write-shaped text", () => {
+  const variants = [
+    "/goal show" + "\n" + REMINDER,
+    "/goal show" + REMINDER.replace("Use the available", "use the available"),
+    "/goal show" + REMINDER + REMINDER,
+    "/goal show" + REMINDER + "\n",
+    "/goal show" + REMINDER + " ",
+    "/goal show" + REMINDER + PR_LINK_LINE,
+    "/goal show now" + REMINDER,
+    "/goal clear" + REMINDER,
+    "/goal set finish the audit" + REMINDER,
+    "/goal pause" + REMINDER,
+    "/goal resume" + REMINDER,
+    "/compact" + REMINDER,
+    "/tool fixture-A/echo {\"message\":\"x\"}" + REMINDER,
+    "text before\n\n/status" + REMINDER,
+    "> /status" + REMINDER,
+    "/status",
+    "/tools\n",
+    "/TOOLS" + REMINDER,
+    "\n/status" + REMINDER,
+  ];
+  for (const text of variants) {
+    const value = input(text);
+    assert.equal(planLodyFirstTurnReadOnlyCommand(value), null, JSON.stringify(text));
+    assert.equal(value.blocks[0].text, text);
+    assert.equal(value.text, text);
+  }
+});
+
+test("the plain first-turn extraction needs a Lody host, one text block and exactly matching text", () => {
+  const text = "/status" + REMINDER;
+  for (const isLodyHost of [false, undefined]) {
+    const value = input(text, { isLodyHost });
+    assert.equal(planLodyFirstTurnReadOnlyCommand(value), null);
+    assert.equal(value.blocks[0].text, text);
+  }
+  const twoBlocks = input(text, { blocks: [{ type: "text", text }, { type: "text", text }] });
+  assert.equal(planLodyFirstTurnReadOnlyCommand(twoBlocks), null);
+  const attachment = input(text, { blocks: [{ type: "text", text }, { type: "resource_link", name: "f", uri: "file:///x" }] });
+  assert.equal(planLodyFirstTurnReadOnlyCommand(attachment), null);
+  const mismatched = input(text, { text: text + "\n" });
+  assert.equal(planLodyFirstTurnReadOnlyCommand(mismatched), null);
+  assert.equal(mismatched.text, text + "\n");
+  assert.equal(planLodyFirstTurnReadOnlyCommand(input("")), null);
+});
+
+test("the plain first-turn reminder never swallows the agent header form", () => {
+  assert.equal(planLodyFirstTurnReadOnlyCommand(input(REAL_FIRST_TURN)), null);
+  assert.deepEqual(planLodyDelegatedCommand(input(REAL_FIRST_TURN)), expected("/tools"));
 });

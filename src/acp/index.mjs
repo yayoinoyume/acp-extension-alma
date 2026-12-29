@@ -209,6 +209,18 @@ export function planLodyDelegatedCommand(input) {
   return { text: command, blocks: [{ type: "text", text: command }] };
 }
 
+export function planLodyFirstTurnReadOnlyCommand(input) {
+  if (!isPlainObject(input) || input.isLodyHost !== true) return null;
+  if (!Array.isArray(input.blocks) || input.blocks.length !== 1) return null;
+  const block = input.blocks[0];
+  if (!isPlainObject(block) || block.type !== "text" || typeof block.text !== "string") return null;
+  if (typeof input.text !== "string" || input.text !== block.text) return null;
+  if (!block.text.endsWith(LODY_FIRST_TURN_TOOLS_REMINDER)) return null;
+  const command = block.text.slice(0, block.text.length - LODY_FIRST_TURN_TOOLS_REMINDER.length);
+  if (!LODY_DELEGATED_READ_ONLY_COMMANDS.has(command)) return null;
+  return { text: command, blocks: [{ type: "text", text: command }] };
+}
+
 function mapMcpContent(result) {
   if (!isPlainObject(result) || !Array.isArray(result.content)) return "";
   const parts = [];
@@ -1355,7 +1367,8 @@ export function serveAcp(options) {
     let stopReason = "end_turn";
     let failure = null;
     try {
-      const delegated = planLodyDelegatedCommand({ isLodyHost: lodyHost, blocks: parsed.blocks, text: parsed.text });
+      const delegated = planLodyDelegatedCommand({ isLodyHost: lodyHost, blocks: parsed.blocks, text: parsed.text })
+        || planLodyFirstTurnReadOnlyCommand({ isLodyHost: lodyHost, blocks: parsed.blocks, text: parsed.text });
       const delegatedCommand = delegated && (session.backend || delegated.text === "/tools") ? delegated : null;
       const promptBlocks = delegatedCommand ? delegatedCommand.blocks : parsed.blocks;
       const promptText = delegatedCommand ? delegatedCommand.text : parsed.text;
