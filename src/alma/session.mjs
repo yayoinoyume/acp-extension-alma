@@ -145,6 +145,43 @@ export function classifyTerminal(turn, candidate) {
   return null;
 }
 
+export function decideTerminalVerification(turn, candidate, state = {}) {
+  const idle = state.idle === true;
+  const failure = state.failure || null;
+  const confirmed = idle && !failure;
+  const verdict = classifyTerminal(turn, candidate);
+  if (verdict && verdict.outcome === 'error') return { ...verdict, confirmed };
+  if (failure && !idle) {
+    if (turn && turn.cancelRequested) return { outcome: 'cancelled', confirmed: false };
+    return {
+      outcome: 'state-error',
+      message: 'Could not verify Alma thread state: ' + sanitizeSnippet(failure && failure.message ? failure.message : String(failure)),
+      failure,
+      confirmed: false,
+    };
+  }
+  if (!verdict) return null;
+  if (verdict.outcome === 'completed' && turn && turn.cancelRequested) return { outcome: 'cancelled', confirmed };
+  return { ...verdict, confirmed };
+}
+
+export function assertThreadReusable(status) {
+  if (!isThreadGenerationIdle(status)) {
+    throw almaError('The previous Alma turn is still running; refusing to reuse the thread', 'ALMA_UNCERTAIN_STOP');
+  }
+}
+
+export function planGenerationCompletion(turn, data) {
+  const assistantId = data && typeof data.assistantMessageId === 'string' && data.assistantMessageId ? data.assistantMessageId : '';
+  const cancelRequested = Boolean(turn && turn.cancelRequested);
+  if (assistantId) {
+    if (!turn || !turn.messageIds || !turn.messageIds.has(assistantId)) return 'ignore';
+    return cancelRequested ? 'verify' : 'confirm';
+  }
+  if (!cancelRequested && (!turn || (!turn.sawStart && (!turn.messageIds || turn.messageIds.size === 0)))) return 'ignore';
+  return 'verify';
+}
+
 function isThreadGeneratingNow(status) {
   if (!status || typeof status !== 'object') return false;
   if (status.activity && typeof status.activity === 'object' && typeof status.activity.generating === 'boolean') return status.activity.generating === true;
@@ -454,24 +491,34 @@ export function createAlmaSession(options = {}) {
     if (update) pushNotification(turn, '_lody/session/usage_update', update);
   }
 
-  function applyConfirmedTerminal(turn, candidate) {
+  function applyTerminalDecision(turn, candidate, decision) {
     if (!candidate || turn.settled) return;
-    const verdict = classifyTerminal(turn, candidate);
-    turn.steers.failAll(verdict && verdict.outcome === 'cancelled' ? 'turn-cancelled' : 'turn-ended');
-    if (!verdict) return;
-    if (verdict.outcome === 'cancelled') {
-      turn.confirmedEnd = true;
+    if (!decision) {
+      turn.steers.failAll('turn-ended');
+      return;
+    }
+    if (decision.outcome === 'state-error') {
+      turn.confirmedEnd = false;
+      finishTurn(turn, null, almaError(decision.message, 'ALMA_THREAD_STATE', decision.failure));
+      return;
+    }
+    turn.steers.failAll(decision.outcome === 'cancelled' ? 'turn-cancelled' : 'turn-ended');
+    turn.confirmedEnd = decision.confirmed === true;
+    if (decision.outcome === 'cancelled') {
       finishTurn(turn, { stopReason: 'cancelled' });
       return;
     }
-    if (verdict.outcome === 'completed') {
+    if (decision.outcome === 'completed') {
       emitUsage(turn, candidate.data);
-      turn.confirmedEnd = true;
-      finishTurn(turn, { stopReason: verdict.stopReason });
+      finishTurn(turn, { stopReason: decision.stopReason });
       return;
     }
-    turn.confirmedEnd = true;
-    finishTurn(turn, null, almaError('Alma turn failed: ' + verdict.message, 'ALMA_TURN_ERROR'));
+    finishTurn(turn, null, almaError('Alma turn failed: ' + decision.message, 'ALMA_TURN_ERROR'));
+  }
+
+  function applyConfirmedTerminal(turn, candidate) {
+    if (!candidate || turn.settled) return;
+    applyTerminalDecision(turn, candidate, decideTerminalVerification(turn, candidate, { idle: true }));
   }
 
   function terminalPriority(candidate) {
@@ -514,16 +561,7 @@ export function createAlmaSession(options = {}) {
       const queued = turn.pendingTerminal;
       turn.pendingTerminal = null;
       if (turn.settled) return;
-      if (failure && !idle) {
-        turn.confirmedEnd = false;
-        if (turn.cancelRequested) {
-          finishTurn(turn, { stopReason: 'cancelled' });
-          return;
-        }
-        finishTurn(turn, null, almaError('Could not verify Alma thread state: ' + sanitizeSnippet(failure && failure.message ? failure.message : String(failure)), 'ALMA_THREAD_STATE', failure));
-        return;
-      }
-      applyConfirmedTerminal(turn, queued);
+      applyTerminalDecision(turn, queued, decideTerminalVerification(turn, queued, { idle, failure }));
     })();
   }
 
@@ -876,15 +914,7 @@ export function createAlmaSession(options = {}) {
       if (handleSteerFrame(turn, type, data)) return;
     }
     if (turn.cancelRequested) {
-      if (type === 'generation_completed') {
-        const assistantId = data && typeof data.assistantMessageId === 'string' && data.assistantMessageId ? data.assistantMessageId : '';
-        if (assistantId) {
-          if (!turn.messageIds.has(assistantId)) return;
-          turn.confirmedEnd = true;
-          finishTurn(turn, { stopReason: 'cancelled' });
-          return;
-        }
-      }
+      if (type === 'generation_completed' && planGenerationCompletion(turn, data) === 'ignore') return;
       const candidate =
         type === 'generation_stopped'
           ? { kind: 'stopped', data }
@@ -976,13 +1006,12 @@ export function createAlmaSession(options = {}) {
       return;
     }
     if (type === 'generation_completed') {
-      const assistantId = data && typeof data.assistantMessageId === 'string' && data.assistantMessageId ? data.assistantMessageId : '';
-      if (assistantId) {
-        if (!turn.messageIds.has(assistantId)) return;
+      const action = planGenerationCompletion(turn, data);
+      if (action === 'ignore') return;
+      if (action === 'confirm') {
         applyConfirmedTerminal(turn, { kind: 'completed', data });
         return;
       }
-      if (!turn.sawStart && turn.messageIds.size === 0) return;
       queueTerminalVerification(turn, { kind: 'completed', data });
       return;
     }
@@ -1070,9 +1099,7 @@ export function createAlmaSession(options = {}) {
         throw almaError('Could not confirm that the previous Alma turn stopped; refusing to reuse the thread', 'ALMA_UNCERTAIN_STOP', err);
       }
       if (turn.cancelRequested) return;
-      if (!isThreadGenerationIdle(status)) {
-        throw almaError('The previous Alma turn is still running; refusing to reuse the thread', 'ALMA_UNCERTAIN_STOP');
-      }
+      assertThreadReusable(status);
       threadUncertain = false;
     }
     subagents.setThread(threadId);

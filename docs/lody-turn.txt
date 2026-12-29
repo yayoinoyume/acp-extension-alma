@@ -123,15 +123,31 @@ turnCapabilities 的直接调用方；正式运行路径不能从参数或配置
 
 六、终止与超时规则
 ------------------
-- 主动取消：只发一次 stop_generation；收到确认终态（Generation stopped、取消意图下
-  的完成帧）即在 cancelMs 内结束为 cancelled；取消后不再有新的回合被静默拉起。
+- 主动取消：只发一次 stop_generation。宿主收到取消或 cancelMs 到期只表示适配器停止
+  等待并向宿主返回 cancelled，不代表服务器已经实际停止；只有收到服务器确认终态
+  （Generation stopped、取消意图下的完成帧）并确认线程空闲，才记为已确认结束并允许
+  之后复用同一线程。取消后不再有新的回合被静默拉起。
 - 服务器 turnEndReason 为 abort / aborted / stopped / cancelled 一律映射 cancelled；
   error 才是真实故障。
 - 取消意图下收到真实错误（generation_error / turnEndReason=error）时不得吞成
-  cancelled：仍以 ALMA_TURN_ERROR 抛出，错误文本单行脱敏，便于审计；用户主动停止
-  本身不会被重新报成模型失败。
-- 终态核验：run-status 读取有界重查（读取滞后不直接丢弃已声明的终态），仍读不到空闲
-  时按服务器已声明的终态收尾，不拖成 ALMA_TIMEOUT。
+  cancelled：即使核验读失败或线程仍忙也仍以 ALMA_TURN_ERROR 抛出，错误文本单行脱敏，
+  便于审计；用户主动停止本身不会被重新报成模型失败。
+- 终态核验：收到待核验的完成/停止/错误帧后，对 run-status 最多读取 3 次；只有读到
+  可安全复用的空闲状态才写入 confirmedEnd。3 次都仍忙且没有读错误时，仍按已声明的
+  终态给宿主完成/取消/错误反馈，但线程保持未确认，不标记已确认空闲，也不无界等待。
+  本核验适用于取消意图下的完成帧（即使带本回合有效 assistantMessageId 也不能凭 ID
+  确认空闲），以及缺少本回合有效完成 ID 的完成/停止/错误帧；取消完成帧被核验为
+  普通完成时仍按取消收尾，真实错误仍保留。非本回合、旧回合或异线程的完成 ID 一律
+  忽略。正常未取消且完成帧带本回合有效 assistantMessageId 时仍按原行为直接确认，
+  不等 run-status。
+- 可安全复用的判定：busy=true 即不空闲；activity 中 generating=true，或 sending、
+  queuedSteers、pendingResumes、backgroundShells、backgroundTasks 任一为正数，或
+  goalRunning=true，同样不空闲。旧版本只返回 activity.generating 或顶层 busy 时按
+  这些字段兼容；字段缺失、类型不符或没有任何空闲证据都不当成空闲。后台任务等让线程
+  保持忙时，当前回合仍在有界核验后收尾，但线程不会被误判为可复用。
+- 未确认线程的复用：本轮未确认结束时，下一次发送前只用一次有界的 run-status 检查；
+  仍忙或读取失败一律以 ALMA_UNCERTAIN_STOP 拒绝发送，不自动重发，也不改走新建线程；
+  只有明确空闲后才解除未确认状态并继续原线程。
 - 启动期（已发送、尚无内容）到达的 generation_error 照样计入真实故障，不当作旧帧忽略。
 - 长时间工具或审批等待：存在未闭合工具调用时不按 idleMs 判死，改用 toolWaitMs 上限，
   且每次新的等待重新计时；超出上限仍以 ALMA_TIMEOUT 结束，不使用无限取消超时。
@@ -179,6 +195,7 @@ turnCapabilities 的直接调用方；正式运行路径不能从参数或配置
 本组测试不联网、不起模拟服务、不另造客户端：
 
   node --test --test-concurrency=1 --test-reporter=spec test/alma/lody-turn.test.mjs
+  node --test --test-concurrency=1 --test-reporter=spec test/alma/lody-stop-status.test.mjs
 
 覆盖：插话顺序匹配与相邻同文、重复帧与迟到回放、独立结算与丢弃、空闲/已终止时拒绝
 插话、原生工具字段（空列表保留、不自动只读、显式 readOnly 透传、类型校验、拒绝覆盖）、
@@ -186,6 +203,11 @@ turnCapabilities 的直接调用方；正式运行路径不能从参数或配置
 子任务工具位置映射（仅 partIndex 的成功与失败结果、同位置跨任务与跨消息复用、重复帧、
 未知位置、取消后迟到）、最终 parts 对账（已流式文本不重复但工具仍逐条对账）、增量
 去重、终态闭合、失败闭合工具、跨线程归属，以及真实 session 对象在无回合时的拒绝。
+
+lody-stop-status.test.mjs 只用生产纯函数覆盖：明确空闲、busy 与 generating 区别、
+sending/pendingResumes 等阻塞项、旧字段兼容、三次非空闲无异常不确认空闲且拒绝复用、
+取消正常终止、取消完成帧匹配本回合 ID 仍须核验、正常未取消且匹配 ID 的直接完成保持、
+已有终态错误保留，以及 /status 文案。
 
 真实验收属于第二段：在真实 Lody + 真实 Alma 上核对长回合插话、取消、工具流与子任务，
 本文件不提供任何"已通过"结论。
