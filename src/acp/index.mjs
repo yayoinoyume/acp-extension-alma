@@ -1293,9 +1293,6 @@ export function serveAcp(options) {
   async function runCommand(session, active, emit, command) {
     if (active.cancelled) return "cancelled";
     if (command.kind === "list") {
-      const toolLines = session.mcp.tools.length === 0
-        ? "No tools available in this session."
-        : session.mcp.tools.map((tool) => "- " + tool.qualifiedName + (tool.description ? ": " + tool.description : "")).join("\n");
       const text = renderMcpToolListing({ lody: lodyHost, transports: session.mcp.establishedTransports(), tools: session.mcp.tools });
       await emit({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
       return active.cancelled ? "cancelled" : "end_turn";

@@ -391,14 +391,12 @@ export async function connectMcpServers(rawServers, options = {}) {
   const established = [];
   try {
     const results = await Promise.all(entries.map(async (entry) => {
-      const httpTransport = entry.transport === "http";
-      const connection = httpTransport
+      const connection = entry.transport === "http"
         ? http.connect(entry.config, { handshakeTimeoutMs, cwd: options.cwd })
         : createConnection(entry.config, handshakeTimeoutMs, options.cwd);
       connections.push(connection);
       const tools = await connection.initialize(signal);
-      if (httpTransport) established.push("http");
-      else established.push("stdio");
+      established.push(entry.transport);
       return { connection, tools };
     }));
     const allTools = [];
