@@ -2,7 +2,15 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { cliBackendOptions, cliNativeToolHandoff, createAlmaBackend, createCliBackend } from "../../src/alma/backend.mjs";
+import {
+  applyInitialConfig,
+  buildConfigOptions,
+  cliBackendOptions,
+  cliNativeToolHandoff,
+  createAlmaBackend,
+  createCliBackend,
+  createSelectionState,
+} from "../../src/alma/backend.mjs";
 import { backendCapabilities } from "../../src/acp/index.mjs";
 import { readLodySupport } from "../../src/acp/extensions.mjs";
 import { filterNativeToolFields } from "../../src/alma/session.mjs";
@@ -77,4 +85,21 @@ test("the production CLI assembly always denies every Alma native tool", async (
   assert.equal(assembled.port, ALMA.port);
   assert.equal(cliBackendOptions({ ...ALMA }).openNativeTools, cliNativeToolHandoff);
   assert.equal(cliBackendOptions({ ...ALMA, stateDir: path.join(root, ".work", "cli-state") }).stateDir, path.join(root, ".work", "cli-state"));
+});
+
+test("the permission mode text matches the per-call approval this adapter really performs", () => {
+  const state = createSelectionState();
+  applyInitialConfig(null, state, { permission_mode: "auto" }, false);
+  const option = buildConfigOptions(null, state, true).find((item) => item.id === "permission_mode");
+  assert.equal(option.name, "Permission mode");
+  assert.equal(option.category, "_permission");
+  assert.equal(option.type, "select");
+  assert.equal(option.currentValue, "auto");
+  assert.deepEqual(option.options.map((item) => item.value), ["ask", "auto", "deny"]);
+  const byValue = Object.fromEntries(option.options.map((item) => [item.value, item]));
+  assert.equal(/without asking again/i.test(byValue.auto.description), false);
+  assert.match(byValue.auto.description, /asks? again/i);
+  assert.match(byValue.auto.description, /never remembers an approval/i);
+  assert.equal(byValue.ask.description, "Ask before running a tool in this session");
+  assert.equal(byValue.deny.description, "No tools run in this session");
 });

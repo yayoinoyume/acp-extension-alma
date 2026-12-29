@@ -45,7 +45,7 @@ const PERMISSION_MODE_DEFAULT = 'ask';
 const MAX_ADDITIONAL_DIRECTORIES = 16;
 const PERMISSION_MODE_OPTIONS = [
   { value: 'ask', name: 'Ask', description: 'Ask before running a tool in this session' },
-  { value: 'auto', name: 'Auto', description: 'Run approved tools without asking again' },
+  { value: 'auto', name: 'Auto', description: 'Every /tool call asks again; this session never remembers an approval' },
   { value: 'deny', name: 'Deny', description: 'No tools run in this session' },
 ];
 const ARCHIVE_TITLE_MAX = 500;
