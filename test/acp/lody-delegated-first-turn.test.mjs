@@ -89,6 +89,8 @@ test("extra text around the command with the real reminder never routes", () => 
     withBody("/status\n\nextra"),
     withBody("text before\n\n/status"),
     withBody("/status\n\n"),
+    withBody("> /status"),
+    withBody("```\n/status\n```"),
     withBody("/agent"),
     withBody("/status ") + "\n",
   ];
