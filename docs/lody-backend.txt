@@ -52,7 +52,8 @@ ACP 协议分发、MCP、回合与原生工具分别由 ACP / TURN / TOOLS 组�
   plan_mode 不下发，因为无法核实只读机制。
 - session.setConfigOption({ configId, value, signal })：permission_mode 只接受字符串值；plan_mode 只做类型校验，
   任何布尔值都以 ALMA_UNSUPPORTED 说明不可控。其它未知 configId 仍报错。
-- session.availableCommands：ACP AvailableCommand 数组，当前为 status、goal（含 input.hint）；/compact 不宣告（见第四节）。
+- session.availableCommands：ACP AvailableCommand 数组，当前为 status、goal、title（后两者含 input.hint）；
+  /compact 不宣告（见第四节）。
 - session.prompt({…, client?})：命令判定只看“授权来源”——无 blocks 时看 text，有 blocks 时只接受恰好一个
   合法 text 块并用其文本判定；多块、附件、资源块一律不识别为命令，同时传 text 与 blocks 时 text 不能偷换指令
   （块是 hello、text 是 /compact 时不会执行命令）。命中声明的命令即进入本地处理并把结果作为 agent_message_chunk
@@ -108,9 +109,10 @@ ACP 协议分发、MCP、回合与原生工具分别由 ACP / TURN / TOOLS 组�
   因此 /compact 在进入任何网络写之前就以 ALMA_UNSUPPORTED 拒绝（不触发摘要、不改设置、不换用别的模型），
   它也不再出现在 availableCommands 与 _meta.lody 能力里；Lody 因此不会自动发 /compact。
   替代：在 Alma 自己的界面里压缩，那里由用户直接看到它用的摘要模型。这是上游限制，需上游提供可绑定的摘要模型入口。
-- 空线程仅读：action=new 且还没有建立线程时，/status、/goal、/goal show 不查 API，直接经同一
-  onUpdate 通道回一句中文（尚无 Alma 线程，先发普通消息；当前尚无目标）后 end_turn；不建线程、
-  不推理、不写映射。已有线程的归属校验、网络错误、取消、关闭与 /goal clear 等写操作照旧报错。
+- 空线程仅读：action=new 且还没有建立线程时，/status、/goal、/goal show、/title、/title 新标题 不查 API，
+  直接经同一 onUpdate 通道回一句中文（尚无 Alma 线程，先发普通消息；当前尚无目标；查看与设置标题同理）
+  后 end_turn；不建线程、不推理、不写映射，/title 新标题 也不缓存待应用的标题。
+  已有线程的归属校验、网络错误、取消、关闭与 /goal clear 等写操作照旧报错。
 - /status：GET /api/threads/:id/run-status，输出标题、生成中、忙碌、非零发送中（sending）、
   排队插话、待恢复（pendingResumes）、后台任务/命令、目标回合与待回答。生成中只看
   activity.generating；忙碌对应服务器聚合的 busy，二者可能不同（例如 generating=false
@@ -122,6 +124,11 @@ ACP 协议分发、MCP、回合与原生工具分别由 ACP / TURN / TOOLS 组�
   backgroundShells/backgroundTasks、goalRunning 全部为空闲证据，见 docs/lody-turn.txt 第六节）。
   本轮已结束但后台任务仍占着线程时，/status 可能显示不忙而线程仍不可复用；取消只能证明适配器
   不再等待，不能证明服务器已停止。
+- 已有线程的 /status 在原内容之后追加三行可读事实：打开方式（取 openSession 的实际 action：new 新建会话、
+  load 加载历史会话、resume 恢复会话、fork 分叉会话）、本会话当前生效的 permission_mode（直接取本会话状态，
+  不是配置默认值），以及仅当 action=load 成功时出现的「历史回放: N 条消息」——N 是这次 load 真正重放里
+  不同 messageId 的个数（与 buildHistoryReplay 同源），不读持久化文件、不复述对话正文、不猜线程 id。
+  单独调用 formatStatus(status) 时这三行都不出现，旧输出逐字不变；无线程时的中文提示仍是 R6 文案。
 - /goal：/goal、/goal show（含 /goal show <任意文本>）都只读查看当前目标，参数不会被当成目标文本；
   /goal clear 删除目标。命令提示是 "show | clear"。
   历史与首轮补充：首个 ACP 回合的宿主固定尾注曾让整段文本（命令 + 两个 LF + 289 字符说明）进入
@@ -134,6 +141,21 @@ ACP 协议分发、MCP、回合与原生工具分别由 ACP / TURN / TOOLS 组�
   替代：查看与清除在本适配器可用；设目标、暂停/恢复请在 Alma 自己的界面操作。
   Lody 侧：只要声明了 controlActions，未在 promptActions 里的动作不会退成斜线按钮，所以 pause/resume
   不会出现在宿主按钮里，也不能被当作“已支持”。
+- /title：本地斜线命令，只改当前 Alma 线程的标题，不触发任何模型回合、不改消息历史。
+  · 解析只看原文、不先 trim：整段文本必须从第 0 个字符起就是 /title，或 /title 加一个以上 ASCII 空格
+    再跟一行标题。前面有空白或换行、用 TAB 等其它空白当分隔、标题里含 C0/DEL/C1 或 LF/CR/U+2028/U+2029、
+    结尾多一个换行，一律不算设置：整条文本判成 invalid，经同一 onUpdate 通道回一句中文说明后 end_turn，
+    不截掉换行、不丢掉尾随字符、不把后面的附加说明当标题，也绝不写入。
+  · /title 无参数（行尾允许若干 ASCII 空格）只读：GET /api/threads?ids=<当前线程> 后回显真实标题；
+    没有线程时只提示先发送一条普通消息，不查 API、不建线程、不缓存标题、不推理。
+  · 设置前先核对归属：currentThread 校验 thread.id 与 thread.workspaceId 都属于本会话；工作区不一致，
+    或当前标题末尾已带归档标记 ' [alma-acp:<8 位十六进制>]' 时，只回中文说明并 end_turn，不写。
+  · 写入复用现成的 session.setTitle（PUT /api/threads/:id），随后再用 currentThread 读回核对：
+    读回标题必须同时等于写入值和请求值才算成功；不一致抛 ALMA_THREAD_STATE，不重试、也不改成成功文案。
+  · 成功后经现有 onUpdate 通道发 session_info_update（title 与 _meta.lody.titleSource=explicit），再 end_turn；
+    正文只确认 Alma 已保存，不承诺 Lody 已改名。
+  · 标题限制：非空、单行、不超过 200 字符、不能以 [alma-acp:…] 结尾（那是归档标记）。
+    错误文案按原因固定，分别为空标题、非单行、控制字符、过长、保留后缀，也用于归属与归档拒绝。
 - 命令执行前没有线程（还没发过消息）时明确报错，不会为了命令去建线程或调用模型。
 
 五、目标实时状态与用量
@@ -184,6 +206,12 @@ ACP 协议分发、MCP、回合与原生工具分别由 ACP / TURN / TOOLS 组�
 8. 后端转交由 shouldForwardPromptUpdate(update, locked) 判断（backend.mjs 导出，prompt 实际使用）：
    只有真正带 title 字段的 session_info_update 才走原有 shouldForwardTitleUpdate 标题锁规则；
    不带 title 的目标或其他元数据通知直接转交，不改写 update、不补 titleSource。
+9. /title 是用户显式改名的唯一入口，边界见第四节：只认从第 0 个字符起就是 /title 的单行原文本，
+   写前核对线程归属与归档标记，写后读回核对，成功才按 titleSource=explicit 上报；
+   它不写 pendingTitle，也从不为改名建线程。
+10. Lody 自己发起的重命名没有自动反向保证：宿主把标题改在本地，不会经 /api/threads 写回 Alma；
+   只有本适配器经 session/set_title 或 /title 的写入才落到 Alma。宿主手动标题锁与 explicit 锁照旧保留，
+   两边标题可能不同步，直到有人经本适配器显式再改一次。
 
 七、跨组接线点（本组已完成的部分之外）
 ----------------------------------------
@@ -208,6 +236,9 @@ node --test --test-concurrency=1 --test-reporter=spec test/alma/lody-stop-status
 测试只用工作树内 .work/ 的真实目录与纯数据边界：标题剥离/提炼/锁定、命令路由与输出、生成门禁、
 历史重放形状与拒绝、能力与 lodySupport 投影、工厂缺钩子的退化、归属拒绝、额外目录规则、
 permission_mode 与 goal 快照映射；不启动假服务、不建线程、不调用模型。
+/title 的原文本边界（前后 LF、TAB 当分隔与尾随 TAB、C0/DEL/C1、U+2028/U+2029、首回合尾注、多块与附件、
+归档标记、工作区不匹配、空线程、取消与关闭）与 /status 的打开方式、权限模式、load 回放计数，
+都只用纯数据加上真实 backend.openSession（还没有线程，不发请求）断言。
 临时目录由测试自己逐个创建，结束逐个删除文件和空目录，不在仓库留下产物。
 lody-goal.test.mjs 只做纯数据断言：直接导入生产的 goalSnapshot、goalUpdateFromFrame、shouldForwardPromptUpdate 与
 ACP 的 normalizeGoalSnapshot、createUpdateFilter，覆盖真实 Alma 字段、用量/0/非法值、暂停/达成、清空、无效帧、
@@ -232,6 +263,10 @@ ACP 的 normalizeGoalSnapshot、createUpdateFilter，覆盖真实 Alma 字段、
   已有目标可用 /goal show 查询。
 - /status 的忙碌、发送中、待恢复在当前 Alma 0.4.3076 真实会话上的显示尚未观察，现有验证只覆盖
   run-status 字段映射与纯数据文案；宿主取消与服务器实际停止的区别以本文件与 lody-turn.txt 的规则为准。
+- /status 末尾新增的打开方式、权限模式与历史回放条数只做过纯数据与空线程模块级断言：
+  已有线程的三行真实输出、load 回放计数的真实值都还没有宿主验收。
+- /title 的写入路径（PUT 后的读回核对、Lody 是否采信 titleSource=explicit、宿主重开后的表现）尚未真机验收；
+  归档标记与工作区拒绝只在纯数据层面断言过，没有真实归档线程上的观测。
 - 正式 CLI 入口不再宣告同轮插话：createCliBackend 以默认关闭插话装配后端，能力中没有 steering，
   未协商的 _lody/session/steer 在 ACP 能力门处以 -32601 拒绝，不会抵达发送路径；库层 createAlmaBackend
   仍保留调用方显式 turnCapabilities 的旧机制（探针确认 createAlmaSession 真的暴露 steer 后才宣告），

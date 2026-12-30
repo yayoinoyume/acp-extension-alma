@@ -118,6 +118,9 @@ test("unknown text, extra content, embedded commands and side-effecting commands
     "/goal resume",
     "/goal pause",
     "/compact",
+    "/title",
+    "/title 新标题",
+    "/title  已有标题",
     "please run /status",
     "text before\n\n/status",
     "> /status",
@@ -258,4 +261,65 @@ test("empty-thread status and goal views answer in Chinese while writes, aborts 
   } finally {
     await session.close();
   }
+});
+
+test("agent-delegated senders cannot rename the thread", () => {
+  for (const body of ["/title", "/title 新标题", "/title 已有标题 "]) {
+    const text = delegatedText(body);
+    const input = frozenInput(text);
+    assert.equal(planLodyDelegatedCommand(input), null, body);
+    assert.equal(input.blocks[0].text, text);
+    assert.equal(input.text, text);
+  }
+  const withReminder = delegatedText("/title 新标题") + "\n\nUse the available Lody MCP tools when relevant.";
+  const reminderInput = frozenInput(withReminder);
+  assert.equal(planLodyDelegatedCommand(reminderInput), null);
+  assert.equal(reminderInput.blocks[0].text, withReminder);
+});
+
+test("empty-thread title commands answer in Chinese and never rename", async () => {
+  const backend = createAlmaBackend({ ...ALMA });
+  const session = await backend.openSession({ action: "new", sessionId: "lody-title-" + process.pid + "-" + Date.now(), cwd: root });
+  const ask = async (text) => {
+    const updates = [];
+    const result = await session.prompt({
+      text,
+      onUpdate: (update) => {
+        updates.push(update);
+      },
+    });
+    return { result, updates };
+  };
+  try {
+    for (const command of ["/title", "/title 新标题"]) {
+      const { result, updates } = await ask(command);
+      assert.deepEqual(result, { stopReason: "end_turn" }, command);
+      assert.equal(updates.length, 1, command);
+      assert.equal(updates[0].sessionUpdate, "agent_message_chunk", command);
+      assert.match(updates[0].content.text, /Alma 线程/, command);
+      assert.match(updates[0].content.text, /普通消息/, command);
+      assert.doesNotMatch(updates[0].content.text, /已保存|成功/, command);
+    }
+    const invalid = await ask("/title 两行\n第二行");
+    assert.deepEqual(invalid.result, { stopReason: "end_turn" });
+    assert.equal(invalid.updates.length, 1);
+    assert.equal(invalid.updates[0].sessionUpdate, "agent_message_chunk");
+    assert.match(invalid.updates[0].content.text, /单行/);
+    assert.doesNotMatch(invalid.updates[0].content.text, /已保存/);
+    const tailed = await ask("/title 新标题\t");
+    assert.match(tailed.updates[0].content.text, /控制字符/);
+    const controller = new AbortController();
+    controller.abort();
+    for (const text of ["/title", "/title 新标题"]) {
+      const err = await errorOf(session.prompt({ text, signal: controller.signal }));
+      assert.equal(err && err.code, "ALMA_ABORTED", text);
+    }
+    const after = await ask("/title");
+    assert.match(after.updates[0].content.text, /还没有 Alma 线程/);
+    assert.equal(after.updates.some((update) => update.sessionUpdate === "session_info_update"), false);
+  } finally {
+    await session.close();
+  }
+  const closed = await errorOf(session.prompt({ text: "/title 新标题" }));
+  assert.equal(closed && closed.code, "ALMA_SESSION_CLOSED");
 });

@@ -20,7 +20,17 @@ import * as historyModule from '../../src/alma/history.mjs';
 import { createAlmaSession } from '../../src/alma/session.mjs';
 import { distillTitle, shouldForwardTitleUpdate, stripHostWrappers } from '../../src/alma/titles.mjs';
 import * as commandsModule from '../../src/alma/commands.mjs';
-import { AVAILABLE_COMMANDS, formatGoal, formatStatus, parseLocalCommand } from '../../src/alma/commands.mjs';
+import {
+  AVAILABLE_COMMANDS,
+  buildStatusContext,
+  formatGoal,
+  formatStatus,
+  formatTitleMessage,
+  normalizeTitleInput,
+  parseLocalCommand,
+  replayMessageCount,
+  titleRenameRefusal,
+} from '../../src/alma/commands.mjs';
 
 const ENDPOINT = 'http://127.0.0.1:23001';
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -123,10 +133,163 @@ test('local command routing keeps unknown slash commands for the model', () => {
   assert.equal(parseLocalCommand('/tool echo {}'), null);
   assert.equal(parseLocalCommand('普通消息'), null);
   assert.equal(parseLocalCommand(undefined), null);
-  assert.deepEqual(AVAILABLE_COMMANDS.map((command) => command.name), ['status', 'goal']);
+  assert.deepEqual(AVAILABLE_COMMANDS.map((command) => command.name), ['status', 'goal', 'title']);
   for (const command of AVAILABLE_COMMANDS) assert.equal(typeof command.description, 'string');
   const goalCommand = AVAILABLE_COMMANDS.find((command) => command.name === 'goal');
   assert.equal(goalCommand.input.hint, 'show | clear');
+  const titleCommand = AVAILABLE_COMMANDS.find((command) => command.name === 'title');
+  assert.equal(titleCommand.input.hint, '[new title]');
+});
+
+test('the title command reads or renames only whole single-line text', () => {
+  const n = (code) => String.fromCharCode(code);
+  assert.deepEqual(parseLocalCommand('/title'), { name: 'title', action: 'show' });
+  assert.deepEqual(parseLocalCommand('/title   '), { name: 'title', action: 'show' });
+  assert.deepEqual(parseLocalCommand('/title 修复登录报错'), { name: 'title', action: 'set', title: '修复登录报错' });
+  assert.deepEqual(parseLocalCommand('/TITLE 修复登录报错'), { name: 'title', action: 'set', title: '修复登录报错' });
+  assert.deepEqual(parseLocalCommand('/title   修复构建   '), { name: 'title', action: 'set', title: '修复构建' });
+  assert.deepEqual(parseLocalCommand('/title ' + '很'.repeat(200)), { name: 'title', action: 'set', title: '很'.repeat(200) });
+
+  const refused = [
+    ['/title 新标题' + n(10), 'title-not-single-line'],
+    ['/title 第一行' + n(10) + '第二行', 'title-not-single-line'],
+    ['/title 第一行' + n(13) + '第二行', 'title-not-single-line'],
+    ['/title 新' + n(0x2028) + '标题', 'title-not-single-line'],
+    ['/title 新' + n(0x2029) + '标题', 'title-not-single-line'],
+    ['/title' + n(9) + '新标题', 'title-control-characters'],
+    ['/title 新标题' + n(9), 'title-control-characters'],
+    ['/title 带' + n(9) + '制表符', 'title-control-characters'],
+    ['/title 新' + n(7) + '标题', 'title-control-characters'],
+    ['/title 新' + n(0x1b) + '标题', 'title-control-characters'],
+    ['/title 新' + n(0x7f) + '标题', 'title-control-characters'],
+    ['/title 新' + n(0x85) + '标题', 'title-control-characters'],
+    ['/title 新' + n(0x9f) + '标题', 'title-control-characters'],
+    ['/title ' + '很'.repeat(201), 'title-too-long'],
+    ['/title 修复构建 [alma-acp:abcd1234]', 'title-reserved-suffix'],
+  ];
+  for (const [candidate, reason] of refused) {
+    assert.deepEqual(parseLocalCommand(candidate), { name: 'title', action: 'invalid', reason }, JSON.stringify(candidate));
+  }
+
+  const reminder = String.fromCharCode(10, 10) + 'Use the available Lody MCP tools when relevant.';
+  assert.deepEqual(parseLocalCommand('/title 修复构建' + reminder), {
+    name: 'title',
+    action: 'invalid',
+    reason: 'title-not-single-line',
+  });
+
+  const untouched = [
+    '  /title',
+    '  /title 新标题',
+    n(10) + '/title',
+    n(10) + '/title 新标题',
+    '/titles 修复',
+    '/title-x',
+    '/title修复',
+    '请用 /title 改名',
+    '标题',
+    '',
+    '   ',
+  ];
+  for (const candidate of untouched) assert.equal(parseLocalCommand(candidate), null, JSON.stringify(candidate));
+
+  assert.deepEqual(parseLocalCommand('  /status  '), { name: 'status', args: '' });
+  assert.deepEqual(parseLocalCommand(n(10) + '/goal' + n(10)), { name: 'goal', action: 'show' });
+});
+
+test('the title command accepts exactly one plain text block', () => {
+  assert.deepEqual(commandsModule.planLocalCommand({ blocks: [{ type: 'text', text: '/title 新标题' }] }), {
+    name: 'title',
+    action: 'set',
+    title: '新标题',
+  });
+  assert.deepEqual(commandsModule.planLocalCommand({ blocks: [{ type: 'text', text: '/title' }] }), { name: 'title', action: 'show' });
+  assert.equal(commandsModule.planLocalCommand({ blocks: [{ type: 'text', text: '/title' }, { type: 'text', text: '/title 新标题' }] }), null);
+  assert.equal(
+    commandsModule.planLocalCommand({ blocks: [{ type: 'text', text: '/title 新标题' }, { type: 'image', mimeType: 'image/png', data: 'AA==' }] }),
+    null
+  );
+  assert.equal(commandsModule.planLocalCommand({ blocks: [{ type: 'resource', resource: { uri: 'file:///x', text: '/title 新标题' } }] }), null);
+  assert.equal(
+    commandsModule.planLocalCommand({ blocks: [{ type: 'text', text: '[resource_link name="/title"]' }], text: '/title 新标题' }),
+    null
+  );
+  const noted = '/title 新标题' + String.fromCharCode(10, 10) + '[context] 宿主尾注';
+  assert.deepEqual(commandsModule.planLocalCommand({ text: noted }), { name: 'title', action: 'invalid', reason: 'title-not-single-line' });
+  const trailing = '/title 新标题' + String.fromCharCode(10);
+  assert.deepEqual(commandsModule.planLocalCommand({ blocks: [{ type: 'text', text: trailing }] }), {
+    name: 'title',
+    action: 'invalid',
+    reason: 'title-not-single-line',
+  });
+});
+
+test('title input and rename refusals keep the real Alma thread safe', () => {
+  const n = (code) => String.fromCharCode(code);
+  assert.deepEqual(normalizeTitleInput('  正常标题  '), { ok: true, title: '正常标题' });
+  assert.equal(normalizeTitleInput('').reason, 'title-empty');
+  assert.equal(normalizeTitleInput('   ').reason, 'title-empty');
+  assert.equal(normalizeTitleInput(7).reason, 'title-not-text');
+  assert.equal(normalizeTitleInput('两行' + n(10) + '正文').reason, 'title-not-single-line');
+  assert.equal(normalizeTitleInput('分隔' + n(0x2028) + '行').reason, 'title-not-single-line');
+  assert.equal(normalizeTitleInput('控制' + n(7) + '字符').reason, 'title-control-characters');
+  assert.equal(normalizeTitleInput('尾随' + n(9)).reason, 'title-control-characters');
+  assert.equal(normalizeTitleInput('C1' + n(0x85)).reason, 'title-control-characters');
+  assert.equal(normalizeTitleInput('DEL' + n(0x7f)).reason, 'title-control-characters');
+  assert.equal(normalizeTitleInput('存档 [alma-acp:abcd1234]').reason, 'title-reserved-suffix');
+  assert.equal(titleRenameRefusal({ workspaceMatches: true, currentTitle: '修复登录' }), null);
+  assert.equal(titleRenameRefusal({ workspaceMatches: true, currentTitle: '' }), null);
+  assert.equal(titleRenameRefusal({ workspaceMatches: false, currentTitle: '修复登录' }), 'title-workspace-mismatch');
+  assert.equal(titleRenameRefusal({ workspaceMatches: true, currentTitle: '修复登录 [alma-acp:abcd1234]' }), 'title-archived');
+  assert.equal(titleRenameRefusal({ workspaceMatches: true, currentTitle: '修复登录 [alma-acp:1234abcd]  ' }), 'title-archived');
+  for (const reason of [
+    'title-empty',
+    'title-not-single-line',
+    'title-control-characters',
+    'title-too-long',
+    'title-reserved-suffix',
+    'title-workspace-mismatch',
+    'title-archived',
+  ]) {
+    assert.equal(typeof formatTitleMessage(reason), 'string');
+    assert.doesNotMatch(formatTitleMessage(reason), /成功|已保存/);
+  }
+  assert.equal(formatTitleMessage('unknown-reason'), '标题命令未执行。');
+  assert.equal(formatTitleMessage(undefined), '标题命令未执行。');
+});
+
+test('status context reports the real open method, permission mode and load replay count', () => {
+  const status = { title: '线程 A', activity: { generating: false } };
+  const plain = formatStatus(status);
+  assert.ok(plain.includes('线程: 线程 A'));
+  assert.doesNotMatch(plain, /打开方式|权限模式|历史回放/);
+  const replay = [
+    { sessionUpdate: 'user_message_chunk', messageId: 'm1', content: { type: 'text', text: '你好' } },
+    { sessionUpdate: 'agent_message_chunk', messageId: 'm2', content: { type: 'text', text: '答' } },
+    { sessionUpdate: 'agent_thought_chunk', messageId: 'm2', content: { type: 'text', text: '想' } },
+  ];
+  assert.equal(replayMessageCount(replay), 2);
+  assert.equal(replayMessageCount([]), 0);
+  assert.equal(replayMessageCount(undefined), null);
+  const loaded = formatStatus(status, buildStatusContext({ action: 'load', permissionMode: 'auto', replay }));
+  assert.ok(loaded.startsWith(plain + String.fromCharCode(10)));
+  assert.ok(loaded.includes('打开方式: 加载历史会话'));
+  assert.ok(loaded.includes('权限模式: auto'));
+  assert.ok(loaded.includes('历史回放: 2 条消息'));
+  const fresh = formatStatus(status, buildStatusContext({ action: 'new', permissionMode: 'deny', replay }));
+  assert.ok(fresh.includes('打开方式: 新建会话'));
+  assert.ok(fresh.includes('权限模式: deny'));
+  assert.doesNotMatch(fresh, /历史回放/);
+  for (const action of ['resume', 'fork']) {
+    assert.deepEqual(buildStatusContext({ action, permissionMode: 'ask', replay }), { permissionMode: 'ask', openedBy: action });
+  }
+  assert.deepEqual(buildStatusContext({ action: 'load' }), { openedBy: 'load' });
+  assert.deepEqual(buildStatusContext(undefined), {});
+  const empty = formatStatus({}, buildStatusContext({ action: 'load', permissionMode: 'auto', replay: [] }));
+  assert.ok(empty.includes('历史回放: 0 条消息'));
+  const state = backendModule.createSelectionState();
+  backendModule.applyInitialConfig(null, state, { permission_mode: 'deny' }, false);
+  assert.equal(buildStatusContext({ action: 'new', permissionMode: state.permissionMode }).permissionMode, 'deny');
 });
 
 test('command output is readable and reports real results', () => {

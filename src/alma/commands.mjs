@@ -5,9 +5,31 @@ export const AVAILABLE_COMMANDS = Object.freeze([
     description: 'Show or control the Alma thread goal',
     input: Object.freeze({ hint: 'show | clear' }),
   }),
+  Object.freeze({
+    name: 'title',
+    description: 'Show or set the title of the current Alma thread',
+    input: Object.freeze({ hint: '[new title]' }),
+  }),
 ]);
 
-const LOCAL_COMMANDS = new Set(['compact', 'status', 'goal']);
+const LOCAL_COMMANDS = new Set(['compact', 'status', 'goal', 'title']);
+const TITLE_MAX_LENGTH = 200;
+const TITLE_ARCHIVE_SUFFIX = /\[alma-acp:[^\]]*\]$/i;
+const TITLE_SHOW = /^\/title *$/i;
+const TITLE_SET = /^\/title +([^\n\r]+)$/i;
+const TITLE_LINE_BREAK = /[\n\r\u2028\u2029]/;
+const TITLE_CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
+const TITLE_MESSAGES = {
+  'title-not-text': '标题只能是一条纯文本。',
+  'title-empty': '标题不能为空：用 /title 新标题 设置。',
+  'title-not-single-line': '标题只能是单行纯文本：/title 后只用空格分隔，不能带换行或附加说明。',
+  'title-control-characters': '标题不能包含控制字符（C0、DEL、C1）。',
+  'title-too-long': '标题太长：最多 ' + TITLE_MAX_LENGTH + ' 个字符。',
+  'title-reserved-suffix': '标题不能以 [alma-acp:…] 结尾，那是本适配器保留的归档标记。',
+  'title-workspace-mismatch': '当前 Alma 线程的工作区与本会话不一致，已停止改名。',
+  'title-archived': '当前 Alma 线程标题带归档标记，已停止改名。',
+};
+const OPEN_METHOD_NAMES = Object.freeze({ new: '新建会话', load: '加载历史会话', resume: '恢复会话', fork: '分叉会话' });
 
 function singleTextBlockText(blocks) {
   if (!Array.isArray(blocks) || blocks.length !== 1) return null;
@@ -28,12 +50,51 @@ const GOAL_CONTROLS = new Set(['pause', 'resume', 'clear']);
 const GOAL_VIEW = 'show';
 const GOAL_STATUS_NAMES = { active: '进行中', paused: '已暂停', complete: '已完成', blocked: '受阻', limited: '受限' };
 
+export function normalizeTitleInput(raw) {
+  if (typeof raw !== 'string') return { ok: false, reason: 'title-not-text' };
+  if (TITLE_LINE_BREAK.test(raw)) return { ok: false, reason: 'title-not-single-line' };
+  if (TITLE_CONTROL.test(raw)) return { ok: false, reason: 'title-control-characters' };
+  const title = raw.trim();
+  if (!title) return { ok: false, reason: 'title-empty' };
+  if (title.length > TITLE_MAX_LENGTH) return { ok: false, reason: 'title-too-long' };
+  if (TITLE_ARCHIVE_SUFFIX.test(title)) return { ok: false, reason: 'title-reserved-suffix' };
+  return { ok: true, title };
+}
+
+export function formatTitleMessage(reason) {
+  if (typeof reason !== 'string') return '标题命令未执行。';
+  if (!Object.prototype.hasOwnProperty.call(TITLE_MESSAGES, reason)) return '标题命令未执行。';
+  return TITLE_MESSAGES[reason];
+}
+
+export function titleRenameRefusal(input) {
+  const args = input === undefined || input === null ? {} : input;
+  if (args.workspaceMatches !== true) return 'title-workspace-mismatch';
+  if (typeof args.currentTitle === 'string' && TITLE_ARCHIVE_SUFFIX.test(args.currentTitle.trim())) return 'title-archived';
+  return null;
+}
+
+function planTitleCommand(text) {
+  if (TITLE_SHOW.test(text)) return { name: 'title', action: 'show' };
+  const setting = TITLE_SET.exec(text);
+  if (setting) {
+    const result = normalizeTitleInput(setting[1]);
+    if (result.ok) return { name: 'title', action: 'set', title: result.title };
+    return { name: 'title', action: 'invalid', reason: result.reason };
+  }
+  if (text.slice(0, '/title'.length).toLowerCase() !== '/title') return null;
+  const result = normalizeTitleInput(text.slice('/title'.length));
+  return { name: 'title', action: 'invalid', reason: result.ok ? 'title-not-single-line' : result.reason };
+}
+
 export function parseLocalCommand(text) {
   if (typeof text !== 'string') return null;
-  const match = /^\/([a-z0-9_-]+)(?:\s+([\s\S]*))?$/i.exec(text.trim());
+  const trimmed = text.trim();
+  const match = /^\/([a-z0-9_-]+)(?:\s+([\s\S]*))?$/i.exec(trimmed);
   if (!match) return null;
   const name = match[1].toLowerCase();
   if (!LOCAL_COMMANDS.has(name)) return null;
+  if (name === 'title') return planTitleCommand(text);
   const rest = (match[2] || '').trim();
   if (name === 'goal') {
     if (!rest) return { name, action: GOAL_VIEW };
@@ -53,6 +114,34 @@ export function formatGoal(goal) {
 
 function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function openMethodName(value) {
+  if (typeof value !== 'string') return null;
+  if (!Object.prototype.hasOwnProperty.call(OPEN_METHOD_NAMES, value)) return null;
+  return OPEN_METHOD_NAMES[value];
+}
+
+export function replayMessageCount(replay) {
+  if (!Array.isArray(replay)) return null;
+  const ids = new Set();
+  for (const update of replay) {
+    if (!update || typeof update !== 'object') continue;
+    if (typeof update.messageId === 'string' && update.messageId) ids.add(update.messageId);
+  }
+  return ids.size;
+}
+
+export function buildStatusContext(input) {
+  const args = isPlainObject(input) ? input : {};
+  const context = {};
+  if (typeof args.permissionMode === 'string' && args.permissionMode) context.permissionMode = args.permissionMode;
+  if (openMethodName(args.action)) context.openedBy = args.action;
+  if (args.action === 'load') {
+    const count = replayMessageCount(args.replay);
+    if (count !== null) context.replayCount = count;
+  }
+  return context;
 }
 
 export function goalSnapshot(goal) {
@@ -77,7 +166,7 @@ export function goalUpdateFromFrame(threadId, data) {
   return { sessionUpdate: 'session_info_update', _meta: { lody: { goal: snapshot } } };
 }
 
-export function formatStatus(status) {
+export function formatStatus(status, context) {
   const lines = [];
   if (typeof status.title === 'string' && status.title) lines.push('线程: ' + status.title);
   const activity = status.activity && typeof status.activity === 'object' ? status.activity : {};
@@ -90,5 +179,12 @@ export function formatStatus(status) {
   if (typeof activity.backgroundShells === 'number' && activity.backgroundShells > 0) lines.push('后台命令: ' + activity.backgroundShells);
   if (activity.goalRunning === true) lines.push('目标回合: 运行中');
   if (typeof status.unanswered === 'boolean') lines.push('待回答: ' + (status.unanswered ? '是' : '否'));
+  const extra = isPlainObject(context) ? context : {};
+  const openedBy = openMethodName(extra.openedBy);
+  if (openedBy) lines.push('打开方式: ' + openedBy);
+  if (typeof extra.permissionMode === 'string' && extra.permissionMode) lines.push('权限模式: ' + extra.permissionMode);
+  if (extra.openedBy === 'load' && Number.isSafeInteger(extra.replayCount) && extra.replayCount >= 0) {
+    lines.push('历史回放: ' + extra.replayCount + ' 条消息');
+  }
   return lines.join('\n');
 }

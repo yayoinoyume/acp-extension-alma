@@ -114,10 +114,11 @@ src/alma/*.mjs、docs/usage.txt 与 docs/lody-*.txt（四份组内说明）。
 - 手动 /tools 与 /tool              普通与代发 /tools 已实测（906c568，各见 23 个 lody/ 工具）；/tool 允许审批待实测；首行连接数仅纯数据
 - 原生工具（Read/Write/Bash 等）     正式 CLI 一律关闭（每轮显式 noTools:true、tools:[]、enabledMCPServerIds:[]）
 - 标题（生成 + 手工锁）             已接线待实测
+- /title 查看与改名（只改 Alma）    已接线待实测（新功能，尚未真机验收）
 - usage / 上下文用量                已接线待实测
 - 历史读取与 load 回放              已接线待实测
 - /goal 查看与清除                  已有线程 /goal show 已实测（906c568）；空线程中文说明为真实后端 openSession 模块级测试，未验宿主；clear 未实测
-- /status 只读运行状态              已有线程已实测（906c568）；空线程中文说明为真实后端 openSession 模块级测试，未验宿主
+- /status 只读运行状态              已有线程已实测（906c568）；空线程中文说明为真实后端 openSession 模块级测试，未验宿主；追加的打开方式/权限模式/回放条数未实测
 - 插话 steer（同一活动轮）          库层机制（正式 CLI 不宣告；迟到插话留不在同一回合）
 - 提问表单（AskUserQuestion）       库能力，正式 CLI 不启用（CLI 不连原生目录与提问订阅）
 - stdio MCP（每会话专属）           已接线待实测
@@ -136,6 +137,13 @@ src/alma/*.mjs、docs/usage.txt 与 docs/lody-*.txt（四份组内说明）。
 ----------------
 - “已实测”只指 906c568 在 R5 用指定型号跑出的真实宿主证据：多轮、文本流式、精确取消后继续聊天、
   普通与代发 /tools、deny 拒绝、已有线程 /status 与 /goal show；其余条目仍无真实宿主验收。
+- R6 用指定型号 my3qodw0si3ojh05xlq:group/auto-deepseek-flash 的真实验收确认了：/tools 摘要为 HTTP 1 个、
+  stdio 0 个并列出 23 个内置工具，deny 生效；空线程的 /status 与 /goal show 只给中文说明；
+  短对话后查询不新增消息；真实后端 readHistory 与 load 回放是同两条。宿主重开后的表现没有验证。
+- /title 只改当前 Alma 线程：成功后经现有 session_info_update 通道显式上报 _meta.lody.titleSource=explicit，
+  Lody 是否采信由宿主决定，本适配器不保证宿主已改名。宿主自己的手动标题照旧保留，手动标题锁不变；
+  Lody 侧直接改名不会自动写回 Alma，本适配器也不做反向同步，两边标题可能一直不同。
+  本功能尚未真机验收：写入后的读回核对、归档标记与工作区拒绝、大小写与空白边界都只有纯数据与空线程模块级断言。
 - 本候选新增的空线程中文说明、HTTP 实际传输与连接计数、审批放行、/tool 调用流、回放、
   标题、usage 与会话隔离仍只有纯数据或模块级断言；真实宿主验收由独立放行者执行，本包不自行判定通过。
 - 本批只允许型号 my3qodw0si3ojh05xlq:group/auto-deepseek-flash 做测试推理；

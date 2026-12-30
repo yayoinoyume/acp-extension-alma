@@ -11,7 +11,16 @@ import {
 import { createAlmaSession } from './session.mjs';
 import { orderActiveMessages as getActiveMessages, buildHistoryReplay as buildReplay, buildHistoryResult, buildHistoryResponse } from './history.mjs';
 import { distillTitle, shouldForwardTitleUpdate } from './titles.mjs';
-import { AVAILABLE_COMMANDS, planLocalCommand, formatGoal, formatStatus, goalSnapshot } from './commands.mjs';
+import {
+  AVAILABLE_COMMANDS,
+  planLocalCommand,
+  formatGoal,
+  formatStatus,
+  goalSnapshot,
+  buildStatusContext,
+  formatTitleMessage,
+  titleRenameRefusal,
+} from './commands.mjs';
 
 const RECORD_VERSION = 1;
 const PAGE_SIZE = 50;
@@ -1002,6 +1011,42 @@ export function createAlmaBackend(options = {}) {
         if (typeof promptOptions.onUpdate !== 'function') return;
         await promptOptions.onUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: line } });
       };
+      if (command.name === 'title') {
+        if (command.action === 'invalid') {
+          await emit(formatTitleMessage(command.reason));
+          return { stopReason: 'end_turn' };
+        }
+        const info = internalSession.getThreadInfo();
+        const hasThread = Boolean(info) && typeof info.threadId === 'string' && info.threadId.length > 0;
+        if (!hasThread) {
+          await emit(command.action === 'show'
+            ? '当前还没有 Alma 线程，先发送一条普通消息，再查看标题。'
+            : '当前还没有 Alma 线程，先发送一条普通消息，再设置标题。');
+          return { stopReason: 'end_turn' };
+        }
+        const thread = await currentThread(commandSignal);
+        const currentTitle = typeof thread.title === 'string' ? thread.title.trim() : '';
+        if (command.action === 'show') {
+          await emit(currentTitle ? '当前线程标题: ' + currentTitle : '当前线程还没有标题。');
+          return { stopReason: 'end_turn' };
+        }
+        const refusal = titleRenameRefusal({ workspaceMatches: thread.workspaceId === info.workspaceId, currentTitle });
+        if (refusal) {
+          await emit(formatTitleMessage(refusal));
+          return { stopReason: 'end_turn' };
+        }
+        const renamed = await session.setTitle({ title: command.title, signal: commandSignal });
+        const confirmed = await currentThread(commandSignal);
+        const saved = typeof confirmed.title === 'string' ? confirmed.title.trim() : '';
+        if (!isPlainObject(renamed) || renamed.title !== saved || saved !== command.title) {
+          throw almaError('Alma did not apply the new thread title', 'ALMA_THREAD_STATE');
+        }
+        await emit('已保存标题到 Alma: ' + saved);
+        if (typeof promptOptions.onUpdate === 'function') {
+          await promptOptions.onUpdate({ sessionUpdate: 'session_info_update', title: saved, _meta: { lody: { titleSource: 'explicit' } } });
+        }
+        return { stopReason: 'end_turn' };
+      }
       if (action === 'new' && internalSession.getThreadInfo().threadId === null) {
         if (command.name === 'status') {
           await emit('当前还没有 Alma 线程，先发送一条普通消息，再查看状态。');
@@ -1013,7 +1058,8 @@ export function createAlmaBackend(options = {}) {
         }
       }
       if (command.name === 'status') {
-        await emit(formatStatus(await readRunStatus(commandSignal)));
+        const context = buildStatusContext({ action, permissionMode: state.permissionMode, replay: session.replay });
+        await emit(formatStatus(await readRunStatus(commandSignal), context));
         return { stopReason: 'end_turn' };
       }
       if (command.name === 'compact') {

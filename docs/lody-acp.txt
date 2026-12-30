@@ -155,6 +155,9 @@ Lody 代发只读命令识别（仅宿主为 Lody）：
 - 匹配发送者文字只用于识别格式，不作为身份或授权凭证。只读白名单之外的命令一律
   保持原行为，不借新逻辑执行 /tool、/goal clear|set|resume|pause、/compact 等
   有副作用命令；goalControl、权限、取消与门禁检查的顺序和逻辑不变。
+- /title 也不在代发白名单里：代发头正文是 /title、/title 新标题（含唯一一份首回合尾注）时一律保留原文
+  交给模型，代理来源改不了标题。只有人类在会话里直接发出、且从第一个字符起就是 /title 的文本才进
+  BACKEND 的命令路由。会话的 availableCommands 现在是内置 /tools、/tool 在前，后端 /status、/goal、/title 追加在后。
 - 会话 MCP 列表只由宿主下发的 mcpServers 决定：宿主只下发自己的内置 lody 服务、没有外部服务时，
   /tools 仍照常列出这些内置服务提供的工具；只有清单确实为空时才回 “No tools available in this session.”。
 - Lody 宿主的 /tools 第一行固定是中文连接摘要，只给聚合数字：成功完成 initialize 与工具目录获取的
@@ -233,6 +236,8 @@ node --test --test-concurrency=1 --test-reporter=spec test/acp/lody-commands.tes
 标题或代理名含换行、重放前缀、嵌入式命令与写操作不被提权，超长但格式合法的名称照常识别，
 断言非命中时原文与来源不丢失；空线程时人类与代发两条路径都只回一条中文说明并 end_turn，
 不建线程、不进入模型，/goal clear 等写操作与已取消的请求仍按原错误拒绝；
+/title 与 /title 新标题 在代发头（含首回合尾注）下一律不路由，人类空线程发送只回中文、不产生任何
+session_info_update，非单行与带控制字符的输入被拒，已取消与已关闭会话仍按原错误码返回；
 断言不启动 ACP 客户端、不伪造后端或服务、不做源码文本匹配。
 
 
