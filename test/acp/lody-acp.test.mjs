@@ -23,6 +23,9 @@ import {
   sanitizeSteerApplied,
 } from "../../src/acp/extensions.mjs";
 import { createUpdateFilter, normalizeLodySessionConfig, readClientCapabilities, PERMISSION_MODES } from "../../src/acp/updates.mjs";
+import { backendCapabilities, sanitizeSubagentEvent } from "../../src/acp/index.mjs";
+import { createAlmaBackend, createCliBackend } from "../../src/alma/backend.mjs";
+import { createSubagentTaskRegistry } from "../../src/alma/subagents.mjs";
 
 const NO_BLOCKS = { image: false, audio: false, embeddedContext: false };
 const BLOCKS = { image: true, audio: false, embeddedContext: true };
@@ -452,4 +455,65 @@ test("steer applied forwarding consumes only the owning session's registered ste
   assert.equal(sanitizeSteerApplied({ sessionId: "session-1", steerId: 7 }, "session-1", registry), null);
   assert.equal(sanitizeSteerApplied("bad", "session-1", registry), null);
   assert.equal(sanitizeSteerApplied({ sessionId: "session-1", steerId: "steer-2" }, "session-1", null), null);
+});
+
+
+test("subagent lifecycle and cancel are projected only where the independent task entry exists", () => {
+  const almaserver = { host: "127.0.0.1", port: 23001 };
+  const cli = createCliBackend(almaserver);
+  const cliSupport = readLodySupport(cli);
+  assert.equal(cliSupport.extensions.has("subagents"), true);
+  assert.equal(cliSupport.extensions.has("steering"), false);
+  const negotiatedEvents = readClientCapabilities({ _meta: { lody: { subagentEvents: { version: 1 } } } });
+  const caps = backendCapabilities(cli, negotiatedEvents, cliSupport);
+  assert.deepEqual(caps._meta.lody.subagents, { version: 1, lifecycle: true, cancel: true });
+  assert.deepEqual(caps._meta.lody.subagentEvents, { version: 1 });
+  assert.equal("steering" in caps._meta.lody, false);
+  const noEvents = backendCapabilities(cli, readClientCapabilities({}), cliSupport);
+  assert.deepEqual(noEvents._meta.lody.subagents, { version: 1, lifecycle: true, cancel: true });
+  assert.equal("subagentEvents" in noEvents._meta.lody, false);
+
+  const library = createAlmaBackend(almaserver);
+  const librarySupport = readLodySupport(library);
+  assert.equal(librarySupport.extensions.has("subagents"), false);
+  assert.equal("subagents" in library.agentCapabilities._meta.lody, false);
+  assert.equal("subagents" in backendCapabilities(library, negotiatedEvents, librarySupport)._meta.lody, false);
+
+  const optIn = createAlmaBackend({ ...almaserver, turnCapabilities: { cancelSubagent: true } });
+  assert.deepEqual(optIn.agentCapabilities._meta.lody.subagents, { version: 1, lifecycle: true, cancel: true });
+  assert.equal(readLodySupport(optIn).extensions.has("subagents"), true);
+});
+
+test("subagent event projection binds the parent session and keeps v1 snapshots", () => {
+  const registry = createSubagentTaskRegistry({
+    sessionId: "session-1",
+    now: () => 1700000000000,
+    makeId: () => "run-a",
+  });
+  const run = registry.start({ modelId: "prov-1:model-a", reasoningEffort: "high" });
+  const running = registry.runningEvent(run.runId);
+  assert.deepEqual(sanitizeSubagentEvent(running, "session-1"), running);
+  assert.equal(sanitizeSubagentEvent(running, "session-2"), null);
+  assert.equal(sanitizeSubagentEvent({ ...running, version: 2 }, "session-1"), null);
+  assert.equal(sanitizeSubagentEvent({ ...running, runId: "" }, "session-1"), null);
+  assert.equal(sanitizeSubagentEvent({ ...running, type: "unknown" }, "session-1"), null);
+  assert.equal(sanitizeSubagentEvent({ ...running, snapshot: "nope" }, "session-1"), null);
+  assert.equal(sanitizeSubagentEvent({ version: 1, sessionId: "session-1", runId: "task-x", type: "progress", progress: { summary: "working" } }, "session-1").type, "progress");
+  assert.deepEqual(
+    sanitizeSubagentEvent(
+      { version: 1, sessionId: "session-1", runId: "task-x", type: "output", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "x" } } },
+      "session-1"
+    ),
+    { version: 1, sessionId: "session-1", runId: "task-x", type: "output", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "x" } } }
+  );
+  const settled = registry.settle(run.runId, "completed");
+  assert.equal(settled.event.snapshot.state, "completed");
+  assert.deepEqual(sanitizeSubagentEvent(settled.event, "session-1"), settled.event);
+  assert.equal(sanitizeSubagentEvent(null, "session-1"), null);
+  assert.equal(sanitizeSubagentEvent(running, ""), null);
+  const plainFilter = createUpdateFilter({ clientCapabilities: readClientCapabilities({}) });
+  assert.deepEqual(plainFilter({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "可见回答" } }), {
+    sessionUpdate: "agent_message_chunk",
+    content: { type: "text", text: "可见回答" },
+  });
 });

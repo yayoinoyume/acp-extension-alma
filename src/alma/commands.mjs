@@ -11,12 +11,22 @@ export const AVAILABLE_COMMANDS = Object.freeze([
     input: Object.freeze({ hint: '[new title]' }),
   }),
   Object.freeze({ name: 'subagents', description: 'Show how many Alma subagent snapshots are live on this thread' }),
+  Object.freeze({
+    name: 'subagent',
+    description: 'Run one tool-free task in a new independent Alma thread',
+    input: Object.freeze({ hint: '<task>' }),
+  }),
 ]);
 
-const LOCAL_COMMANDS = new Set(['compact', 'status', 'goal', 'title', 'subagents']);
+const LOCAL_COMMANDS = new Set(['compact', 'status', 'goal', 'title', 'subagents', 'subagent']);
 const SUBAGENTS_BARE = /^ *\/subagents *$/i;
 const SUBAGENTS_HEAD = /^ *\/subagents($|[^a-z0-9_-])/i;
 const SUBAGENTS_HEAD_TRIMMED = /^\/subagents($|[^a-z0-9_-])/i;
+const SUBAGENT_HEAD = /^ *\/subagent($|[^a-z0-9_-])/i;
+const SUBAGENT_HEAD_TRIMMED = /^\/subagent($|[^a-z0-9_-])/i;
+const SUBAGENT_CALL = /^ *\/subagent +(.*?) *$/i;
+const SUBAGENT_CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
+const SUBAGENT_NON_SPACE_WHITESPACE = /[^\S ]/;
 const TITLE_MAX_LENGTH = 200;
 const TITLE_ARCHIVE_SUFFIX = /\[alma-acp:[^\]]*\]$/i;
 const TITLE_SHOW = /^\/title *$/i;
@@ -91,6 +101,18 @@ function planTitleCommand(text) {
   return { name: 'title', action: 'invalid', reason: result.ok ? 'title-not-single-line' : result.reason };
 }
 
+function planSubagentCommand(text) {
+  const trimmed = text.trim();
+  if (!SUBAGENT_HEAD.test(text) && !SUBAGENT_HEAD_TRIMMED.test(trimmed)) return null;
+  if (SUBAGENT_CONTROL.test(text) || SUBAGENT_NON_SPACE_WHITESPACE.test(text)) {
+    return { name: 'subagent', action: 'invalid', reason: 'subagent-not-exact' };
+  }
+  const match = SUBAGENT_CALL.exec(text);
+  const task = match ? match[1].trim() : '';
+  if (!task) return { name: 'subagent', action: 'invalid', reason: 'subagent-not-exact' };
+  return { name: 'subagent', action: 'launch', task };
+}
+
 export function parseLocalCommand(text) {
   if (typeof text !== 'string') return null;
   const trimmed = text.trim();
@@ -98,6 +120,8 @@ export function parseLocalCommand(text) {
   if (SUBAGENTS_HEAD.test(text) || SUBAGENTS_HEAD_TRIMMED.test(trimmed)) {
     return { name: 'subagents', action: 'invalid', reason: 'subagents-not-exact' };
   }
+  const subagent = planSubagentCommand(text);
+  if (subagent) return subagent;
   const match = /^\/([a-z0-9_-]+)(?:\s+([\s\S]*))?$/i.exec(trimmed);
   if (!match) return null;
   const name = match[1].toLowerCase();

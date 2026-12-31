@@ -230,6 +230,14 @@ export function createAlmaSession(options = {}) {
   } else if (options.workspaceId !== undefined) {
     throw almaError('createAlmaSession requires threadId with workspaceId', 'ALMA_INVALID_ARGUMENT');
   }
+  if (options.expectedWorkspaceId !== undefined) {
+    if (typeof options.expectedWorkspaceId !== 'string' || !options.expectedWorkspaceId) {
+      throw almaError('createAlmaSession expectedWorkspaceId must be a non-empty string', 'ALMA_INVALID_ARGUMENT');
+    }
+    if (hasInitialThread && options.expectedWorkspaceId !== options.workspaceId) {
+      throw almaError('createAlmaSession expectedWorkspaceId must match workspaceId', 'ALMA_INVALID_ARGUMENT');
+    }
+  }
   if (options.getTurnOptions !== undefined && typeof options.getTurnOptions !== 'function') {
     throw almaError('getTurnOptions must be a function', 'ALMA_INVALID_ARGUMENT');
   }
@@ -1045,6 +1053,11 @@ export function createAlmaSession(options = {}) {
       }
       workspaceId = workspace.id;
       workspacePath = path.resolve(workspace.path);
+      if (options.expectedWorkspaceId !== undefined && workspaceId !== options.expectedWorkspaceId) {
+        workspaceId = null;
+        workspacePath = null;
+        throw almaError('Alma resolved a workspace different from the expected workspace', 'ALMA_WORKSPACE');
+      }
     }
     if (!threadId) {
       const desiredTitle = pendingTitle || makeTitle(turn.titleText || '');

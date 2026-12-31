@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { isToolPart, mapToolStatus, toolNameOf } from './shared.mjs';
 
 const TERMINAL_STATES = new Set(['completed', 'failed', 'cancelled']);
@@ -264,4 +265,126 @@ export function createSubagentRegistry(options = {}) {
   }
 
   return { setThread, observeAdded, acceptDeltas, observeCompleted, observeTool, observeToolPart, observeToolDelta, openTools, owns, isRunning, close, closeAll, get, live };
+}
+
+
+const TASK_TERMINAL_STATES = new Set(['completed', 'failed', 'cancelled']);
+const TASK_REASON_CODES = new Set(['error', 'timeout', 'cancelled', 'disconnected', 'lost']);
+
+export function taskSubagentSupport() {
+  return { stream: [], progress: false, outputRead: 'none', cancel: true };
+}
+
+export function projectIndependentTaskUpdate(update) {
+  if (!update || typeof update !== 'object' || Array.isArray(update)) return null;
+  if (update.sessionUpdate !== 'agent_message_chunk') return null;
+  const content = update.content;
+  if (!content || typeof content !== 'object' || content.type !== 'text' || typeof content.text !== 'string' || content.text.length === 0) return null;
+  return { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: content.text } };
+}
+
+export function createSubagentTaskRegistry(options = {}) {
+  const sessionId = typeof options.sessionId === 'string' && options.sessionId ? options.sessionId : null;
+  const now = typeof options.now === 'function' ? options.now : () => Date.now();
+  const makeId = typeof options.makeId === 'function' ? options.makeId : () => randomUUID();
+  const runs = new Map();
+  let activeRunId = null;
+
+  function sameSession(run) {
+    return Boolean(run) && run.sessionId === sessionId;
+  }
+
+  function snapshotOf(run) {
+    const snapshot = {
+      state: run.state,
+      support: taskSubagentSupport(),
+      startedAtEpochSeconds: run.startedAtEpochSeconds,
+    };
+    if (run.modelId) snapshot.modelId = run.modelId;
+    if (run.reasoningEffort) snapshot.reasoningEffort = run.reasoningEffort;
+    if (run.endedAtEpochSeconds !== null) snapshot.endedAtEpochSeconds = run.endedAtEpochSeconds;
+    if (run.reason) snapshot.reason = { code: run.reason.code };
+    return snapshot;
+  }
+
+  function eventOf(run) {
+    return { version: 1, sessionId: run.sessionId, runId: run.runId, type: 'snapshot', snapshot: snapshotOf(run) };
+  }
+
+  function start(input = {}) {
+    if (!sessionId || activeRunId !== null) return null;
+    const args = input && typeof input === 'object' && !Array.isArray(input) ? input : {};
+    const suffix = makeId();
+    if (typeof suffix !== 'string' || !suffix) return null;
+    const runId = 'task-' + suffix;
+    if (runs.has(runId)) return null;
+    const started = Math.floor(now() / 1000);
+    const run = {
+      runId,
+      sessionId,
+      state: 'running',
+      modelId: typeof args.modelId === 'string' && args.modelId ? args.modelId : null,
+      reasoningEffort: typeof args.reasoningEffort === 'string' && args.reasoningEffort ? args.reasoningEffort : null,
+      startedAtEpochSeconds: Number.isFinite(started) && started >= 0 ? started : 0,
+      endedAtEpochSeconds: null,
+      reason: null,
+      cancelRequested: false,
+      abort: new AbortController(),
+    };
+    runs.set(runId, run);
+    activeRunId = runId;
+    return run;
+  }
+
+  function get(runId) {
+    const run = runs.get(runId);
+    return sameSession(run) ? run : null;
+  }
+
+  function active() {
+    return activeRunId === null ? null : get(activeRunId);
+  }
+
+  function owns(runId) {
+    return sameSession(runs.get(runId));
+  }
+
+  function runningEvent(runId) {
+    const run = get(runId);
+    if (!run || run.state !== 'running') return null;
+    return eventOf(run);
+  }
+
+  function cancel(runId) {
+    const run = get(runId);
+    if (!run || TASK_TERMINAL_STATES.has(run.state)) return null;
+    const fresh = !run.cancelRequested;
+    run.cancelRequested = true;
+    if (fresh) {
+      try {
+        run.abort.abort();
+      } catch {}
+    }
+    return { run, fresh };
+  }
+
+  function settle(runId, state, reasonCode) {
+    const run = get(runId);
+    if (!run) return null;
+    if (TASK_TERMINAL_STATES.has(run.state) || !TASK_TERMINAL_STATES.has(state)) return null;
+    run.state = state;
+    const ended = Math.floor(now() / 1000);
+    run.endedAtEpochSeconds = Number.isFinite(ended) && ended >= 0 ? ended : 0;
+    if (state === 'failed') {
+      run.reason = { code: typeof reasonCode === 'string' && TASK_REASON_CODES.has(reasonCode) && reasonCode !== 'cancelled' ? reasonCode : 'error' };
+    } else if (state === 'cancelled') {
+      run.reason = { code: 'cancelled' };
+    } else {
+      run.reason = null;
+    }
+    if (activeRunId === runId) activeRunId = null;
+    return { run, event: eventOf(run) };
+  }
+
+  return { start, get, active, owns, runningEvent, cancel, settle };
 }

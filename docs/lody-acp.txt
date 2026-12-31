@@ -20,7 +20,8 @@ initialize 返回的 agentCapabilities 由后端能力与客户端能力求交�
   }
 - 同时要求 backend.agentCapabilities._meta.lody 已有合法版本化声明：
   steering 仅实现 transport=request；tasks 只透传 background/scheduled 布尔；
-  subagents 仅在 lifecycle=true 且 cancel=true 时宣告；
+  subagents 仅在 lifecycle=true 且 cancel=true 且后端 lodySupport 含 subagents 时宣告；
+  CLI 入口为 /subagent 独立子任务宣告 lifecycle/cancel，库层默认入口不宣告并保持 turnCapabilities opt-in；
   goal 只宣告后端声明且可执行的 controlActions（pause/clear，走请求）与
   promptActions（set/resume，走 prompt 元数据），未知动作一律裁掉；
   sessionHistory 仅在 extensions 含 sessionHistory 且 backend.readHistory 为函数时宣告。
@@ -77,7 +78,10 @@ _lody/session/goal
   且 steerId 已在本会话登记时转发；转发即消费，迟到、重复、未登记或跨会话一律丢弃。
   payload 被裁剪为 {sessionId, steerId}。
 - 其余通知（prompt_suggestion、subagents/event、usage_update、activity_update、
-  rate_limits/update）沿用原有校验；会话不匹配或未协商一律丢弃。
+  rate_limits/update）沿用原有校验；会话不匹配或未协商一律丢弃。subagents/event 经
+  sanitizeSubagentEvent 校验 version=1、sessionId 匹配当前会话、runId 非空与 type 合法后转发
+  snapshot/progress/output；未协商 subagentEvents 时事件丢弃，但后台 /subagent 的可见回答仍以普通
+  session/update 的 agent_message_chunk 显示，不依赖该扩展。
 - session_info_update 的 _meta.lody.goal 经 normalizeGoalSnapshot 统一校验后保留：
   缺失表示不携带；显式 null 表示目标已清除；对象必须是 objective/status/可选数字字段，
   未知字段裁掉，非法值丢弃该 goal；titleSource 与 goal 可共存。历史回放与普通更新共用
@@ -158,10 +162,14 @@ Lody 代发只读命令识别（仅宿主为 Lody）：
   /subagents 也不在白名单里，且只接受裸命令（两侧普通 ASCII 空格，大小写不区分；其余空白、控制与
   行分隔符都判 invalid）；代发头正文是 /subagents（含唯一一份首回合尾注）时保持原文交给模型，
   代理来源读不到子任务快照；只有人类在会话里直接发出、整段恰好等于 /subagents 的文本才进 BACKEND 命令路由。
+  /subagent（单数）同样不在代发与首回合尾注白名单里：代发头正文是 /subagent 时保持原文交给模型；
+  人类首回合带固定尾注的 /subagent 与 /subagents 都会被 BACKEND 判 invalid 并只回中文拒绝
+  （首轮提醒含换行，不启动子任务、不送模型），因此首次对话不能启动独立子任务。
 - /title 也不在代发白名单里：代发头正文是 /title、/title 新标题（含唯一一份首回合尾注）时一律保留原文
   交给模型，代理来源改不了标题。只有人类在会话里直接发出、且从第一个字符起就是 /title 的文本才进
   BACKEND 的命令路由。会话的 availableCommands 现在是内置 /tools、/tool 在前，后端 /status、/goal、/title、/subagents 追加在后；
-  /subagents 无参数，宿主只会看到一条可发现的只读命令。
+  CLI 入口再追加带 input.hint=<task> 的 /subagent（库层默认入口不宣告）；/subagents 无参数，
+  宿主只会看到一条可发现的只读命令。
 - 会话 MCP 列表只由宿主下发的 mcpServers 决定：宿主只下发自己的内置 lody 服务、没有外部服务时，
   /tools 仍照常列出这些内置服务提供的工具；只有清单确实为空时才回 “No tools available in this session.”。
 - Lody 宿主的 /tools 第一行固定是中文连接摘要，只给聚合数字：成功完成 initialize 与工具目录获取的
@@ -221,8 +229,10 @@ Lody 代发只读命令识别（仅宿主为 Lody）：
 ------------------------------
 - compaction 能力未被 Lody 客户端消费，且无控制方法，不宣告。
 - tasks.list、subagents.list/output、worktreeProject、rate_limits/get、MCP 旧式 sse 传输未实现未宣告。
-  本轮的 /subagents 只是本地只读命令，数的是 GET /api/threads/:id/subagents/live 里本线程可观察快照的
+  /subagents 只是本地只读命令，数的是 GET /api/threads/:id/subagents/live 里本线程可观察快照的
   不同 taskId 个数，不是 _lody/subagents 的 lifecycle/cancel 契约，也不等于启动、停止或读取子任务结果。
+  CLI 的 /subagent 才接入 _lody/subagents/event 的 running/唯一终态快照与 _lody/subagents/cancel 匹配取消，
+  且不宣告 subagents.list/output、不开放 steer 或原生 Task。
 - 已接线待真机确认（不计为实现完成）：Streamable HTTP 的 MCP 链路只做过纯数据解析、
   帧边界与投影断言，没有真机 Lody 内置服务、外部 HTTP 服务或真实审批的端到端证据；
   该真机确认留给独立验收。

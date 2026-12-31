@@ -447,6 +447,18 @@ function normalizeLodyForkAtTurn(raw) {
   return typeof raw.turnId === "string" ? raw.turnId : null;
 }
 
+export function sanitizeSubagentEvent(params, sessionId) {
+  if (!isPlainObject(params) || typeof sessionId !== "string" || !sessionId) return null;
+  if (params.sessionId !== sessionId) return null;
+  if (params.version !== 1 || typeof params.runId !== "string" || !params.runId) return null;
+  if (params.type !== "snapshot" && params.type !== "progress" && params.type !== "output") return null;
+  const key = params.type === "output" ? "update" : params.type;
+  if (!isPlainObject(params[key])) return null;
+  const sanitized = { version: 1, sessionId, runId: params.runId, type: params.type };
+  sanitized[key] = params[key];
+  return sanitized;
+}
+
 export function serveAcp(options) {
   const stdin = options?.stdin ?? options?.input;
   const stdout = options?.stdout ?? options?.output;
@@ -1451,12 +1463,9 @@ export function serveAcp(options) {
       if (typeof params.suggestionId === "string") sanitized.suggestionId = params.suggestionId;
       if (typeof params.sourceTurnId === "string") sanitized.sourceTurnId = params.sourceTurnId;
     } else if (method === "_lody/subagents/event") {
-      if (params.version !== 1 || typeof params.runId !== "string" || !params.runId) return Promise.resolve();
-      if (params.type !== "snapshot" && params.type !== "progress" && params.type !== "output") return Promise.resolve();
-      const key = params.type === "output" ? "update" : params.type;
-      if (!isPlainObject(params[key])) return Promise.resolve();
-      sanitized = { version: 1, sessionId: session.id, runId: params.runId, type: params.type };
-      sanitized[key] = params[key];
+      const event = sanitizeSubagentEvent(params, session.id);
+      if (!event) return Promise.resolve();
+      sanitized = event;
     } else if (method === "_lody/session/usage_update") {
       const usage = normalizeModelUsage(params.usage);
       if (!usage) return Promise.resolve();

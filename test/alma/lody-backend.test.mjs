@@ -7,10 +7,13 @@ import { fileURLToPath } from 'node:url';
 
 import * as backendModule from '../../src/alma/backend.mjs';
 import {
+  buildIndependentSubagentPlan,
   createAlmaBackend,
+  createCliBackend,
   goalSnapshot,
   liveSubagentTaskCount,
   sanitizeSubagentReadError,
+  selectIndependentSubagentSelection,
   resolveAdditionalDirectories,
   resolvePermissionMode,
   resolvePromptClient,
@@ -20,6 +23,7 @@ import {
 import { buildHistoryResult } from '../../src/alma/history.mjs';
 import * as historyModule from '../../src/alma/history.mjs';
 import { createAlmaSession } from '../../src/alma/session.mjs';
+import { createSubagentTaskRegistry, projectIndependentTaskUpdate, taskSubagentSupport } from '../../src/alma/subagents.mjs';
 import { distillTitle, shouldForwardTitleUpdate, stripHostWrappers } from '../../src/alma/titles.mjs';
 import * as commandsModule from '../../src/alma/commands.mjs';
 import {
@@ -136,7 +140,7 @@ test('local command routing keeps unknown slash commands for the model', () => {
   assert.equal(parseLocalCommand('/tool echo {}'), null);
   assert.equal(parseLocalCommand('普通消息'), null);
   assert.equal(parseLocalCommand(undefined), null);
-  assert.deepEqual(AVAILABLE_COMMANDS.map((command) => command.name), ['status', 'goal', 'title', 'subagents']);
+  assert.deepEqual(AVAILABLE_COMMANDS.map((command) => command.name), ['status', 'goal', 'title', 'subagents', 'subagent']);
   for (const command of AVAILABLE_COMMANDS) assert.equal(typeof command.description, 'string');
   const goalCommand = AVAILABLE_COMMANDS.find((command) => command.name === 'goal');
   assert.equal(goalCommand.input.hint, 'show | clear');
@@ -521,7 +525,7 @@ test('the subagents command stays exact, parameterless and local-only', () => {
   assert.ok(command);
   assert.equal(typeof command.description, 'string');
   assert.equal(Object.hasOwn(command, 'input'), false);
-  assert.deepEqual(AVAILABLE_COMMANDS.map((item) => item.name), ['status', 'goal', 'title', 'subagents']);
+  assert.deepEqual(AVAILABLE_COMMANDS.map((item) => item.name), ['status', 'goal', 'title', 'subagents', 'subagent']);
 });
 
 test('live subagent snapshots count distinct task ids or reject the whole list', () => {
@@ -747,4 +751,243 @@ test('permission mode and goal snapshots use the real Alma vocabulary', () => {
   assert.equal(goalSnapshot({ condition: '过验收', achievedAt: 5 }).status, 'complete');
   assert.equal(goalSnapshot(null), null);
   assert.equal(goalSnapshot({ condition: '' }), null);
+});
+
+test('the subagent command takes one bare single-line plain task and never parses it again', () => {
+  assert.deepEqual(parseLocalCommand('/subagent 总结这段文字'), { name: 'subagent', action: 'launch', task: '总结这段文字' });
+  assert.deepEqual(parseLocalCommand('  /subagent   修复   错误  '), { name: 'subagent', action: 'launch', task: '修复   错误' });
+  assert.deepEqual(parseLocalCommand('/SUBAGENT Check logs'), { name: 'subagent', action: 'launch', task: 'Check logs' });
+  assert.deepEqual(parseLocalCommand('/subagent /title 新标题'), { name: 'subagent', action: 'launch', task: '/title 新标题' });
+  assert.deepEqual(parseLocalCommand('/subagent /subagents'), { name: 'subagent', action: 'launch', task: '/subagents' });
+  const invalid = [
+    '/subagent',
+    '/subagent   ',
+    '  /subagent   ',
+    '/subagent\n任务',
+    '/subagent 任务\n第二行',
+    '/subagent\r\n任务',
+    '/subagent 任务\r',
+    '/subagent\t任务',
+    '/subagent 任务\t',
+    '/subagent\u00a0任务',
+    '/subagent\u3000任务',
+    '/subagent\u2028任务',
+    '/subagent\u2029任务',
+    '/subagent 任务\u0007',
+    '/subagent 任务\u007f',
+    '/subagent 任务\u0085',
+    '/subagent/任务',
+    '\n/subagent 任务',
+    '\t/subagent 任务',
+    '\u2028/subagent 任务',
+    '/subagent 任务\n\nUse the available Lody MCP tools when relevant.',
+  ];
+  for (const text of invalid) {
+    assert.deepEqual(parseLocalCommand(text), { name: 'subagent', action: 'invalid', reason: 'subagent-not-exact' }, JSON.stringify(text));
+  }
+  for (const text of [
+    '/subagentx',
+    '/subagent_extra',
+    '/subagent-task',
+    '看看 /subagent 任务',
+    '前文 /subagent 任务',
+    '前文\n/subagent 任务',
+    '[Lody] This message was sent by another agent, not by a human.\nSource Session: x\n\n/subagent 任务',
+    '模型输出：/subagent 任务',
+  ]) {
+    assert.equal(parseLocalCommand(text), null, JSON.stringify(text));
+  }
+  assert.deepEqual(parseLocalCommand('/subagents'), { name: 'subagents', action: 'count' });
+  assert.deepEqual(commandsModule.planLocalCommand({ blocks: [{ type: 'text', text: '/subagent 任务' }] }), {
+    name: 'subagent',
+    action: 'launch',
+    task: '任务',
+  });
+  assert.equal(
+    commandsModule.planLocalCommand({ blocks: [{ type: 'text', text: '/subagent 任务' }, { type: 'text', text: '附加' }] }),
+    null
+  );
+  assert.equal(
+    commandsModule.planLocalCommand({ blocks: [{ type: 'text', text: '普通消息' }], text: '/subagent 任务' }),
+    null
+  );
+  assert.equal(commandsModule.planLocalCommand({ blocks: [{ type: 'image', mimeType: 'image/png', data: 'AA==' }], text: '/subagent 任务' }), null);
+  const command = AVAILABLE_COMMANDS.find((item) => item.name === 'subagent');
+  assert.ok(command);
+  assert.equal(typeof command.description, 'string');
+  assert.equal(command.input.hint, '<task>');
+});
+
+test('independent subagent selection is explicit and its child session is tool-free and isolated', async () => {
+  assert.throws(() => selectIndependentSubagentSelection({ model: null, reasoningEffort: null, verified: true }), (err) => err.code === 'ALMA_MODEL_REQUIRED');
+  assert.throws(() => selectIndependentSubagentSelection({ model: 'prov-1:model-a', verified: false }), (err) => err.code === 'ALMA_MODEL_UNVERIFIED');
+  assert.throws(() => selectIndependentSubagentSelection({ model: 'prov-1:model-a' }), (err) => err.code === 'ALMA_MODEL_UNVERIFIED');
+  assert.throws(() => selectIndependentSubagentSelection({ reasoningEffort: 'low', verified: true }), (err) => err.code === 'ALMA_INVALID_PARAMS');
+  assert.deepEqual(selectIndependentSubagentSelection({ model: 'prov-1:model-a', reasoningEffort: 'high', verified: true }), {
+    model: 'prov-1:model-a',
+    reasoningEffort: 'high',
+  });
+  assert.deepEqual(selectIndependentSubagentSelection({ model: 'prov-1:model-a', reasoningEffort: null, verified: true }), {
+    model: 'prov-1:model-a',
+    reasoningEffort: null,
+  });
+
+  const plan = buildIndependentSubagentPlan({
+    task: '/subagents',
+    cwd: REPO_ROOT,
+    baseUrl: ENDPOINT,
+    timeouts: { requestMs: 1000, connectMs: 1000, idleMs: 1000, cancelMs: 1000 },
+    selection: { model: 'prov-1:model-a', reasoningEffort: 'high' },
+    expectedWorkspaceId: 'workspace-1',
+  });
+  assert.deepEqual(plan.selection, { model: 'prov-1:model-a', reasoningEffort: 'high' });
+  assert.deepEqual(plan.prompt, { text: '/subagents' });
+  assert.match(plan.session.sessionId, /^subagent-/);
+  assert.equal(plan.session.cwd, REPO_ROOT);
+  assert.equal(plan.session.baseUrl, ENDPOINT);
+  assert.equal(plan.session.expectedWorkspaceId, 'workspace-1');
+  assert.equal(plan.session.requireExplicitSelection, true);
+  for (const key of ['threadId', 'workspaceId', 'ensureRecord', 'usageLedger', 'initialTitle', 'signal']) {
+    assert.equal(Object.hasOwn(plan.session, key), false, key);
+  }
+  assert.deepEqual(plan.session.getTurnOptions(), {
+    model: 'prov-1:model-a',
+    reasoningEffort: 'high',
+    verified: true,
+    permissionMode: 'deny',
+    planMode: false,
+  });
+  const handoff = await plan.session.openNativeTools({ permissionMode: 'ask', client: { requestPermission() {} } });
+  assert.deepEqual(handoff.fields, { noTools: true, tools: [], enabledMCPServerIds: [] });
+  assert.equal(typeof handoff.close, 'function');
+  assert.throws(
+    () =>
+      buildIndependentSubagentPlan({
+        task: 'x',
+        cwd: REPO_ROOT,
+        baseUrl: ENDPOINT,
+        expectedWorkspaceId: 'workspace-1',
+        selection: { model: null, reasoningEffort: null },
+      }),
+    (err) => err.code === 'ALMA_MODEL_REQUIRED'
+  );
+  assert.throws(
+    () =>
+      buildIndependentSubagentPlan({
+        task: '',
+        cwd: REPO_ROOT,
+        baseUrl: ENDPOINT,
+        expectedWorkspaceId: 'workspace-1',
+        selection: { model: 'prov-1:model-a', reasoningEffort: null },
+      }),
+    (err) => err.code === 'ALMA_INVALID_PARAMS'
+  );
+});
+
+test('independent task runs have unique bound ids, one terminal snapshot and per-session cancellation', () => {
+  assert.deepEqual(taskSubagentSupport(), { stream: [], progress: false, outputRead: 'none', cancel: true });
+  const clean = projectIndependentTaskUpdate({
+    sessionUpdate: 'agent_message_chunk',
+    content: { type: 'text', text: '可见回答' },
+    messageId: 'secret-message',
+    _meta: { lody: { turnId: 'secret-turn' } },
+  });
+  assert.deepEqual(clean, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '可见回答' } });
+  assert.equal(projectIndependentTaskUpdate({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: '想' }, messageId: 'm' }), null);
+  assert.equal(projectIndependentTaskUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '' } }), null);
+  assert.equal(projectIndependentTaskUpdate({ sessionUpdate: 'tool_call', toolCallId: 't' }), null);
+  assert.equal(projectIndependentTaskUpdate({ sessionUpdate: 'session_info_update', title: 'x' }), null);
+  assert.equal(projectIndependentTaskUpdate(null), null);
+
+  let ids = 0;
+  const now = () => 1700000000000;
+  const registry = createSubagentTaskRegistry({ sessionId: 'session-a', now, makeId: () => 'run-' + ++ids });
+  const run = registry.start({ modelId: 'prov-1:model-a', reasoningEffort: 'high' });
+  assert.equal(run.runId, 'task-run-1');
+  assert.equal(run.sessionId, 'session-a');
+  assert.equal(run.state, 'running');
+  assert.equal(run.abort.signal.aborted, false);
+  assert.equal(registry.active(), run);
+  assert.equal(registry.owns(run.runId), true);
+  assert.deepEqual(registry.runningEvent(run.runId), {
+    version: 1,
+    sessionId: 'session-a',
+    runId: 'task-run-1',
+    type: 'snapshot',
+    snapshot: {
+      state: 'running',
+      support: { stream: [], progress: false, outputRead: 'none', cancel: true },
+      startedAtEpochSeconds: 1700000000,
+      modelId: 'prov-1:model-a',
+      reasoningEffort: 'high',
+    },
+  });
+  assert.equal(registry.start({ modelId: 'prov-1:model-a' }), null);
+  const foreign = createSubagentTaskRegistry({ sessionId: 'session-b', now, makeId: () => 'foreign' });
+  assert.equal(foreign.cancel(run.runId), null);
+  assert.equal(foreign.owns(run.runId), false);
+  assert.equal(run.abort.signal.aborted, false);
+  const firstCancel = registry.cancel(run.runId);
+  assert.equal(firstCancel.fresh, true);
+  assert.equal(run.abort.signal.aborted, true);
+  const secondCancel = registry.cancel(run.runId);
+  assert.equal(secondCancel.fresh, false);
+  const settled = registry.settle(run.runId, 'cancelled');
+  assert.equal(settled.event.snapshot.state, 'cancelled');
+  assert.deepEqual(settled.event.snapshot.reason, { code: 'cancelled' });
+  assert.equal(settled.event.snapshot.endedAtEpochSeconds, 1700000000);
+  assert.equal(settled.event.snapshot.support.cancel, true);
+  assert.equal(registry.settle(run.runId, 'completed'), null);
+  assert.equal(registry.cancel(run.runId), null);
+  assert.equal(registry.runningEvent(run.runId), null);
+  assert.equal(registry.active(), null);
+
+  const successor = registry.start({ modelId: 'prov-1:model-a', reasoningEffort: null });
+  assert.equal(successor.runId, 'task-run-2');
+  assert.equal(registry.active(), successor);
+  assert.equal(registry.settle(run.runId, 'failed', 'error'), null);
+  assert.equal(registry.active(), successor);
+  const completed = registry.settle(successor.runId, 'completed');
+  assert.equal(completed.event.snapshot.state, 'completed');
+  assert.equal(Object.hasOwn(completed.event.snapshot, 'reason'), false);
+  assert.equal(registry.active(), null);
+
+  const failedRun = registry.start({});
+  const failed = registry.settle(failedRun.runId, 'failed', 'error');
+  assert.deepEqual(failed.event.snapshot.reason, { code: 'error' });
+  assert.equal(Object.hasOwn(failed.event.snapshot.reason, 'message'), false);
+
+  const uniqueA = createSubagentTaskRegistry({ sessionId: 'session-u1' });
+  const uniqueB = createSubagentTaskRegistry({ sessionId: 'session-u2' });
+  const a = uniqueA.start({});
+  const b = uniqueB.start({});
+  assert.notEqual(a.runId, b.runId);
+  assert.equal(a.sessionId, 'session-u1');
+  assert.equal(b.sessionId, 'session-u2');
+  assert.equal(createSubagentTaskRegistry({}).start({}), null);
+});
+
+test('an expected workspace is validated before the child session can create a thread', async () => {
+  assert.throws(
+    () => createAlmaSession({ sessionId: 'x', cwd: REPO_ROOT, baseUrl: ENDPOINT, expectedWorkspaceId: '' }),
+    (err) => err.code === 'ALMA_INVALID_ARGUMENT'
+  );
+  assert.throws(
+    () => createAlmaSession({ sessionId: 'x', cwd: REPO_ROOT, baseUrl: ENDPOINT, expectedWorkspaceId: 7 }),
+    (err) => err.code === 'ALMA_INVALID_ARGUMENT'
+  );
+  assert.throws(
+    () =>
+      createAlmaSession({
+        sessionId: 'x',
+        cwd: REPO_ROOT,
+        baseUrl: ENDPOINT,
+        threadId: 'thread-1',
+        workspaceId: 'ws-1',
+        expectedWorkspaceId: 'ws-2',
+      }),
+    (err) => err.code === 'ALMA_INVALID_ARGUMENT'
+  );
+  const session = createAlmaSession({ sessionId: 'x', cwd: REPO_ROOT, baseUrl: ENDPOINT, expectedWorkspaceId: 'ws-1' });
+  await session.close();
 });

@@ -3,6 +3,7 @@ import * as fsp from 'node:fs/promises';
 import path from 'node:path';
 import {
   almaError,
+  freezeTurnSelection,
   resolveEndpoint,
   resolveTimeouts,
   requestJson,
@@ -11,6 +12,7 @@ import {
 import { createAlmaSession } from './session.mjs';
 import { orderActiveMessages as getActiveMessages, buildHistoryReplay as buildReplay, buildHistoryResult, buildHistoryResponse } from './history.mjs';
 import { distillTitle, shouldForwardTitleUpdate } from './titles.mjs';
+import { createSubagentTaskRegistry, projectIndependentTaskUpdate } from './subagents.mjs';
 import {
   AVAILABLE_COMMANDS,
   planLocalCommand,
@@ -756,15 +758,69 @@ async function verifyOwnership({ record, cwd, endpoint, baseUrl, timeouts, signa
   return { workspace, thread, messages };
 }
 
-function buildLodyExtensions(hasStateDir, turnSupport) {
+function resolveIndependentSubagent(value) {
+  if (value === undefined || value === null) return false;
+  if (typeof value !== 'boolean') throw almaError('independentSubagent must be a boolean', 'ALMA_INVALID_PARAMS');
+  return value;
+}
+
+export function selectIndependentSubagentSelection(state) {
+  const input = state && typeof state === 'object' ? state : {};
+  return freezeTurnSelection(
+    {
+      model: input.model === undefined ? null : input.model,
+      reasoningEffort: input.reasoningEffort === undefined ? null : input.reasoningEffort,
+      verified: input.verified === true,
+    },
+    { requireExplicitSelection: true }
+  );
+}
+
+export function buildIndependentSubagentPlan(input) {
+  const args = isPlainObject(input) ? input : {};
+  if (typeof args.task !== 'string' || !args.task) throw almaError('Subagent task must be non-empty text', 'ALMA_INVALID_PARAMS');
+  if (typeof args.cwd !== 'string' || !path.isAbsolute(args.cwd)) throw almaError('Subagent cwd must be an absolute path', 'ALMA_INVALID_PARAMS');
+  if (typeof args.baseUrl !== 'string' || !args.baseUrl) throw almaError('Subagent baseUrl must be a string', 'ALMA_INVALID_PARAMS');
+  if (typeof args.expectedWorkspaceId !== 'string' || !args.expectedWorkspaceId) {
+    throw almaError('Subagent expectedWorkspaceId must be a non-empty string', 'ALMA_INVALID_PARAMS');
+  }
+  const selection = freezeTurnSelection(
+    {
+      model: args.selection && args.selection.model,
+      reasoningEffort: args.selection && args.selection.reasoningEffort,
+      verified: true,
+    },
+    { requireExplicitSelection: true }
+  );
+  const session = {
+    sessionId: 'subagent-' + randomUUID(),
+    cwd: args.cwd,
+    baseUrl: args.baseUrl,
+    getTurnOptions: () => ({
+      model: selection.model,
+      reasoningEffort: selection.reasoningEffort,
+      verified: true,
+      permissionMode: 'deny',
+      planMode: false,
+    }),
+    requireExplicitSelection: true,
+    expectedWorkspaceId: args.expectedWorkspaceId,
+    openNativeTools: () => cliNativeToolHandoff(),
+  };
+  if (args.timeouts !== undefined) session.timeouts = args.timeouts;
+  return { selection, session, prompt: { text: args.task } };
+}
+
+function buildLodyExtensions(hasStateDir, turnSupport, independentSubagent) {
   const names = ['goal'];
   if (hasStateDir) names.push('sessionHistory');
   if (turnSupport.steer) names.push('steering');
-  if (turnSupport.cancelSubagent) names.push('subagents');
+  if (turnSupport.cancelSubagent || independentSubagent) names.push('subagents');
   return names;
 }
 
-function buildCapabilities(hasStateDir, turnSupport) {
+function buildCapabilities(hasStateDir, turnSupport, independentSubagent) {
+  const subagents = turnSupport.cancelSubagent || independentSubagent;
   return {
     loadSession: hasStateDir,
     promptCapabilities: { image: true, audio: false, embeddedContext: true },
@@ -782,7 +838,7 @@ function buildCapabilities(hasStateDir, turnSupport) {
         subagentEvents: { version: 1 },
         goal: { version: 1, actions: ['clear'], controlActions: ['clear'] },
         ...(turnSupport.steer ? { steering: { version: 1, transport: 'request', upstreamTurn: 'same', configPolicy: 'active' } } : {}),
-        ...(turnSupport.cancelSubagent ? { subagents: { version: 1, lifecycle: true, cancel: true } } : {}),
+        ...(subagents ? { subagents: { version: 1, lifecycle: true, cancel: true } } : {}),
         ...(hasStateDir ? { forkAtTurn: { version: 1 }, sessionHistory: { version: 1 }, sessionArchive: { version: 1, mode: 'title-marker' } } : {}),
       },
     },
@@ -796,6 +852,7 @@ export function createAlmaBackend(options = {}) {
   const stateDir = resolveStateDir(options);
   const endpointKey = baseUrl.origin;
   const turnCapabilities = resolveTurnCapabilities(options.turnCapabilities);
+  const independentSubagent = resolveIndependentSubagent(options.independentSubagent);
   const factoryTurnSupport = turnCapabilities.steer || turnCapabilities.cancelSubagent
     ? resolveTurnSupport(turnCapabilities, probeTurnSupport(baseUrl, timeouts))
     : { steer: false, cancelSubagent: false };
@@ -1043,12 +1100,125 @@ export function createAlmaBackend(options = {}) {
       return status;
     }
 
+    const taskRegistry = independentSubagent ? createSubagentTaskRegistry({ sessionId }) : null;
+    let activeIndependentTask = null;
+
+    async function runIndependentSubagentCommand(command, promptOptions, emit) {
+      if (command.action === 'invalid') {
+        await emit('子任务命令未执行：用 /subagent 任务内容，任务必须是单行纯文本且非空。');
+        return { stopReason: 'end_turn' };
+      }
+      if (!independentSubagent || !taskRegistry) throw almaError('Subagent tasks are not enabled on this backend entry', 'ALMA_UNSUPPORTED');
+      const commandSignal = promptOptions.signal;
+      const info = internalSession.getThreadInfo();
+      const hasThread = Boolean(info) && typeof info.threadId === 'string' && info.threadId.length > 0;
+      if (!hasThread) {
+        await emit('当前还没有 Alma 线程，先发送一条普通消息，再启动子任务。');
+        return { stopReason: 'end_turn' };
+      }
+      const selection = selectIndependentSubagentSelection(state);
+      const parentThread = await currentThread(commandSignal);
+      if (typeof parentThread.workspaceId !== 'string' || !parentThread.workspaceId) {
+        throw almaError('Alma session was not found', 'ALMA_NOT_FOUND');
+      }
+      if (closed) throw almaError('Alma session is closed', 'ALMA_SESSION_CLOSED');
+      const run = taskRegistry.start({ modelId: selection.model, reasoningEffort: selection.reasoningEffort });
+      if (!run) {
+        await emit('当前已经有一个子任务在运行，请等待它结束或先取消它。');
+        return { stopReason: 'end_turn' };
+      }
+      let resolveTaskDone;
+      const taskDone = new Promise((resolve) => {
+        resolveTaskDone = resolve;
+      });
+      const activeTask = { runId: run.runId, child: null, done: taskDone };
+      activeIndependentTask = activeTask;
+      const announce = async (params) => {
+        if (closed || typeof promptOptions.onNotification !== 'function') return;
+        try {
+          await promptOptions.onNotification('_lody/subagents/event', params);
+        } catch {}
+      };
+      const onParentAbort = () => {
+        taskRegistry.cancel(run.runId);
+      };
+      if (commandSignal) commandSignal.addEventListener('abort', onParentAbort, { once: true });
+      let child = null;
+      let answer = '';
+      let failure = null;
+      let stopReason = null;
+      try {
+        const running = taskRegistry.runningEvent(run.runId);
+        if (running) await announce(running);
+        if (run.cancelRequested) {
+          stopReason = 'cancelled';
+        } else if (closed) {
+          throw almaError('Alma session is closed', 'ALMA_SESSION_CLOSED');
+        } else {
+          const plan = buildIndependentSubagentPlan({
+            task: command.task,
+            cwd,
+            baseUrl: baseUrl.toString(),
+            timeouts,
+            selection,
+            expectedWorkspaceId: parentThread.workspaceId,
+          });
+          child = createAlmaSession(plan.session);
+          activeTask.child = child;
+          const result = await child.prompt({
+            text: plan.prompt.text,
+            signal: run.abort.signal,
+            onUpdate: (update) => {
+              if (closed || run.cancelRequested || run.state !== 'running') return;
+              const visible = projectIndependentTaskUpdate(update);
+              if (!visible) return;
+              answer += visible.content.text;
+              return emit(visible);
+            },
+          });
+          stopReason = result && typeof result.stopReason === 'string' ? result.stopReason : 'invalid';
+        }
+      } catch (err) {
+        if (!run.cancelRequested && !(commandSignal && commandSignal.aborted) && !closed) failure = err;
+      } finally {
+        if (commandSignal) commandSignal.removeEventListener('abort', onParentAbort);
+      }
+      try {
+        if (child) {
+          try {
+            await child.close();
+          } catch {}
+        }
+        const cancelled = run.cancelRequested || stopReason === 'cancelled' || closed;
+        let terminalState;
+        if (cancelled) terminalState = 'cancelled';
+        else if (failure || (stopReason !== 'end_turn' && stopReason !== 'max_tokens' && stopReason !== 'refusal')) terminalState = 'failed';
+        else if (!answer.trim()) terminalState = 'failed';
+        else terminalState = 'completed';
+        if (terminalState === 'failed' && !closed) {
+          await emit(answer.trim() ? '子任务没有完成。' : '子任务没有返回可见回答。');
+        }
+        const settled = taskRegistry.settle(run.runId, terminalState, failure || terminalState === 'failed' ? 'error' : null);
+        if (settled) await announce(settled.event);
+        return { stopReason: terminalState === 'cancelled' ? 'cancelled' : 'end_turn' };
+      } finally {
+        if (activeIndependentTask === activeTask) activeIndependentTask = null;
+        resolveTaskDone();
+      }
+    }
+
     async function runLocalCommand(command, promptOptions) {
       const commandSignal = promptOptions.signal;
       const emit = async (line) => {
         if (typeof promptOptions.onUpdate !== 'function') return;
         await promptOptions.onUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: line } });
       };
+      if (command.name === 'subagent' && !independentSubagent) {
+        throw almaError('Subagent tasks are not enabled on this backend entry', 'ALMA_UNSUPPORTED');
+      }
+      if (command.name === 'subagent') {
+        return runIndependentSubagentCommand(command, promptOptions, emit);
+      }
       if (command.name === 'title') {
         if (command.action === 'invalid') {
           await emit(formatTitleMessage(command.reason));
@@ -1162,7 +1332,7 @@ export function createAlmaBackend(options = {}) {
         return buildConfigOptions(catalog, state, turnSelectionPolicy.requireExplicitSelection === true);
       },
       get availableCommands() {
-        return AVAILABLE_COMMANDS.map((command) => ({
+        return AVAILABLE_COMMANDS.filter((command) => independentSubagent || command.name !== 'subagent').map((command) => ({
           ...command,
           ...(command.input ? { input: { ...command.input } } : {}),
         }));
@@ -1204,12 +1374,29 @@ export function createAlmaBackend(options = {}) {
         return result;
       },
       async cancel() {
+        if (taskRegistry) {
+          const active = taskRegistry.active();
+          if (active) taskRegistry.cancel(active.runId);
+        }
         return internalSession.cancel();
       },
       async close() {
         if (closed) return internalSession.close();
         closed = true;
         openSessions.delete(sessionId);
+        if (taskRegistry) {
+          const active = taskRegistry.active();
+          if (active) taskRegistry.cancel(active.runId);
+        }
+        const task = activeIndependentTask;
+        if (task) {
+          if (task.child) {
+            try {
+              await task.child.close();
+            } catch {}
+          }
+          await task.done.catch(() => {});
+        }
         return internalSession.close();
       },
       async setConfigOption(configArgs) {
@@ -1267,7 +1454,9 @@ export function createAlmaBackend(options = {}) {
         const args = cancelArgs === undefined ? {} : cancelArgs;
         assertAllowedKeys(args, CANCEL_SUBAGENT_KEYS, 'cancelSubagent');
         if (closed) throw almaError('Alma session is closed', 'ALMA_SESSION_CLOSED');
-        if (!sessionTurnSupport.cancelSubagent) throw almaError('Alma subagent cancellation is not wired into this backend', 'ALMA_UNSUPPORTED');
+        if (!independentSubagent && !sessionTurnSupport.cancelSubagent) {
+          throw almaError('Alma subagent cancellation is not wired into this backend', 'ALMA_UNSUPPORTED');
+        }
         if (typeof args.taskId !== 'string' || !args.taskId || args.taskId.length > 512) {
           throw almaError('cancelSubagent requires a non-empty taskId', 'ALMA_INVALID_PARAMS');
         }
@@ -1275,6 +1464,12 @@ export function createAlmaBackend(options = {}) {
           throw almaError('cancelSubagent reason must be a string of at most 500 characters', 'ALMA_INVALID_PARAMS');
         }
         const signal = resolveSignal(args.signal, 'cancelSubagent');
+        if (independentSubagent) {
+          checkAbort(signal);
+          const cancelled = taskRegistry ? taskRegistry.cancel(args.taskId) : null;
+          if (!cancelled) throw almaError('Subagent task is not running on this session', 'ALMA_NOT_FOUND');
+          return {};
+        }
         await internalSession.cancelSubagent({
           taskId: args.taskId,
           ...(args.reason !== undefined ? { reason: args.reason } : {}),
@@ -1345,6 +1540,7 @@ export function createAlmaBackend(options = {}) {
       usageLedger: ledger,
     });
     sessionTurnSupport = resolveTurnSupport(turnCapabilities, internalSession);
+    if (independentSubagent) sessionTurnSupport = { steer: sessionTurnSupport.steer, cancelSubagent: true };
     openSessions.set(sessionId, session);
     return session;
   }
@@ -1562,12 +1758,12 @@ export function createAlmaBackend(options = {}) {
   }
 
   return {
-    agentCapabilities: buildCapabilities(Boolean(stateDir), factoryTurnSupport),
+    agentCapabilities: buildCapabilities(Boolean(stateDir), factoryTurnSupport, independentSubagent),
     lodySupport: {
       permissionMode: true,
       planMode: false,
       client: true,
-      extensions: buildLodyExtensions(Boolean(stateDir), factoryTurnSupport),
+      extensions: buildLodyExtensions(Boolean(stateDir), factoryTurnSupport, independentSubagent),
     },
     readHistory,
     openSession,
@@ -1584,7 +1780,13 @@ export function cliNativeToolHandoff() {
 
 export function cliBackendOptions(options = {}) {
   resolveOpenNativeTools(options.openNativeTools);
-  return { host: options.host, port: options.port, stateDir: options.stateDir, openNativeTools: cliNativeToolHandoff };
+  return {
+    host: options.host,
+    port: options.port,
+    stateDir: options.stateDir,
+    openNativeTools: cliNativeToolHandoff,
+    independentSubagent: true,
+  };
 }
 
 export function createCliBackend(options = {}) {

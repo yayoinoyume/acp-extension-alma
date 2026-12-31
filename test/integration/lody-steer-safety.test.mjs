@@ -48,7 +48,8 @@ test("the production CLI assembly keeps goal, title, permission, tools and histo
   assert.equal(capabilities.promptCapabilities.embeddedContext, true);
   assert.equal(backend.lodySupport.permissionMode, true);
   assert.equal(backend.lodySupport.client, true);
-  assert.deepEqual(backend.lodySupport.extensions, ["goal"]);
+  assert.deepEqual(backend.lodySupport.extensions, ["goal", "subagents"]);
+  assert.deepEqual(capabilities._meta.lody.subagents, { version: 1, lifecycle: true, cancel: true });
   assert.throws(() => createCliBackend({ ...ALMA, openNativeTools: "not-a-function" }), (err) => err.code === "ALMA_INVALID_PARAMS");
 
   const stateDir = path.join(root, ".work", "steer-safety");
@@ -60,7 +61,8 @@ test("the production CLI assembly keeps goal, title, permission, tools and histo
   assert.deepEqual(stateCaps.sessionCapabilities.fork, {});
   assert.deepEqual(stateCaps._meta.lody.sessionArchive, { version: 1, mode: "title-marker" });
   assert.deepEqual(stateCaps._meta.lody.sessionHistory, { version: 1 });
-  assert.deepEqual(stateful.lodySupport.extensions, ["goal", "sessionHistory"]);
+  assert.deepEqual(stateful.lodySupport.extensions, ["goal", "sessionHistory", "subagents"]);
+  assert.deepEqual(stateCaps._meta.lody.subagents, { version: 1, lifecycle: true, cancel: true });
   assert.equal("steering" in stateCaps._meta.lody, false);
 });
 
@@ -102,4 +104,19 @@ test("the permission mode text matches the per-call approval this adapter really
   assert.match(byValue.auto.description, /never remembers an approval/i);
   assert.equal(byValue.ask.description, "Ask before running a tool in this session");
   assert.equal(byValue.deny.description, "No tools run in this session");
+});
+
+
+test("the subagent lifecycle capability stays on the CLI entry and off the library default", () => {
+  const cli = createCliBackend({ ...ALMA });
+  assert.deepEqual(lodyOf(cli).subagents, { version: 1, lifecycle: true, cancel: true });
+  assert.equal("steering" in lodyOf(cli), false);
+  assert.equal(readLodySupport(cli).extensions.has("subagents"), true);
+  assert.equal(readLodySupport(cli).extensions.has("steering"), false);
+  const library = createAlmaBackend({ ...ALMA });
+  assert.equal("subagents" in lodyOf(library), false);
+  assert.equal(readLodySupport(library).extensions.has("subagents"), false);
+  const optIn = createAlmaBackend({ ...ALMA, turnCapabilities: { cancelSubagent: true } });
+  assert.deepEqual(lodyOf(optIn).subagents, { version: 1, lifecycle: true, cancel: true });
+  assert.equal(readLodySupport(optIn).extensions.has("subagents"), true);
 });

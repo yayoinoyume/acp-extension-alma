@@ -2,8 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { planLodyDelegatedCommand } from "../../src/acp/index.mjs";
-import { createAlmaBackend } from "../../src/alma/backend.mjs";
+import { planLodyDelegatedCommand, planLodyFirstTurnReadOnlyCommand } from "../../src/acp/index.mjs";
+import { createAlmaBackend, createCliBackend } from "../../src/alma/backend.mjs";
 import { planLocalCommand } from "../../src/alma/commands.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
@@ -106,6 +106,9 @@ test("ordinary user messages, bare commands and non-Lody hosts keep the original
 test("unknown text, extra content, embedded commands and side-effecting commands are not routed", () => {
   const rejected = [
     "",
+    "/subagent",
+    "/subagent 任务",
+    "/subagent /status",
     "unknown",
     "/unknown",
     "/status now",
@@ -407,4 +410,118 @@ test("empty-thread title commands answer in Chinese and never rename", async () 
   }
   const closed = await errorOf(session.prompt({ text: "/title 新标题" }));
   assert.equal(closed && closed.code, "ALMA_SESSION_CLOSED");
+});
+
+
+const FIRST_TURN_REMINDER = "\n\nUse the available Lody MCP tools when relevant. Before first using lody_session_create or lody_automation in this conversation, read its lody_help({command}); for other Lody commands, read help when their rules are unclear or a call fails, and add detail:\"full\" for the complete signature.";
+
+test("delegated and first-turn whitelists never extract the subagent task command", () => {
+  for (const body of ["/subagent 任务", "/subagent", "/subagent /status"]) {
+    const delegated = delegatedText(body);
+    const input = frozenInput(delegated);
+    assert.equal(planLodyDelegatedCommand(input), null, body);
+    assert.equal(input.blocks[0].text, delegated);
+    assert.equal(input.text, delegated);
+    const firstTurn = body + FIRST_TURN_REMINDER;
+    const reminderInput = frozenInput(firstTurn);
+    assert.equal(planLodyFirstTurnReadOnlyCommand(reminderInput), null, body);
+    assert.equal(reminderInput.blocks[0].text, firstTurn);
+    assert.equal(reminderInput.text, firstTurn);
+    const parsed = planLocalCommand({ text: firstTurn });
+    assert.deepEqual(parsed, { name: "subagent", action: "invalid", reason: "subagent-not-exact" }, body);
+  }
+  const withReminder = delegatedText("/subagent 任务") + FIRST_TURN_REMINDER;
+  assert.equal(planLodyDelegatedCommand(frozenInput(withReminder)), null);
+  assert.equal(planLocalCommand({ text: delegatedText("/subagent 任务") }), null);
+  assert.equal(planLocalCommand({ text: "模型输出：/subagent 任务" }), null);
+  assert.equal(planLocalCommand({ text: "前文\n/subagent 任务" }), null);
+});
+
+test("empty-thread subagent task requests answer in Chinese and never start a task", async () => {
+  const accepted = ["/subagent 总结", "/SUBAGENT 修复构建"];
+  for (const text of accepted) {
+    assert.deepEqual(planLocalCommand({ text }), { name: "subagent", action: "launch", task: text.slice(text.indexOf(" ") + 1) });
+  }
+  const refused = [
+    "/subagent",
+    "/subagent   ",
+    "/subagent 任务" + String.fromCharCode(10) + "第二行",
+    "/subagent" + String.fromCharCode(9) + "任务",
+    "/subagent 任务" + FIRST_TURN_REMINDER,
+  ];
+  for (const text of refused) {
+    assert.deepEqual(planLocalCommand({ text }), { name: "subagent", action: "invalid", reason: "subagent-not-exact" }, JSON.stringify(text));
+  }
+  const backend = createCliBackend({ ...ALMA });
+  const session = await backend.openSession({ action: "new", sessionId: "lody-subagent-task-" + process.pid + "-" + Date.now(), cwd: root });
+  const notifications = [];
+  const ask = async (text) => {
+    const updates = [];
+    const result = await session.prompt({
+      text,
+      onUpdate: (update) => {
+        updates.push(update);
+      },
+      onNotification: (method, params) => {
+        notifications.push([method, params]);
+      },
+    });
+    return { result, updates };
+  };
+  try {
+    for (const text of accepted) {
+      assert.deepEqual(planLocalCommand({ text }), { name: "subagent", action: "launch", task: text.slice(text.indexOf(" ") + 1) });
+      const answer = await ask(text);
+      assert.deepEqual(answer.result, { stopReason: "end_turn" });
+      assert.equal(answer.updates.length, 1);
+      assert.equal(answer.updates[0].sessionUpdate, "agent_message_chunk");
+      assert.match(answer.updates[0].content.text, /Alma 线程/);
+      assert.match(answer.updates[0].content.text, /普通消息/);
+      assert.match(answer.updates[0].content.text, /子任务/);
+      assert.doesNotMatch(answer.updates[0].content.text, /已启动|threadId|task-/);
+    }
+    for (const text of refused) {
+      assert.deepEqual(planLocalCommand({ text }), { name: "subagent", action: "invalid", reason: "subagent-not-exact" }, JSON.stringify(text));
+      const answer = await ask(text);
+      assert.deepEqual(answer.result, { stopReason: "end_turn" }, JSON.stringify(text));
+      assert.equal(answer.updates.length, 1, JSON.stringify(text));
+      assert.equal(answer.updates[0].sessionUpdate, "agent_message_chunk", JSON.stringify(text));
+      assert.match(answer.updates[0].content.text, /子任务/, JSON.stringify(text));
+      assert.doesNotMatch(answer.updates[0].content.text, /已启动|成功/, JSON.stringify(text));
+    }
+    assert.equal(notifications.length, 0);
+    const subagent = session.availableCommands.find((command) => command.name === "subagent");
+    assert.ok(subagent);
+    assert.equal(subagent.input.hint, "<task>");
+    const plan = planLocalCommand({ text: "/subagent 任务" });
+    assert.equal(plan.name, "subagent");
+    const controller = new AbortController();
+    controller.abort();
+    const aborted = await errorOf(session.prompt({ text: "/subagent 任务", signal: controller.signal }));
+    assert.equal(aborted && aborted.code, "ALMA_ABORTED");
+    const foreignCancel = await errorOf(session.cancelSubagent({ taskId: "task-other" }));
+    assert.equal(foreignCancel && foreignCancel.code, "ALMA_NOT_FOUND");
+    assert.equal(await session.cancel(), undefined);
+    const invalidCancel = await errorOf(session.cancelSubagent({}));
+    assert.equal(invalidCancel && invalidCancel.code, "ALMA_INVALID_PARAMS");
+  } finally {
+    await session.close();
+  }
+  assert.equal(planLocalCommand({ text: "/subagent 任务" }).name, "subagent");
+  const closed = await errorOf(session.prompt({ text: "/subagent 任务" }));
+  assert.equal(closed && closed.code, "ALMA_SESSION_CLOSED");
+  const closedCancel = await errorOf(session.cancelSubagent({ taskId: "task-other" }));
+  assert.equal(closedCancel && closedCancel.code, "ALMA_SESSION_CLOSED");
+
+  const library = createAlmaBackend({ ...ALMA });
+  const librarySession = await library.openSession({ action: "new", sessionId: "lody-subagent-library-" + process.pid + "-" + Date.now(), cwd: root });
+  try {
+    assert.equal(librarySession.availableCommands.some((command) => command.name === "subagent"), false);
+    const unsupported = await errorOf(librarySession.prompt({ text: "/subagent 任务" }));
+    assert.equal(unsupported && unsupported.code, "ALMA_UNSUPPORTED");
+    const cancelUnsupported = await errorOf(librarySession.cancelSubagent({ taskId: "task-other" }));
+    assert.equal(cancelUnsupported && cancelUnsupported.code, "ALMA_UNSUPPORTED");
+  } finally {
+    await librarySession.close();
+  }
 });
