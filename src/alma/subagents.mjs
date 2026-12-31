@@ -275,12 +275,12 @@ export function taskSubagentSupport() {
   return { stream: [], progress: false, outputRead: 'none', cancel: true };
 }
 
-export function projectIndependentTaskUpdate(update) {
+export function independentTaskText(update) {
   if (!update || typeof update !== 'object' || Array.isArray(update)) return null;
   if (update.sessionUpdate !== 'agent_message_chunk') return null;
   const content = update.content;
   if (!content || typeof content !== 'object' || content.type !== 'text' || typeof content.text !== 'string' || content.text.length === 0) return null;
-  return { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: content.text } };
+  return content.text;
 }
 
 export function createSubagentTaskRegistry(options = {}) {

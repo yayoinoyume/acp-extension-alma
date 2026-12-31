@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 
 import * as backendModule from '../../src/alma/backend.mjs';
 import {
+  agentTextUpdate,
   buildIndependentSubagentPlan,
   createAlmaBackend,
   createCliBackend,
@@ -14,6 +15,7 @@ import {
   liveSubagentTaskCount,
   sanitizeSubagentReadError,
   selectIndependentSubagentSelection,
+  settleIndependentSubagentRun,
   resolveAdditionalDirectories,
   resolvePermissionMode,
   resolvePromptClient,
@@ -23,7 +25,7 @@ import {
 import { buildHistoryResult } from '../../src/alma/history.mjs';
 import * as historyModule from '../../src/alma/history.mjs';
 import { createAlmaSession } from '../../src/alma/session.mjs';
-import { createSubagentTaskRegistry, projectIndependentTaskUpdate, taskSubagentSupport } from '../../src/alma/subagents.mjs';
+import { createSubagentTaskRegistry, independentTaskText, taskSubagentSupport } from '../../src/alma/subagents.mjs';
 import { distillTitle, shouldForwardTitleUpdate, stripHostWrappers } from '../../src/alma/titles.mjs';
 import * as commandsModule from '../../src/alma/commands.mjs';
 import {
@@ -884,20 +886,38 @@ test('independent subagent selection is explicit and its child session is tool-f
   );
 });
 
-test('independent task runs have unique bound ids, one terminal snapshot and per-session cancellation', () => {
+test('independent task runs have unique bound ids, one terminal snapshot and per-session cancellation', async () => {
   assert.deepEqual(taskSubagentSupport(), { stream: [], progress: false, outputRead: 'none', cancel: true });
-  const clean = projectIndependentTaskUpdate({
+  const childUpdate = {
     sessionUpdate: 'agent_message_chunk',
     content: { type: 'text', text: '可见回答' },
     messageId: 'secret-message',
     _meta: { lody: { turnId: 'secret-turn' } },
-  });
-  assert.deepEqual(clean, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '可见回答' } });
-  assert.equal(projectIndependentTaskUpdate({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: '想' }, messageId: 'm' }), null);
-  assert.equal(projectIndependentTaskUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '' } }), null);
-  assert.equal(projectIndependentTaskUpdate({ sessionUpdate: 'tool_call', toolCallId: 't' }), null);
-  assert.equal(projectIndependentTaskUpdate({ sessionUpdate: 'session_info_update', title: 'x' }), null);
-  assert.equal(projectIndependentTaskUpdate(null), null);
+  };
+  const text = independentTaskText(childUpdate);
+  assert.equal(typeof text, 'string');
+  assert.equal(text, '可见回答');
+  const forwarded = agentTextUpdate(text);
+  assert.deepEqual(forwarded, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '可见回答' } });
+  assert.equal(typeof forwarded.content.text, 'string');
+  const received = [];
+  const emit = async (line) => {
+    received.push(agentTextUpdate(line));
+  };
+  const emitFromUpdate = async (update) => {
+    const next = independentTaskText(update);
+    if (next === null) return;
+    await emit(next);
+  };
+  await emitFromUpdate(childUpdate);
+  assert.deepEqual(received, [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '可见回答' } }]);
+  assert.equal(typeof received[0].content.text, 'string');
+  assert.throws(() => agentTextUpdate(forwarded), (err) => err.code === 'ALMA_INVALID_PARAMS');
+  assert.equal(independentTaskText({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: '想' }, messageId: 'm' }), null);
+  assert.equal(independentTaskText({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '' } }), null);
+  assert.equal(independentTaskText({ sessionUpdate: 'tool_call', toolCallId: 't' }), null);
+  assert.equal(independentTaskText({ sessionUpdate: 'session_info_update', title: 'x' }), null);
+  assert.equal(independentTaskText(null), null);
 
   let ids = 0;
   const now = () => 1700000000000;
@@ -990,4 +1010,35 @@ test('an expected workspace is validated before the child session can create a t
   );
   const session = createAlmaSession({ sessionId: 'x', cwd: REPO_ROOT, baseUrl: ENDPOINT, expectedWorkspaceId: 'ws-1' });
   await session.close();
+});
+
+
+test('a failing visible send still settles the task registry and clears the active run', async () => {
+  const now = () => 1700000000000;
+  let ids = 0;
+  const registry = createSubagentTaskRegistry({ sessionId: 'session-send', now, makeId: () => 'send-' + ++ids });
+  const run = registry.start({ modelId: 'prov-1:model-a', reasoningEffort: 'high' });
+  let announced = 0;
+  const event = await settleIndependentSubagentRun({
+    registry,
+    runId: run.runId,
+    state: 'failed',
+    reasonCode: 'error',
+    onFailure: async () => {
+      throw new Error('send failed');
+    },
+    announce: async () => {
+      announced += 1;
+      throw new Error('announce failed');
+    },
+  });
+  assert.equal(event.snapshot.state, 'failed');
+  assert.deepEqual(event.snapshot.reason, { code: 'error' });
+  assert.equal(announced, 1);
+  assert.equal(registry.active(), null);
+  assert.equal(registry.settle(run.runId, 'completed'), null);
+  const successor = registry.start({ modelId: 'prov-1:model-a', reasoningEffort: null });
+  assert.equal(successor.runId, 'task-send-2');
+  assert.equal(registry.active(), successor);
+  await registry.settle(successor.runId, 'completed');
 });

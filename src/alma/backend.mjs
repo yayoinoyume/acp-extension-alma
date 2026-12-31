@@ -12,7 +12,7 @@ import {
 import { createAlmaSession } from './session.mjs';
 import { orderActiveMessages as getActiveMessages, buildHistoryReplay as buildReplay, buildHistoryResult, buildHistoryResponse } from './history.mjs';
 import { distillTitle, shouldForwardTitleUpdate } from './titles.mjs';
-import { createSubagentTaskRegistry, projectIndependentTaskUpdate } from './subagents.mjs';
+import { createSubagentTaskRegistry, independentTaskText } from './subagents.mjs';
 import {
   AVAILABLE_COMMANDS,
   planLocalCommand,
@@ -758,6 +758,31 @@ async function verifyOwnership({ record, cwd, endpoint, baseUrl, timeouts, signa
   return { workspace, thread, messages };
 }
 
+export function agentTextUpdate(text) {
+  if (typeof text !== 'string') throw almaError('Agent text update requires a string', 'ALMA_INVALID_PARAMS');
+  return { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } };
+}
+
+export async function settleIndependentSubagentRun(input) {
+  const args = isPlainObject(input) ? input : {};
+  const registry = args.registry;
+  let settled = null;
+  try {
+    if (typeof args.onFailure === 'function') await args.onFailure();
+  } catch {
+  } finally {
+    if (registry && typeof registry.settle === 'function' && typeof args.runId === 'string' && args.runId) {
+      settled = registry.settle(args.runId, args.state, args.reasonCode === undefined ? null : args.reasonCode);
+    }
+    if (settled && typeof args.announce === 'function') {
+      try {
+        await args.announce(settled.event);
+      } catch {}
+    }
+  }
+  return settled ? settled.event : null;
+}
+
 function resolveIndependentSubagent(value) {
   if (value === undefined || value === null) return false;
   if (typeof value !== 'boolean') throw almaError('independentSubagent must be a boolean', 'ALMA_INVALID_PARAMS');
@@ -1144,7 +1169,7 @@ export function createAlmaBackend(options = {}) {
       };
       if (commandSignal) commandSignal.addEventListener('abort', onParentAbort, { once: true });
       let child = null;
-      let answer = '';
+      let visibleText = false;
       let failure = null;
       let stopReason = null;
       try {
@@ -1170,10 +1195,10 @@ export function createAlmaBackend(options = {}) {
             signal: run.abort.signal,
             onUpdate: (update) => {
               if (closed || run.cancelRequested || run.state !== 'running') return;
-              const visible = projectIndependentTaskUpdate(update);
-              if (!visible) return;
-              answer += visible.content.text;
-              return emit(visible);
+              const text = independentTaskText(update);
+              if (text === null) return;
+              visibleText = true;
+              return emit(text);
             },
           });
           stopReason = result && typeof result.stopReason === 'string' ? result.stopReason : 'invalid';
@@ -1183,6 +1208,7 @@ export function createAlmaBackend(options = {}) {
       } finally {
         if (commandSignal) commandSignal.removeEventListener('abort', onParentAbort);
       }
+      let terminalState = 'failed';
       try {
         if (child) {
           try {
@@ -1190,28 +1216,35 @@ export function createAlmaBackend(options = {}) {
           } catch {}
         }
         const cancelled = run.cancelRequested || stopReason === 'cancelled' || closed;
-        let terminalState;
         if (cancelled) terminalState = 'cancelled';
         else if (failure || (stopReason !== 'end_turn' && stopReason !== 'max_tokens' && stopReason !== 'refusal')) terminalState = 'failed';
-        else if (!answer.trim()) terminalState = 'failed';
+        else if (!visibleText) terminalState = 'failed';
         else terminalState = 'completed';
-        if (terminalState === 'failed' && !closed) {
-          await emit(answer.trim() ? '子任务没有完成。' : '子任务没有返回可见回答。');
-        }
-        const settled = taskRegistry.settle(run.runId, terminalState, failure || terminalState === 'failed' ? 'error' : null);
-        if (settled) await announce(settled.event);
-        return { stopReason: terminalState === 'cancelled' ? 'cancelled' : 'end_turn' };
       } finally {
-        if (activeIndependentTask === activeTask) activeIndependentTask = null;
-        resolveTaskDone();
+        try {
+          await settleIndependentSubagentRun({
+            registry: taskRegistry,
+            runId: run.runId,
+            state: terminalState,
+            reasonCode: failure || terminalState === 'failed' ? 'error' : null,
+            onFailure: terminalState === 'failed' && !closed
+              ? () => emit(visibleText ? '子任务没有完成。' : '子任务没有返回可见回答。')
+              : null,
+            announce: (event) => announce(event),
+          });
+        } finally {
+          if (activeIndependentTask === activeTask) activeIndependentTask = null;
+          resolveTaskDone();
+        }
       }
+      return { stopReason: terminalState === 'cancelled' ? 'cancelled' : 'end_turn' };
     }
 
     async function runLocalCommand(command, promptOptions) {
       const commandSignal = promptOptions.signal;
       const emit = async (line) => {
         if (typeof promptOptions.onUpdate !== 'function') return;
-        await promptOptions.onUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: line } });
+        await promptOptions.onUpdate(agentTextUpdate(line));
       };
       if (command.name === 'subagent' && !independentSubagent) {
         throw almaError('Subagent tasks are not enabled on this backend entry', 'ALMA_UNSUPPORTED');
