@@ -4,6 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { planLodyDelegatedCommand } from "../../src/acp/index.mjs";
 import { createAlmaBackend } from "../../src/alma/backend.mjs";
+import { planLocalCommand } from "../../src/alma/commands.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const ALMA = { host: "127.0.0.1", port: 23001 };
@@ -266,13 +267,48 @@ test("empty-thread status and goal views answer in Chinese while writes, aborts 
   }
 });
 
+const SUBAGENT_ACCEPTED = "/subagents";
+const SUBAGENT_REFUSED = [
+  "/subagents 1",
+  "/subagents 附加说明\n第二行",
+  "/subagents/now",
+  "/subagents\n",
+  "/subagents\r\n",
+  "/subagents\t",
+  "/subagents\u2028",
+  "/subagents\u2029",
+  "\r\n/subagents",
+  "\n/subagents",
+  "\t/subagents",
+  "\u2028/subagents",
+];
+
+function requireSubagentPlan(text, action) {
+  const planned = planLocalCommand({ text });
+  assert.notEqual(planned, null, "refusing to send without a planned command: " + JSON.stringify(text));
+  assert.equal(planned.name, "subagents", JSON.stringify(text));
+  assert.equal(planned.action, action, JSON.stringify(text));
+  return planned;
+}
+
 test("empty-thread subagent snapshots answer in Chinese and never reach the model", async () => {
+  for (const [text, action] of [[SUBAGENT_ACCEPTED, "count"], ...SUBAGENT_REFUSED.map((item) => [item, "invalid"])]) {
+    const planned = requireSubagentPlan(text, action);
+    assert.deepEqual(planned, action === "count" ? { name: "subagents", action: "count" } : { name: "subagents", action: "invalid", reason: "subagents-not-exact" });
+  }
+  assert.throws(
+    () => requireSubagentPlan("/subagentsx", "count"),
+    /refusing to send without a planned command/
+  );
+  assert.throws(() => requireSubagentPlan(SUBAGENT_ACCEPTED, "invalid"), (err) => err && err.code === "ERR_ASSERTION");
+
   const backend = createAlmaBackend({ ...ALMA });
   const session = await backend.openSession({ action: "new", sessionId: "lody-subagents-" + process.pid + "-" + Date.now(), cwd: root });
-  const ask = async (args) => {
+  const ask = async (text, action) => {
+    requireSubagentPlan(text, action);
     const updates = [];
     const result = await session.prompt({
-      ...args,
+      text,
       onUpdate: (update) => {
         updates.push(update);
       },
@@ -280,7 +316,7 @@ test("empty-thread subagent snapshots answer in Chinese and never reach the mode
     return { result, updates };
   };
   try {
-    const exact = await ask({ text: "/subagents" });
+    const exact = await ask(SUBAGENT_ACCEPTED, "count");
     assert.deepEqual(exact.result, { stopReason: "end_turn" });
     assert.equal(exact.updates.length, 1);
     assert.equal(exact.updates[0].sessionUpdate, "agent_message_chunk");
@@ -288,8 +324,8 @@ test("empty-thread subagent snapshots answer in Chinese and never reach the mode
     assert.match(exact.updates[0].content.text, /普通消息/);
     assert.doesNotMatch(exact.updates[0].content.text, /已连接|子任务消息快照 ·|调用成功/);
 
-    for (const text of ["/subagents 1", "/subagents\n第二行", "/subagents/now", "/subagents\n", "/subagents\t", "\r\n/subagents", "\u2028/subagents", "/subagents\u2028"]) {
-      const refused = await ask({ text });
+    for (const text of SUBAGENT_REFUSED) {
+      const refused = await ask(text, "invalid");
       assert.deepEqual(refused.result, { stopReason: "end_turn" }, JSON.stringify(text));
       assert.equal(refused.updates.length, 1, JSON.stringify(text));
       assert.equal(refused.updates[0].sessionUpdate, "agent_message_chunk", JSON.stringify(text));
@@ -299,14 +335,16 @@ test("empty-thread subagent snapshots answer in Chinese and never reach the mode
 
     const controller = new AbortController();
     controller.abort();
-    for (const args of [{ text: "/subagents" }, { text: "/subagents 1" }]) {
-      const err = await errorOf(session.prompt({ ...args, signal: controller.signal }));
-      assert.equal(err && err.code, "ALMA_ABORTED", JSON.stringify(args));
+    for (const [text, action] of [[SUBAGENT_ACCEPTED, "count"], ["/subagents 1", "invalid"]]) {
+      requireSubagentPlan(text, action);
+      const err = await errorOf(session.prompt({ text, signal: controller.signal }));
+      assert.equal(err && err.code, "ALMA_ABORTED", JSON.stringify(text));
     }
   } finally {
     await session.close();
   }
-  const closed = await errorOf(session.prompt({ text: "/subagents" }));
+  requireSubagentPlan(SUBAGENT_ACCEPTED, "count");
+  const closed = await errorOf(session.prompt({ text: SUBAGENT_ACCEPTED }));
   assert.equal(closed && closed.code, "ALMA_SESSION_CLOSED");
 });
 
