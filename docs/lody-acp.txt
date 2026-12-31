@@ -155,9 +155,12 @@ Lody 代发只读命令识别（仅宿主为 Lody）：
 - 匹配发送者文字只用于识别格式，不作为身份或授权凭证。只读白名单之外的命令一律
   保持原行为，不借新逻辑执行 /tool、/goal clear|set|resume|pause、/compact 等
   有副作用命令；goalControl、权限、取消与门禁检查的顺序和逻辑不变。
+  /subagents 也不在白名单里：代发头正文是 /subagents（含唯一一份首回合尾注）时保持原文交给模型，
+  代理来源读不到子任务快照；只有人类在会话里直接发出、整段恰好等于 /subagents 的文本才进 BACKEND 命令路由。
 - /title 也不在代发白名单里：代发头正文是 /title、/title 新标题（含唯一一份首回合尾注）时一律保留原文
   交给模型，代理来源改不了标题。只有人类在会话里直接发出、且从第一个字符起就是 /title 的文本才进
-  BACKEND 的命令路由。会话的 availableCommands 现在是内置 /tools、/tool 在前，后端 /status、/goal、/title 追加在后。
+  BACKEND 的命令路由。会话的 availableCommands 现在是内置 /tools、/tool 在前，后端 /status、/goal、/title、/subagents 追加在后；
+  /subagents 无参数，宿主只会看到一条可发现的只读命令。
 - 会话 MCP 列表只由宿主下发的 mcpServers 决定：宿主只下发自己的内置 lody 服务、没有外部服务时，
   /tools 仍照常列出这些内置服务提供的工具；只有清单确实为空时才回 “No tools available in this session.”。
 - Lody 宿主的 /tools 第一行固定是中文连接摘要，只给聚合数字：成功完成 initialize 与工具目录获取的
@@ -217,6 +220,8 @@ Lody 代发只读命令识别（仅宿主为 Lody）：
 ------------------------------
 - compaction 能力未被 Lody 客户端消费，且无控制方法，不宣告。
 - tasks.list、subagents.list/output、worktreeProject、rate_limits/get、MCP 旧式 sse 传输未实现未宣告。
+  本轮的 /subagents 只是本地只读命令，数的是 GET /api/threads/:id/subagents/live 里本线程可观察快照的
+  不同 taskId 个数，不是 _lody/subagents 的 lifecycle/cancel 契约，也不等于启动、停止或读取子任务结果。
 - 已接线待真机确认（不计为实现完成）：Streamable HTTP 的 MCP 链路只做过纯数据解析、
   帧边界与投影断言，没有真机 Lody 内置服务、外部 HTTP 服务或真实审批的端到端证据；
   该真机确认留给独立验收。

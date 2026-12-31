@@ -127,7 +127,8 @@ src/alma/*.mjs、docs/usage.txt 与 docs/lody-*.txt（四份组内说明）。
 - additionalDirectories            上游受限（Alma 线程共享单工作区；不宣告，非空即拒）
 - 目标 set / pause / resume         上游受限（会自带回合或重建目标，明确拒绝）
 - /compact                         上游受限（Alma 自选摘要模型，无法绑定型号，拒绝）
-- 子任务发起与读取                 未实现（原生 Task 停用；不宣告 subagents）
+- /subagents 子任务快照计数        已接线待真机确认（本地只读命令，只数本线程可观察快照的不同 taskId；空线程与参数拒绝为真实后端模块级断言，已有线程的非空读数未验）
+- 子任务发起与读取                 未实现（原生 Task 停用；不宣告 subagents 生命周期契约）
 - 音频输入                         未实现（明确拒绝）
 - MCP Streamable HTTP（仅 Lody 下发） 已接线待真机确认（仅纯数据断言；连接计数也是纯数据，无真机 HTTP 证据）
 - MCP 旧式 sse / 服务端反向调用      未实现
@@ -144,6 +145,12 @@ src/alma/*.mjs、docs/usage.txt 与 docs/lody-*.txt（四份组内说明）。
   Lody 是否采信由宿主决定，本适配器不保证宿主已改名。宿主自己的手动标题照旧保留，手动标题锁不变；
   Lody 侧直接改名不会自动写回 Alma，本适配器也不做反向同步，两边标题可能一直不同。
   本功能尚未真机验收：写入后的读回核对、归档标记与工作区拒绝、大小写与空白边界都只有纯数据与空线程模块级断言。
+- /subagents 只统计 Alma 侧可观察的子任务消息快照：GET /api/threads/:id/subagents/live 中
+  本线程不同 context.taskId 的个数。快照非空不代表全部子任务，空数组只说明没有可观察快照；
+  非数组、缺合法 context、threadId 不符或 taskId 不是非空字符串时整批拒绝，不把失败或取消显示成零条。
+  不展示或落盘快照正文、工具参数、标题、进程或任务标识，不遍历全局列表，也不根据用户给的 id 访问数据；
+  不启动、不停止、不取消、不注册生命周期，不启用原生工具，不改 /status、权限与模型。
+  无线程与参数拒绝只用真实 backend.openSession（还没有线程，不发请求）断言；已有线程的非空读数未验。
 - 本候选新增的空线程中文说明、HTTP 实际传输与连接计数、审批放行、/tool 调用流、回放、
   标题、usage 与会话隔离仍只有纯数据或模块级断言；真实宿主验收由独立放行者执行，本包不自行判定通过。
 - 本批只允许型号 my3qodw0si3ojh05xlq:group/auto-deepseek-flash 做测试推理；
@@ -200,6 +207,7 @@ test/acp/lody-commands.test.mjs（Lody 代发只读命令识别、不提权边�
 test/acp/lody-delegated-first-turn.test.mjs（首回合固定尾注：代发与无头发送者两条路径的精确匹配边界）、
 test/acp/lody-mcp-http.test.mjs（HTTP MCP 纯数据读取器、连接汇总与 /tools 列表渲染：不起服务）、
 test/alma/lody-stop-status.test.mjs（/status 输出映射；真实会话显示未验）。
+/subagents 的命令边界、快照计数校验与空线程答复分别见 lody-backend.test.mjs 与 lody-commands.test.mjs。
 
 端口只有一条：适配器、只读诊断与冻结验收命令都用同一个回环端口（默认 23001，--port 可改，
 但接受与诊断必须指向同一端口）。不存在第二个默认端口、遗留端口回退或自动换端口。

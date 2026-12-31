@@ -118,6 +118,9 @@ test("unknown text, extra content, embedded commands and side-effecting commands
     "/goal resume",
     "/goal pause",
     "/compact",
+    "/subagents",
+    "/subagents 1",
+    "/subagents\n不换行",
     "/title",
     "/title 新标题",
     "/title  已有标题",
@@ -261,6 +264,50 @@ test("empty-thread status and goal views answer in Chinese while writes, aborts 
   } finally {
     await session.close();
   }
+});
+
+test("empty-thread subagent snapshots answer in Chinese and never reach the model", async () => {
+  const backend = createAlmaBackend({ ...ALMA });
+  const session = await backend.openSession({ action: "new", sessionId: "lody-subagents-" + process.pid + "-" + Date.now(), cwd: root });
+  const ask = async (args) => {
+    const updates = [];
+    const result = await session.prompt({
+      ...args,
+      onUpdate: (update) => {
+        updates.push(update);
+      },
+    });
+    return { result, updates };
+  };
+  try {
+    const exact = await ask({ text: "/subagents" });
+    assert.deepEqual(exact.result, { stopReason: "end_turn" });
+    assert.equal(exact.updates.length, 1);
+    assert.equal(exact.updates[0].sessionUpdate, "agent_message_chunk");
+    assert.match(exact.updates[0].content.text, /Alma 线程/);
+    assert.match(exact.updates[0].content.text, /普通消息/);
+    assert.doesNotMatch(exact.updates[0].content.text, /已连接|子任务消息快照 ·|调用成功/);
+
+    for (const text of ["/subagents 1", "/subagents\n第二行", "/subagents/now"]) {
+      const refused = await ask({ text });
+      assert.deepEqual(refused.result, { stopReason: "end_turn" }, JSON.stringify(text));
+      assert.equal(refused.updates.length, 1, JSON.stringify(text));
+      assert.equal(refused.updates[0].sessionUpdate, "agent_message_chunk", JSON.stringify(text));
+      assert.match(refused.updates[0].content.text, /无参数指令/, JSON.stringify(text));
+      assert.doesNotMatch(refused.updates[0].content.text, /快照数量|已连接/, JSON.stringify(text));
+    }
+
+    const controller = new AbortController();
+    controller.abort();
+    for (const args of [{ text: "/subagents" }, { text: "/subagents 1" }]) {
+      const err = await errorOf(session.prompt({ ...args, signal: controller.signal }));
+      assert.equal(err && err.code, "ALMA_ABORTED", JSON.stringify(args));
+    }
+  } finally {
+    await session.close();
+  }
+  const closed = await errorOf(session.prompt({ text: "/subagents" }));
+  assert.equal(closed && closed.code, "ALMA_SESSION_CLOSED");
 });
 
 test("agent-delegated senders cannot rename the thread", () => {

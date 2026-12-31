@@ -10,9 +10,12 @@ export const AVAILABLE_COMMANDS = Object.freeze([
     description: 'Show or set the title of the current Alma thread',
     input: Object.freeze({ hint: '[new title]' }),
   }),
+  Object.freeze({ name: 'subagents', description: 'Show how many Alma subagent snapshots are live on this thread' }),
 ]);
 
-const LOCAL_COMMANDS = new Set(['compact', 'status', 'goal', 'title']);
+const LOCAL_COMMANDS = new Set(['compact', 'status', 'goal', 'title', 'subagents']);
+const SUBAGENTS_COMMAND = '/subagents';
+const SUBAGENTS_EXTRA = /^\/subagents($|[^a-z0-9_-])/i;
 const TITLE_MAX_LENGTH = 200;
 const TITLE_ARCHIVE_SUFFIX = /\[alma-acp:[^\]]*\]$/i;
 const TITLE_SHOW = /^\/title *$/i;
@@ -90,6 +93,10 @@ function planTitleCommand(text) {
 export function parseLocalCommand(text) {
   if (typeof text !== 'string') return null;
   const trimmed = text.trim();
+  if (SUBAGENTS_EXTRA.test(trimmed)) {
+    if (trimmed.toLowerCase() === SUBAGENTS_COMMAND) return { name: 'subagents', action: 'count' };
+    return { name: 'subagents', action: 'invalid', reason: 'subagents-not-exact' };
+  }
   const match = /^\/([a-z0-9_-]+)(?:\s+([\s\S]*))?$/i.exec(trimmed);
   if (!match) return null;
   const name = match[1].toLowerCase();
@@ -104,6 +111,12 @@ export function parseLocalCommand(text) {
     return { name, action: 'set', objective: rest };
   }
   return { name, args: rest };
+}
+
+export function formatSubagentCount(count) {
+  if (!Number.isSafeInteger(count) || count < 0) return '子任务快照数量无法读取。';
+  if (count === 0) return '当前未观察到本线程的子任务消息快照：没有可观察快照不代表正在运行的任务数为零。';
+  return '当前观察到本线程 ' + count + ' 个不同子任务的消息快照：只统计可观察的实时快照，不代表正在运行的子任务总数。';
 }
 
 export function formatGoal(goal) {

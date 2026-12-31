@@ -9,6 +9,7 @@ import * as backendModule from '../../src/alma/backend.mjs';
 import {
   createAlmaBackend,
   goalSnapshot,
+  liveSubagentTaskCount,
   resolveAdditionalDirectories,
   resolvePermissionMode,
   resolvePromptClient,
@@ -25,6 +26,7 @@ import {
   buildStatusContext,
   formatGoal,
   formatStatus,
+  formatSubagentCount,
   formatTitleMessage,
   normalizeTitleInput,
   parseLocalCommand,
@@ -133,7 +135,7 @@ test('local command routing keeps unknown slash commands for the model', () => {
   assert.equal(parseLocalCommand('/tool echo {}'), null);
   assert.equal(parseLocalCommand('普通消息'), null);
   assert.equal(parseLocalCommand(undefined), null);
-  assert.deepEqual(AVAILABLE_COMMANDS.map((command) => command.name), ['status', 'goal', 'title']);
+  assert.deepEqual(AVAILABLE_COMMANDS.map((command) => command.name), ['status', 'goal', 'title', 'subagents']);
   for (const command of AVAILABLE_COMMANDS) assert.equal(typeof command.description, 'string');
   const goalCommand = AVAILABLE_COMMANDS.find((command) => command.name === 'goal');
   assert.equal(goalCommand.input.hint, 'show | clear');
@@ -472,6 +474,86 @@ test('declared commands enter through validated content blocks only', () => {
   assert.equal(commandsModule.planLocalCommand({ text: '/unknown-command' }), null);
   assert.equal(commandsModule.planLocalCommand({ text: '普通消息' }), null);
   assert.equal(commandsModule.planLocalCommand({}), null);
+});
+
+test('the subagents command stays exact, parameterless and local-only', () => {
+  assert.deepEqual(parseLocalCommand('/subagents'), { name: 'subagents', action: 'count' });
+  assert.deepEqual(parseLocalCommand('  /subagents  '), { name: 'subagents', action: 'count' });
+  assert.deepEqual(parseLocalCommand('/SUBAGENTS'), { name: 'subagents', action: 'count' });
+  for (const text of ['/subagents 1', '/subagents now', '/subagents\n第二行', '/subagents\r\n第二行', '/subagents/now', '/subagents\t1']) {
+    assert.deepEqual(parseLocalCommand(text), { name: 'subagents', action: 'invalid', reason: 'subagents-not-exact' }, JSON.stringify(text));
+  }
+  for (const text of ['/subagentsx', '/subagents_extra', '看看 /subagents', '普通消息']) {
+    assert.equal(parseLocalCommand(text), null, JSON.stringify(text));
+  }
+  assert.deepEqual(commandsModule.planLocalCommand({ blocks: [{ type: 'text', text: '/subagents' }] }), { name: 'subagents', action: 'count' });
+  assert.equal(commandsModule.planLocalCommand({ blocks: [{ type: 'text', text: '/subagents' }, { type: 'text', text: '1' }] }), null);
+  assert.equal(commandsModule.planLocalCommand({ blocks: [{ type: 'image', mimeType: 'image/png', data: 'AA==' }], text: '/subagents' }), null);
+  assert.deepEqual(commandsModule.planLocalCommand({ blocks: [{ type: 'text', text: '/subagents' }], text: '普通消息' }), { name: 'subagents', action: 'count' });
+  assert.equal(commandsModule.planLocalCommand({ blocks: [{ type: 'text', text: '普通消息' }], text: '/subagents' }), null);
+  const command = AVAILABLE_COMMANDS.find((item) => item.name === 'subagents');
+  assert.ok(command);
+  assert.equal(typeof command.description, 'string');
+  assert.equal(Object.hasOwn(command, 'input'), false);
+  assert.deepEqual(AVAILABLE_COMMANDS.map((item) => item.name), ['status', 'goal', 'title', 'subagents']);
+});
+
+test('live subagent snapshots count distinct task ids or reject the whole list', () => {
+  const threadId = 'thread-1';
+  const entry = (taskId, extra) => ({
+    context: { taskId, threadId, parentMessageId: 'message-1', parentToolCallId: 'tool-1', subagentMessageId: 'submessage-1' },
+    lastSeq: 3,
+    message: { parts: [{ type: 'text', text: 'SECRET-BODY' }] },
+    ...extra,
+  });
+  assert.equal(liveSubagentTaskCount([], threadId), 0);
+  assert.equal(liveSubagentTaskCount([entry('task-a')], threadId), 1);
+  assert.equal(liveSubagentTaskCount([entry('task-a'), entry('task-a')], threadId), 1);
+  assert.equal(liveSubagentTaskCount([entry('task-a'), entry('task-b'), entry('task-a')], threadId), 2);
+  const rejects = (value, tid, label) => {
+    assert.throws(
+      () => liveSubagentTaskCount(value, tid),
+      (err) =>
+        err.code === 'ALMA_BAD_RESPONSE' &&
+        typeof err.message === 'string' &&
+        !err.message.includes('SECRET-BODY') &&
+        !err.message.includes('task-a') &&
+        !err.message.includes('thread-2'),
+      label
+    );
+  };
+  rejects(null, threadId, 'null');
+  rejects({}, threadId, 'object');
+  rejects('[]', threadId, 'string');
+  rejects([null], threadId, 'null entry');
+  rejects([{ lastSeq: 1 }], threadId, 'missing context');
+  rejects([{ context: null }], threadId, 'null context');
+  rejects([entry('task-a', { context: { taskId: 'task-a', threadId: 'thread-2' } })], threadId, 'other thread');
+  rejects([entry('task-a', { context: { taskId: 'task-a' } })], threadId, 'missing thread');
+  rejects([entry('')], threadId, 'empty task');
+  rejects([entry(7)], threadId, 'numeric task');
+  rejects([entry(null)], threadId, 'null task');
+  rejects([entry('task-a'), entry('task-b', { context: { taskId: 'task-b', threadId: 'thread-2' } })], threadId, 'mixed threads');
+  for (const value of ['', null, 7]) {
+    assert.throws(
+      () => liveSubagentTaskCount([], value),
+      (err) => err.code === 'ALMA_INVALID_PARAMS' && !err.message.includes('task-a'),
+      String(value)
+    );
+  }
+});
+
+test('subagent snapshot wording never claims every running task', () => {
+  assert.match(formatSubagentCount(0), /未观察到/);
+  assert.match(formatSubagentCount(0), /快照/);
+  assert.match(formatSubagentCount(1), /1/);
+  assert.match(formatSubagentCount(3), /3 个/);
+  assert.match(formatSubagentCount(3), /快照/);
+  assert.doesNotMatch(formatSubagentCount(3), /全部|所有|运行中的任务共/);
+  assert.doesNotMatch(formatSubagentCount(0), /全部|所有|运行中的任务共/);
+  for (const value of [-1, 1.5, '3', null, undefined]) {
+    assert.equal(formatSubagentCount(value), '子任务快照数量无法读取。', String(value));
+  }
 });
 
 test('goal controls refuse pausing and resuming before any write', () => {

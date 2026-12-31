@@ -16,6 +16,7 @@ import {
   planLocalCommand,
   formatGoal,
   formatStatus,
+  formatSubagentCount,
   goalSnapshot,
   buildStatusContext,
   formatTitleMessage,
@@ -73,6 +74,20 @@ function isPlainObject(value) {
 
 function checkAbort(signal) {
   if (signal && signal.aborted) throw almaError('Alma request cancelled', 'ALMA_ABORTED');
+}
+
+export function liveSubagentTaskCount(live, threadId) {
+  if (!Array.isArray(live)) throw almaError('Alma returned an invalid subagent snapshot list', 'ALMA_BAD_RESPONSE');
+  if (typeof threadId !== 'string' || !threadId) throw almaError('Alma thread id is required for subagent snapshots', 'ALMA_INVALID_PARAMS');
+  const taskIds = new Set();
+  for (const entry of live) {
+    const context = isPlainObject(entry) && isPlainObject(entry.context) ? entry.context : null;
+    if (!context) throw almaError('Alma returned an invalid subagent snapshot', 'ALMA_BAD_RESPONSE');
+    if (context.threadId !== threadId) throw almaError('Alma returned a subagent snapshot for another thread', 'ALMA_BAD_RESPONSE');
+    if (typeof context.taskId !== 'string' || !context.taskId) throw almaError('Alma returned a subagent snapshot without a task id', 'ALMA_BAD_RESPONSE');
+    taskIds.add(context.taskId);
+  }
+  return taskIds.size;
 }
 
 function assertAllowedKeys(value, allowed, label) {
@@ -960,6 +975,19 @@ export function createAlmaBackend(options = {}) {
       return thread;
     }
 
+    async function readLiveSubagentCount(subagentSignal) {
+      const thread = await currentThread(subagentSignal);
+      const live = await requestJson(
+        baseUrl,
+        'GET',
+        '/api/threads/' + encodeURIComponent(thread.id) + '/subagents/live',
+        undefined,
+        { timeoutMs: timeouts.requestMs, signal: subagentSignal }
+      );
+      checkAbort(subagentSignal);
+      return liveSubagentTaskCount(live, thread.id);
+    }
+
     async function readGoalState(goalSignal) {
       const thread = await currentThread(goalSignal);
       const payload = await requestJson(
@@ -1056,6 +1084,20 @@ export function createAlmaBackend(options = {}) {
           await emit('当前尚无目标：还没有 Alma 线程，先发送一条普通消息。');
           return { stopReason: 'end_turn' };
         }
+      }
+      if (command.name === 'subagents') {
+        if (command.action === 'invalid') {
+          await emit('/subagents 只接受单独一条无参数指令：带参数、换行或附加内容时这次不执行，也不会发送给模型。');
+          return { stopReason: 'end_turn' };
+        }
+        const subagentInfo = internalSession.getThreadInfo();
+        const hasSubagentThread = Boolean(subagentInfo) && typeof subagentInfo.threadId === 'string' && subagentInfo.threadId.length > 0;
+        if (!hasSubagentThread) {
+          await emit('当前还没有 Alma 线程，先发送一条普通消息，再查看子任务快照。');
+          return { stopReason: 'end_turn' };
+        }
+        await emit(formatSubagentCount(await readLiveSubagentCount(commandSignal)));
+        return { stopReason: 'end_turn' };
       }
       if (command.name === 'status') {
         const context = buildStatusContext({ action, permissionMode: state.permissionMode, replay: session.replay });
