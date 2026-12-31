@@ -10,6 +10,7 @@ import {
   createAlmaBackend,
   goalSnapshot,
   liveSubagentTaskCount,
+  sanitizeSubagentReadError,
   resolveAdditionalDirectories,
   resolvePermissionMode,
   resolvePromptClient,
@@ -480,10 +481,35 @@ test('the subagents command stays exact, parameterless and local-only', () => {
   assert.deepEqual(parseLocalCommand('/subagents'), { name: 'subagents', action: 'count' });
   assert.deepEqual(parseLocalCommand('  /subagents  '), { name: 'subagents', action: 'count' });
   assert.deepEqual(parseLocalCommand('/SUBAGENTS'), { name: 'subagents', action: 'count' });
-  for (const text of ['/subagents 1', '/subagents now', '/subagents\n第二行', '/subagents\r\n第二行', '/subagents/now', '/subagents\t1']) {
+  assert.deepEqual(parseLocalCommand('   /subagents   '), { name: 'subagents', action: 'count' });
+  const invalid = [
+    '/subagents 1',
+    '/subagents now',
+    '/subagents\n第二行',
+    '/subagents\r\n第二行',
+    '/subagents/now',
+    '/subagents\t1',
+    '/subagents\n',
+    '/subagents\r\n',
+    '/subagents\t',
+    '/subagents\u2028',
+    '/subagents\u2029',
+    '/subagents\u00a0',
+    '/subagents\ufeff',
+    '\n/subagents',
+    '\r\n/subagents',
+    '\t/subagents',
+    '\u2028/subagents',
+    '\u2029/subagents',
+    '\u00a0/subagents',
+    '\u3000/subagents',
+    ' \t/subagents',
+    '/subagents 附加说明\n第二行',
+  ];
+  for (const text of invalid) {
     assert.deepEqual(parseLocalCommand(text), { name: 'subagents', action: 'invalid', reason: 'subagents-not-exact' }, JSON.stringify(text));
   }
-  for (const text of ['/subagentsx', '/subagents_extra', '看看 /subagents', '普通消息']) {
+  for (const text of ['/subagentsx', '/subagents_extra', '看看 /subagents', '普通消息', 'hello\n/subagents', '前文 /subagents']) {
     assert.equal(parseLocalCommand(text), null, JSON.stringify(text));
   }
   assert.deepEqual(commandsModule.planLocalCommand({ blocks: [{ type: 'text', text: '/subagents' }] }), { name: 'subagents', action: 'count' });
@@ -531,6 +557,9 @@ test('live subagent snapshots count distinct task ids or reject the whole list',
   rejects([entry('task-a', { context: { taskId: 'task-a', threadId: 'thread-2' } })], threadId, 'other thread');
   rejects([entry('task-a', { context: { taskId: 'task-a' } })], threadId, 'missing thread');
   rejects([entry('')], threadId, 'empty task');
+  rejects([entry('   ')], threadId, 'blank task');
+  rejects([entry('\t\n')], threadId, 'tab-newline task');
+  rejects([entry(' \u00a0 ')], threadId, 'unicode blank task');
   rejects([entry(7)], threadId, 'numeric task');
   rejects([entry(null)], threadId, 'null task');
   rejects([entry('task-a'), entry('task-b', { context: { taskId: 'task-b', threadId: 'thread-2' } })], threadId, 'mixed threads');
@@ -540,6 +569,28 @@ test('live subagent snapshots count distinct task ids or reject the whole list',
       (err) => err.code === 'ALMA_INVALID_PARAMS' && !err.message.includes('task-a'),
       String(value)
     );
+  }
+});
+
+test('subagent read failures drop raw messages, addresses and thread ids', () => {
+  const raw = new Error('Alma request failed at http://127.0.0.1:23001/api/threads/thread-1/subagents/live: 500 {\"error\":\"boom-secret\"}');
+  raw.code = 'ALMA_THREAD';
+  const clean = sanitizeSubagentReadError(raw);
+  assert.equal(clean.code, 'ALMA_THREAD');
+  assert.equal(typeof clean.message, 'string');
+  for (const leak of ['127.0.0.1', '23001', 'thread-1', '/api/threads', 'boom-secret', 'livelihood']) {
+    assert.equal(clean.message.includes(leak), false, leak);
+  }
+  const aborted = new Error('Alma request cancelled');
+  aborted.code = 'ALMA_ABORTED';
+  assert.equal(sanitizeSubagentReadError(aborted), aborted);
+  const notString = new Error('x');
+  notString.code = 42;
+  assert.equal(sanitizeSubagentReadError(notString).code, 'ALMA_BAD_RESPONSE');
+  for (const value of [null, undefined, {}, 'x', 7, new Error('Alma request failed at http://127.0.0.1:23001')]) {
+    const fallback = sanitizeSubagentReadError(value);
+    assert.equal(fallback.code, 'ALMA_BAD_RESPONSE', String(value));
+    assert.equal(fallback.message, 'Alma subagent snapshot read failed', String(value));
   }
 });
 

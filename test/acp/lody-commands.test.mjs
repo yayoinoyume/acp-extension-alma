@@ -288,7 +288,7 @@ test("empty-thread subagent snapshots answer in Chinese and never reach the mode
     assert.match(exact.updates[0].content.text, /普通消息/);
     assert.doesNotMatch(exact.updates[0].content.text, /已连接|子任务消息快照 ·|调用成功/);
 
-    for (const text of ["/subagents 1", "/subagents\n第二行", "/subagents/now"]) {
+    for (const text of ["/subagents 1", "/subagents\n第二行", "/subagents/now", "/subagents\n", "/subagents\t", "\r\n/subagents", "\u2028/subagents", "/subagents\u2028"]) {
       const refused = await ask({ text });
       assert.deepEqual(refused.result, { stopReason: "end_turn" }, JSON.stringify(text));
       assert.equal(refused.updates.length, 1, JSON.stringify(text));

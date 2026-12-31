@@ -76,6 +76,12 @@ function checkAbort(signal) {
   if (signal && signal.aborted) throw almaError('Alma request cancelled', 'ALMA_ABORTED');
 }
 
+export function sanitizeSubagentReadError(err) {
+  if (isPlainObject(err) && err.code === 'ALMA_ABORTED') return err;
+  const code = isPlainObject(err) && typeof err.code === 'string' && err.code ? err.code : 'ALMA_BAD_RESPONSE';
+  return almaError('Alma subagent snapshot read failed', code);
+}
+
 export function liveSubagentTaskCount(live, threadId) {
   if (!Array.isArray(live)) throw almaError('Alma returned an invalid subagent snapshot list', 'ALMA_BAD_RESPONSE');
   if (typeof threadId !== 'string' || !threadId) throw almaError('Alma thread id is required for subagent snapshots', 'ALMA_INVALID_PARAMS');
@@ -84,7 +90,7 @@ export function liveSubagentTaskCount(live, threadId) {
     const context = isPlainObject(entry) && isPlainObject(entry.context) ? entry.context : null;
     if (!context) throw almaError('Alma returned an invalid subagent snapshot', 'ALMA_BAD_RESPONSE');
     if (context.threadId !== threadId) throw almaError('Alma returned a subagent snapshot for another thread', 'ALMA_BAD_RESPONSE');
-    if (typeof context.taskId !== 'string' || !context.taskId) throw almaError('Alma returned a subagent snapshot without a task id', 'ALMA_BAD_RESPONSE');
+    if (typeof context.taskId !== 'string' || !context.taskId.trim()) throw almaError('Alma returned a subagent snapshot without a task id', 'ALMA_BAD_RESPONSE');
     taskIds.add(context.taskId);
   }
   return taskIds.size;
@@ -976,16 +982,20 @@ export function createAlmaBackend(options = {}) {
     }
 
     async function readLiveSubagentCount(subagentSignal) {
-      const thread = await currentThread(subagentSignal);
-      const live = await requestJson(
-        baseUrl,
-        'GET',
-        '/api/threads/' + encodeURIComponent(thread.id) + '/subagents/live',
-        undefined,
-        { timeoutMs: timeouts.requestMs, signal: subagentSignal }
-      );
-      checkAbort(subagentSignal);
-      return liveSubagentTaskCount(live, thread.id);
+      try {
+        const thread = await currentThread(subagentSignal);
+        const live = await requestJson(
+          baseUrl,
+          'GET',
+          '/api/threads/' + encodeURIComponent(thread.id) + '/subagents/live',
+          undefined,
+          { timeoutMs: timeouts.requestMs, signal: subagentSignal }
+        );
+        checkAbort(subagentSignal);
+        return liveSubagentTaskCount(live, thread.id);
+      } catch (err) {
+        throw sanitizeSubagentReadError(err);
+      }
     }
 
     async function readGoalState(goalSignal) {

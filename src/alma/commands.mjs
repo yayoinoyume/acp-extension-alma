@@ -14,8 +14,9 @@ export const AVAILABLE_COMMANDS = Object.freeze([
 ]);
 
 const LOCAL_COMMANDS = new Set(['compact', 'status', 'goal', 'title', 'subagents']);
-const SUBAGENTS_COMMAND = '/subagents';
-const SUBAGENTS_EXTRA = /^\/subagents($|[^a-z0-9_-])/i;
+const SUBAGENTS_BARE = /^ *\/subagents *$/i;
+const SUBAGENTS_HEAD = /^ *\/subagents($|[^a-z0-9_-])/i;
+const SUBAGENTS_HEAD_TRIMMED = /^\/subagents($|[^a-z0-9_-])/i;
 const TITLE_MAX_LENGTH = 200;
 const TITLE_ARCHIVE_SUFFIX = /\[alma-acp:[^\]]*\]$/i;
 const TITLE_SHOW = /^\/title *$/i;
@@ -93,8 +94,8 @@ function planTitleCommand(text) {
 export function parseLocalCommand(text) {
   if (typeof text !== 'string') return null;
   const trimmed = text.trim();
-  if (SUBAGENTS_EXTRA.test(trimmed)) {
-    if (trimmed.toLowerCase() === SUBAGENTS_COMMAND) return { name: 'subagents', action: 'count' };
+  if (SUBAGENTS_BARE.test(text)) return { name: 'subagents', action: 'count' };
+  if (SUBAGENTS_HEAD.test(text) || SUBAGENTS_HEAD_TRIMMED.test(trimmed)) {
     return { name: 'subagents', action: 'invalid', reason: 'subagents-not-exact' };
   }
   const match = /^\/([a-z0-9_-]+)(?:\s+([\s\S]*))?$/i.exec(trimmed);
