@@ -153,10 +153,12 @@ src/alma/*.mjs、docs/usage.txt 与 docs/lody-*.txt（四份组内说明）。
   不重复正文，空白 chunk 不计有效回答但原文照转，空结果不算成功；主线程历史、映射、标题与目标都不含子答复
   也不被覆盖，子任务不写父状态文件。
   仅 /subagent 创建的全新子线程启用严格隔离：建线程请求只用固定中性标题，不用任务正文作临时标题，
-  不把正文或任何父信息放进建线程请求；建线程响应先核对子 id 非空且不等于父 id、同工作区、model 等于显式型号，
-  任一不符在建线程后、任何 PUT 前停下（返回父 id 也绝不 PUT）。随后仅对该新建子线程
-  PUT /api/threads/:id 设置 isIncognito:true、metadata.isolated:true、skillIds:[]，再用正式 GET /api/threads/:id
-  回读核实同一子 id、同工作区、同型号、两个隔离布尔严格为 true、skillIds 为空数组、messages 为空、isGenerating 为 false；
+  不把正文或任何父信息放进建线程请求；建线程响应先核对子 id 为非空非空白字符串、不等于父 id 且不是 URL 点段
+  （. 或 ..）、同工作区、model 等于显式型号，创建响应若显式 busy/生成中或已有消息也拒绝；
+  任一不符在建线程后、任何 PUT 前停下（返回父 id 也绝不 PUT）。随后仅对该新建子线程（用本次候选 id，
+  未确认前不保存 threadId）PUT /api/threads/:id 设置 isIncognito:true、metadata.isolated:true、skillIds:[]，
+  再用正式 GET /api/threads/:id 回读核实同一子 id、同工作区、同型号、两个隔离布尔严格为 true、
+  skillIds 为空数组、messages 为空、isGenerating 为 false，确认成功后才保存 threadId；
   否则绝不发送任务。网络错误、闭合、取消、上游不支持、归属缺失或设定未保留都安全停止，错误文案不回显 id、URL、
   请求或正文；不降级成普通 prompt、不重试、不清理或删除 Alma 线程，也不写其他线程或全局项。
   主线程的技能、记忆与删除语义不变；仅新子线程用隐身模式，可能不可搜索、手动删除不入回收站，消息仍可在本机保存；

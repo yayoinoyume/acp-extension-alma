@@ -40,27 +40,35 @@ export function isolatedThreadUpdate() {
   return { isIncognito: true, metadata: { isolated: true }, skillIds: [] };
 }
 
-export function threadCreationTitle(isolated, pendingTitle, text) {
-  if (isolated) return ISOLATED_THREAD_TITLE;
-  return pendingTitle || makeTitle(text || '');
+export function isolatedThreadCreationBody(workspaceId, selection) {
+  return { title: ISOLATED_THREAD_TITLE, workspaceId, ...turnSelectionFields(selection) };
+}
+
+function validThreadId(value) {
+  return typeof value === 'string' && value.trim().length > 0 && value !== '.' && value !== '..';
 }
 
 export function childThreadMatchesOwnership(thread, expected) {
   if (!thread || typeof thread !== 'object' || Array.isArray(thread)) return false;
   if (!expected || typeof expected !== 'object' || Array.isArray(expected)) return false;
-  if (typeof expected.parentThreadId !== 'string' || !expected.parentThreadId) return false;
+  if (!validThreadId(expected.parentThreadId)) return false;
   if (typeof expected.workspaceId !== 'string' || !expected.workspaceId) return false;
   if (typeof expected.model !== 'string' || !expected.model) return false;
-  if (typeof thread.id !== 'string' || !thread.id) return false;
+  if (!validThreadId(thread.id)) return false;
   if (thread.id === expected.parentThreadId) return false;
   if (thread.workspaceId !== expected.workspaceId) return false;
   if (thread.model !== expected.model) return false;
+  if (thread.isGenerating === true || thread.busy === true) return false;
+  if (thread.activity && typeof thread.activity === 'object' && thread.activity.generating === true) return false;
+  if (Object.prototype.hasOwnProperty.call(thread, 'messages')) {
+    if (!Array.isArray(thread.messages) || thread.messages.length !== 0) return false;
+  }
   return true;
 }
 
 export function isIsolatedChildThread(thread, expected) {
   if (!expected || typeof expected !== 'object' || Array.isArray(expected)) return false;
-  if (typeof expected.threadId !== 'string' || !expected.threadId) return false;
+  if (!validThreadId(expected.threadId)) return false;
   if (!childThreadMatchesOwnership(thread, expected)) return false;
   if (thread.id !== expected.threadId) return false;
   if (thread.isIncognito !== true) return false;
@@ -70,6 +78,10 @@ export function isIsolatedChildThread(thread, expected) {
   if (!Array.isArray(thread.messages) || thread.messages.length !== 0) return false;
   if (thread.isGenerating !== false) return false;
   return true;
+}
+
+export function verifiedIsolatedChildThreadId(thread, expected) {
+  return isIsolatedChildThread(thread, expected) ? thread.id : null;
 }
 
 export function filterNativeToolFields(raw) {
@@ -1119,14 +1131,16 @@ export function createAlmaSession(options = {}) {
       }
     }
     if (!threadId) {
-      const desiredTitle = threadCreationTitle(isolated, pendingTitle, turn.titleText);
+      const creationBody = isolated
+        ? isolatedThreadCreationBody(workspaceId, turn.selection)
+        : { title: pendingTitle || makeTitle(turn.titleText || ''), workspaceId, ...turnSelectionFields(turn.selection) };
       let thread;
       try {
         thread = await requestJson(
           baseUrl,
           'POST',
           '/api/threads',
-          { title: desiredTitle, workspaceId, ...turnSelectionFields(turn.selection) },
+          creationBody,
           { timeoutMs: timeouts.requestMs, signal: turn.abort.signal }
         );
       } catch (err) {
@@ -1135,10 +1149,12 @@ export function createAlmaSession(options = {}) {
         throw err;
       }
       if (turn.cancelRequested) return;
+      let candidateId = null;
       if (isolated) {
         if (!childThreadMatchesOwnership(thread, { parentThreadId: isolatedParentThreadId, workspaceId, model: turn.selection.model })) {
           throw almaError('Alma child thread isolation could not be confirmed', 'ALMA_THREAD_ISOLATION');
         }
+        candidateId = thread.id;
       } else {
         if (!thread || typeof thread.id !== 'string' || !thread.id) {
           throw almaError('Alma did not return a thread id', 'ALMA_THREAD');
@@ -1147,19 +1163,19 @@ export function createAlmaSession(options = {}) {
           workspaceId = null;
           throw almaError('Alma created the thread in a different workspace', 'ALMA_WORKSPACE');
         }
-      }
-      threadId = thread.id;
-      if (typeof thread.title === 'string') lastTitle = thread.title;
-      if (!isolated && pendingTitle && pendingTitle !== thread.title) {
-        const updated = await requestJson(
-          baseUrl,
-          'PUT',
-          '/api/threads/' + encodeURIComponent(threadId),
-          { title: pendingTitle },
-          { timeoutMs: timeouts.requestMs, signal: turn.abort.signal }
-        );
-        if (turn.cancelRequested) return;
-        lastTitle = updated && typeof updated.title === 'string' && updated.title ? updated.title : pendingTitle;
+        threadId = thread.id;
+        if (typeof thread.title === 'string') lastTitle = thread.title;
+        if (pendingTitle && pendingTitle !== thread.title) {
+          const updated = await requestJson(
+            baseUrl,
+            'PUT',
+            '/api/threads/' + encodeURIComponent(threadId),
+            { title: pendingTitle },
+            { timeoutMs: timeouts.requestMs, signal: turn.abort.signal }
+          );
+          if (turn.cancelRequested) return;
+          lastTitle = updated && typeof updated.title === 'string' && updated.title ? updated.title : pendingTitle;
+        }
       }
       pendingTitle = null;
       if (isolated) {
@@ -1168,7 +1184,7 @@ export function createAlmaSession(options = {}) {
           await requestJson(
             baseUrl,
             'PUT',
-            '/api/threads/' + encodeURIComponent(threadId),
+            '/api/threads/' + encodeURIComponent(candidateId),
             isolatedThreadUpdate(),
             { timeoutMs: timeouts.requestMs, signal: turn.abort.signal }
           );
@@ -1176,7 +1192,7 @@ export function createAlmaSession(options = {}) {
           detail = await requestJson(
             baseUrl,
             'GET',
-            '/api/threads/' + encodeURIComponent(threadId),
+            '/api/threads/' + encodeURIComponent(candidateId),
             undefined,
             { timeoutMs: timeouts.requestMs, signal: turn.abort.signal }
           );
@@ -1185,14 +1201,17 @@ export function createAlmaSession(options = {}) {
           throw isolationFailure(err);
         }
         if (turn.cancelRequested) return;
-        if (!isIsolatedChildThread(detail, {
+        const verifiedId = verifiedIsolatedChildThreadId(detail, {
           parentThreadId: isolatedParentThreadId,
-          threadId,
+          threadId: candidateId,
           workspaceId,
           model: turn.selection.model,
-        })) {
+        });
+        if (verifiedId === null) {
           throw almaError('Alma child thread isolation could not be confirmed', 'ALMA_THREAD_ISOLATION');
         }
+        threadId = verifiedId;
+        if (typeof thread.title === 'string') lastTitle = thread.title;
       }
     }
     if (!recordEnsured && options.ensureRecord) {

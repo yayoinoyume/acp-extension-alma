@@ -1056,15 +1056,26 @@ test('isolated subagent child ownership, isolation update and readback fail clos
   const creationExpected = { parentThreadId: 'parent-1', workspaceId: 'workspace-1', model: 'prov-1:model-a' };
   const created = { id: 'child-1', workspaceId: 'workspace-1', model: 'prov-1:model-a' };
   assert.equal(sessionModule.childThreadMatchesOwnership(created, creationExpected), true);
+  assert.equal(sessionModule.childThreadMatchesOwnership({ ...created, messages: [] }, creationExpected), true);
+  assert.equal(sessionModule.childThreadMatchesOwnership({ ...created, isGenerating: false }, creationExpected), true);
   for (const bad of [
     { ...created, id: 'parent-1' },
     { ...created, id: '' },
+    { ...created, id: '   ' },
+    { ...created, id: '.' },
+    { ...created, id: '..' },
     { ...created, id: undefined },
     { ...created, workspaceId: 'workspace-2' },
     { ...created, workspaceId: undefined },
     { ...created, model: 'prov-1:model-b' },
     { ...created, model: null },
     { ...created, model: undefined },
+    { ...created, isGenerating: true },
+    { ...created, busy: true },
+    { ...created, activity: { generating: true } },
+    { ...created, messages: [{ id: 'message-1' }] },
+    { ...created, messages: null },
+    { ...created, messages: 'message' },
     null,
     [],
   ]) {
@@ -1099,6 +1110,9 @@ test('isolated subagent child ownership, isolation update and readback fail clos
     [],
     { ...readback, id: 'parent-1' },
     { ...readback, id: 'child-2' },
+    { ...readback, id: '   ' },
+    { ...readback, id: '.' },
+    { ...readback, id: '..' },
     { ...readback, id: undefined },
     { ...readback, workspaceId: 'workspace-2' },
     { ...readback, workspaceId: undefined },
@@ -1128,12 +1142,20 @@ test('isolated subagent child ownership, isolation update and readback fail clos
   for (const badExpected of [
     { ...expected, parentThreadId: '' },
     { ...expected, threadId: '' },
+    { ...expected, threadId: '   ' },
+    { ...expected, threadId: '.' },
+    { ...expected, threadId: '..' },
     { ...expected, workspaceId: '' },
     { ...expected, model: '' },
     null,
   ]) {
     assert.equal(sessionModule.isIsolatedChildThread(readback, badExpected), false);
   }
+  assert.equal(sessionModule.verifiedIsolatedChildThreadId(readback, expected), 'child-1');
+  assert.equal(sessionModule.verifiedIsolatedChildThreadId({ ...readback, isIncognito: false }, expected), null);
+  assert.equal(sessionModule.verifiedIsolatedChildThreadId({ ...readback, messages: [{ id: 'message-1' }] }, expected), null);
+  assert.equal(sessionModule.verifiedIsolatedChildThreadId({ ...readback, id: '.' }, expected), null);
+  assert.equal(sessionModule.verifiedIsolatedChildThreadId({ ...readback, model: 'prov-1:model-b' }, expected), null);
 
   assert.deepEqual(sessionModule.isolatedThreadUpdate(), { isIncognito: true, metadata: { isolated: true }, skillIds: [] });
   const firstUpdate = sessionModule.isolatedThreadUpdate();
@@ -1141,11 +1163,33 @@ test('isolated subagent child ownership, isolation update and readback fail clos
   assert.deepEqual(sessionModule.isolatedThreadUpdate().skillIds, []);
   assert.equal(typeof sessionModule.ISOLATED_THREAD_TITLE, 'string');
   assert.ok(sessionModule.ISOLATED_THREAD_TITLE.trim().length > 0);
-  assert.equal(sessionModule.threadCreationTitle(true, 'pending-title', '机密任务'), sessionModule.ISOLATED_THREAD_TITLE);
-  assert.equal(sessionModule.threadCreationTitle(true, null, '机密任务'), sessionModule.ISOLATED_THREAD_TITLE);
-  assert.equal(sessionModule.threadCreationTitle(true, null, '机密任务').includes('机密任务'), false);
-  assert.equal(sessionModule.threadCreationTitle(false, 'pending-title', '机密任务'), 'pending-title');
-  assert.equal(sessionModule.threadCreationTitle(false, null, '任务文本'), '任务文本');
+  const creationBody = sessionModule.isolatedThreadCreationBody('workspace-1', {
+    model: 'prov-1:model-a',
+    reasoningEffort: 'high',
+  });
+  assert.deepEqual(creationBody, {
+    title: sessionModule.ISOLATED_THREAD_TITLE,
+    workspaceId: 'workspace-1',
+    model: 'prov-1:model-a',
+    reasoningEffort: 'high',
+  });
+  assert.deepEqual(
+    Object.keys(creationBody).sort(),
+    ['model', 'reasoningEffort', 'title', 'workspaceId']
+  );
+  assert.equal(
+    sessionModule.isolatedThreadCreationBody('workspace-1', { model: 'prov-1:model-a', reasoningEffort: null }).title,
+    sessionModule.ISOLATED_THREAD_TITLE
+  );
+  assert.equal(JSON.stringify(creationBody).includes('机密任务'), false);
+  assert.equal(JSON.stringify(creationBody).includes('parent-1'), false);
+  const distinctBody = sessionModule.isolatedThreadCreationBody('workspace-1', {
+    model: 'prov-1:model-a',
+    reasoningEffort: 'low',
+  });
+  assert.equal(distinctBody.title, creationBody.title);
+  distinctBody.title = 'mutated';
+  assert.equal(sessionModule.isolatedThreadCreationBody('workspace-1', { model: 'prov-1:model-a', reasoningEffort: 'low' }).title, sessionModule.ISOLATED_THREAD_TITLE);
 
   assert.throws(
     () =>
