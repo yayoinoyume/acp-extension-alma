@@ -101,22 +101,22 @@ src/alma/*.mjs、docs/usage.txt 与 docs/lody-*.txt（四份组内说明）。
 
 七、能力对齐表（参照 Pi、Codex CLI、Claude Code 这类本地连接器）
 ---------------------------------------------------------------
-状态分五档：已实测（906c568 用指定型号在真实 Lody 会话里跑出的证据，只限该条写明范围）；
-已接线待实测（代码已接通，缺真实宿主验收）；已接线待真机确认（只有纯数据断言，
-缺真实宿主端到端证据）；上游受限（Alma 或 Lody 当前版本不给可控通道，已明确拒绝而非静默放开）；
-未实现（不宣告、不处理）。
+状态分五档：已实测（该条写明轮次、产品版本与范围；未另写轮次的旧条目仍指 906c568 在 R5 用指定型号
+在真实 Lody 会话里跑出的证据，各轮实测不互相扩张）；已接线待实测（代码已接通，缺真实宿主验收）；
+已接线待真机确认（只有纯数据断言，缺真实宿主端到端证据）；上游受限（Alma 或 Lody 当前版本不给可控通道，
+已明确拒绝而非静默放开）；未实现（不宣告、不处理）。
 
 - 多轮对话与正文流式               已实测（906c568，型号 my3qodw0si3ojh05xlq:group/auto-deepseek-flash；推理流式未验）
 - 工具调用流（tool_call/update）    已接线待实测
 - 主动取消与取消后继续下一轮        已实测（906c568，精确取消后继续聊天）
 - 会话隔离（每会话独立端点/工作区） 已接线待实测
-- 权限模式 ask/auto/deny            已实测仅 deny（906c568，手动调用被拒）；ask/auto 与审批放行待实测
-- 手动 /tools 与 /tool              普通与代发 /tools 已实测（906c568，各见 23 个 lody/ 工具）；/tool 允许审批待实测；首行连接数仅纯数据
+- 权限模式 ask/auto/deny            已实测 deny 不执行（906c568 手动调用；R11 内置 HTTP 链路）；R11 ask 超时、取消等待与清除已实测；人工拒绝、ask/auto 审批放行与真实执行中取消未验
+- 手动 /tools 与 /tool              普通与代发 /tools 已实测（906c568，各见 23 个 lody/ 工具）；R6 首行连接摘要 HTTP 1 个/stdio 0 个；R11 内置 HTTP 工具列表已实测；/tool 允许审批待实测
 - 原生工具（Read/Write/Bash 等）     正式 CLI 一律关闭（每轮显式 noTools:true、tools:[]、enabledMCPServerIds:[]）
 - 标题（生成 + 手工锁）             已接线待实测
 - /title 查看与改名（只改 Alma）    已接线待实测（新功能，尚未真机验收）
 - usage / 上下文用量                已接线待实测
-- 历史读取与 load 回放              已接线待实测
+- 历史读取与 load 回放              已实测（限 R6/R7 范围：R6 短对话后 readHistory 与 load 回放同为 2 条；R7 归档恢复同 ACP 后回放 2 条并续聊）
 - /goal 查看与清除                  已有线程 /goal show 已实测（906c568）；空线程中文说明为真实后端 openSession 模块级测试，未验宿主；clear 未实测
 - /status 只读运行状态              已有线程已实测（906c568）；空线程中文说明为真实后端 openSession 模块级测试，未验宿主；追加的打开方式/权限模式/回放条数未实测
 - 插话 steer（同一活动轮）          库层机制（正式 CLI 不宣告；迟到插话留不在同一回合）
@@ -127,11 +127,11 @@ src/alma/*.mjs、docs/usage.txt 与 docs/lody-*.txt（四份组内说明）。
 - additionalDirectories            上游受限（Alma 线程共享单工作区；不宣告，非空即拒）
 - 目标 set / pause / resume         上游受限（会自带回合或重建目标，明确拒绝）
 - /compact                         上游受限（Alma 自选摘要模型，无法绑定型号，拒绝）
-- /subagents 子任务快照计数        已接线待真机确认（本地只读命令，只数本线程可观察快照的不同 taskId；空线程与参数拒绝为真实后端模块级断言，已有线程的非空读数未验）
-- /subagent 独立单轮子任务         已接线待真机确认（仅 CLI 入口宣告 subagents lifecycle/cancel；每命令新建独立 Alma 线程、只传任务文本、强制无工具 noTools:true tools:[] enabledMCPServerIds:[]；新子线程固定中性标题、建后核对归属并 PUT isIncognito:true metadata.isolated:true skillIds:[] 再 GET 回读，失败安全停止；主线程历史不含子答复；R9 真机已核实启动、独立回答与主线程分开、运行中取消后可继续，首次可见文本后取消未核实，R10 实机待验）
+- /subagents 子任务快照计数        已实测限 R8 范围（R8 真机已核实已有线程空快照与带参数拒绝）；本地只读命令，只数本线程可观察快照的不同 taskId；无线程提示仍为真实后端模块级断言，已有线程的非空读数未验
+- /subagent 独立单轮子任务         已实测限 R9/R10 范围（仅 CLI 入口宣告 subagents lifecycle/cancel；每命令新建独立 Alma 线程、只传任务文本、强制无工具 noTools:true tools:[] enabledMCPServerIds:[]；新子线程固定中性标题、建后核对归属并 PUT isIncognito:true metadata.isolated:true skillIds:[] 再 GET 回读，失败安全停止；主线程历史不含子答复；R9 真机已核实启动、独立回答与主线程分开、运行中取消后可继续；R10 真机已核实隐身隔离读回、首段正文后停止并续聊成功，一次观测 Lody 2535 字/Alma 2551 字、前缀一致，不承诺两端逐字同步或无留存；其他范围未验）
 - 子任务读取/steer/原生 Task       未实现（原生 Task 停用；不开放 steer；子任务结果只以当前聊天可见回答显示，不读取其他线程历史）
 - 音频输入                         未实现（明确拒绝）
-- MCP Streamable HTTP（仅 Lody 下发） 已接线待真机确认（仅纯数据断言；连接计数也是纯数据，无真机 HTTP 证据）
+- MCP Streamable HTTP（仅 Lody 下发） 已实测限 R11 范围（R11 真机已核实内置 HTTP 工具列表、deny 不执行、ask 超时、取消等待与清除）；人工拒绝、真实执行中取消、带会话头的外部 HTTP 未验；取消通知远端效果仅纯数据
 - MCP 旧式 sse / 服务端反向调用      未实现
 - 原生（真正隐藏）归档             未实现（只有标题标记归档）
 
@@ -142,6 +142,11 @@ src/alma/*.mjs、docs/usage.txt 与 docs/lody-*.txt（四份组内说明）。
 - R6 用指定型号 my3qodw0si3ojh05xlq:group/auto-deepseek-flash 的真实验收确认了：/tools 摘要为 HTTP 1 个、
   stdio 0 个并列出 23 个内置工具，deny 生效；空线程的 /status 与 /goal show 只给中文说明；
   短对话后查询不新增消息；真实后端 readHistory 与 load 回放是同两条。宿主重开后的表现没有验证。
+- 历史轮次的真实证据各限自身产品/宿主版本与范围，不扩张到未列出的行为：
+  R7 归档恢复同 ACP 后回放 2 条并续聊；R8 /subagents 空快照与带参数拒绝；
+  R10 独立子任务隐身隔离读回、首段正文后停止并续聊成功（同一次观测 Lody 2535 字、Alma 2551 字，
+  前缀一致，不承诺两端逐字同步或无留存）；R11 内置 HTTP 工具列表、deny 不执行、
+  ask 超时、取消等待与清除已实测，人工拒绝、真实执行中取消、有会话头的外部 HTTP 仍未验。
 - /title 只改当前 Alma 线程：成功后经现有 session_info_update 通道显式上报 _meta.lody.titleSource=explicit，
   Lody 是否采信由宿主决定，本适配器不保证宿主已改名。宿主自己的手动标题照旧保留，手动标题锁不变；
   Lody 侧直接改名不会自动写回 Alma，本适配器也不做反向同步，两边标题可能一直不同。
@@ -170,7 +175,8 @@ src/alma/*.mjs、docs/usage.txt 与 docs/lody-*.txt（四份组内说明）。
   _lody/subagents/cancel），绝不把任意 taskId 传到全局 stop；任务进入任一终态后 registry 立即释放，只保留当前
   唯一任务，旧/未知 taskId 取消与 settle 无效果；任务期间错误与取消都会释放。取消/失败/完成各只发唯一终态快照，
   取消只代表本适配器中止自己的子任务回合，不证明 Alma 服务端已停止；主会话结束后可续聊。
-  R9 真机已核实启动、独立回答与主线程分开、运行中取消后可继续；首次可见文本后取消尚未核实，R10 改动实机待验。
+  R9 真机已核实启动、独立回答与主线程分开、运行中取消后可继续；R10 真机已核实隐身隔离读回、
+  首段正文后停止并续聊成功（同一次观测 Lody 2535 字、Alma 2551 字，前缀一致；不承诺两端逐字同步或无留存）。
 - /subagents 只统计 Alma 侧可观察的子任务消息快照：GET /api/threads/:id/subagents/live 中
   本线程不同 context.taskId 的个数。快照非空不代表全部子任务，空数组只说明没有可观察快照；
   非数组、缺合法 context、threadId 不符或 taskId 不是非空字符串时整批拒绝，不把失败或取消显示成零条。
@@ -180,9 +186,14 @@ src/alma/*.mjs、docs/usage.txt 与 docs/lody-*.txt（四份组内说明）。
   NBSP、BOM、全角空格）以及带参数、斜杠或附加内容一律本地拒绝，不访问、不送模型。
   归属检查与读取中的请求异常统一脱敏：不返回原始消息、地址或线程/任务 id，错误码保留；
   取消仍是取消，失败与取消绝不显示成零条。
-  无线程与参数拒绝只用真实 backend.openSession（还没有线程，不发请求）断言；已有线程的非空读数未验。
-- 本候选新增的空线程中文说明、HTTP 实际传输与连接计数、审批放行、/tool 调用流、回放、
-  标题、usage、会话隔离与 R10 子线程隔离仍只有纯数据或模块级断言；真实宿主验收由独立放行者执行，本包不自行判定通过。
+  R8 真机已核实已有线程空快照与带参数拒绝；无线程提示只用真实 backend.openSession（还没有线程，不发请求）断言；已有线程的非空读数未验。
+- 仍只有纯数据或模块级断言、尚无真实宿主验收的范围：空线程中文说明、审批放行、/tool 调用流、
+  标题、usage、会话隔离的其余部分与带会话头的外部 HTTP 服务等；R7/R8/R10/R11 已实测项只限各自记录范围，
+  真实宿主验收由独立放行者执行，本包不自行判定通过。
+- 会话关闭边界：关闭、移除或同一 sessionId 换新记录后，旧会话/旧 prompt 的迟到正文、工具更新与
+  本轮通知在入队前和实际写入前丢弃，不写入新会话/新回合，已写入内容不重复发送；session/cancel 且
+  会话仍有效时保留工具失败与子任务唯一终态；协议响应、错误、客户端请求、$/cancel_request 与独立
+  读取锁下的 _lody/session/history/read 照常。详见 docs/lody-acp.txt 第三节。
 - 本批只允许型号 my3qodw0si3ojh05xlq:group/auto-deepseek-flash 做测试推理；
   它不写死为产品默认，也不写入任何配置。
 - 模型选择必须显式：建线程、每次发送、插话与任何会引发生成的入口都不回退到未选型号。

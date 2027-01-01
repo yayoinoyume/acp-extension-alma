@@ -23,7 +23,7 @@ import {
   sanitizeSteerApplied,
 } from "../../src/acp/extensions.mjs";
 import { createUpdateFilter, normalizeLodySessionConfig, readClientCapabilities, PERMISSION_MODES } from "../../src/acp/updates.mjs";
-import { backendCapabilities, sanitizeSubagentEvent } from "../../src/acp/index.mjs";
+import { backendCapabilities, sanitizeSubagentEvent, sessionEventAllowed } from "../../src/acp/index.mjs";
 import { createAlmaBackend, createCliBackend } from "../../src/alma/backend.mjs";
 import { createSubagentTaskRegistry } from "../../src/alma/subagents.mjs";
 
@@ -516,4 +516,51 @@ test("subagent event projection binds the parent session and keeps v1 snapshots"
     sessionUpdate: "agent_message_chunk",
     content: { type: "text", text: "可见回答" },
   });
+});
+
+test("session events follow the current open record and prompt replacement", () => {
+  const record = { id: "session-1", closed: false, activePrompt: null };
+  const prompt = { finished: false, cancelled: false };
+  const otherPrompt = { finished: false, cancelled: false };
+  assert.equal(sessionEventAllowed({ record, current: record, prompt: null }), true);
+  assert.equal(sessionEventAllowed({ record: null, current: undefined, prompt: null }), true);
+  assert.equal(sessionEventAllowed({ record: undefined, current: undefined, prompt: null }), true);
+  record.activePrompt = prompt;
+  assert.equal(sessionEventAllowed({ record, current: record, prompt }), true);
+  assert.equal(sessionEventAllowed({ record, current: record, prompt: null }), true);
+  assert.equal(sessionEventAllowed({ record, current: record, prompt: otherPrompt }), false);
+  prompt.finished = true;
+  assert.equal(sessionEventAllowed({ record, current: record, prompt }), false);
+  record.activePrompt = otherPrompt;
+  assert.equal(sessionEventAllowed({ record, current: record, prompt: otherPrompt }), true);
+  otherPrompt.cancelled = true;
+  otherPrompt.controller = { signal: { aborted: true } };
+  assert.equal(sessionEventAllowed({ record, current: record, prompt: otherPrompt }), true);
+
+  const closed = { id: "session-2", closed: true, activePrompt: null };
+  assert.equal(sessionEventAllowed({ record: closed, current: closed, prompt: null }), false);
+  const removed = { id: "session-3", closed: false, activePrompt: null };
+  assert.equal(sessionEventAllowed({ record: removed, current: undefined, prompt: null }), false);
+  const oldRecord = { id: "session-4", closed: false, activePrompt: null };
+  const newRecord = { id: "session-4", closed: false, activePrompt: null };
+  assert.equal(sessionEventAllowed({ record: oldRecord, current: newRecord, prompt: null }), false);
+  assert.equal(sessionEventAllowed({ record: newRecord, current: newRecord, prompt: null }), true);
+  assert.throws(() => sessionEventAllowed(null), TypeError);
+});
+
+test("a queued session event is rechecked before writing after close or replacement", () => {
+  const record = { id: "session-1", closed: false, activePrompt: null };
+  assert.equal(sessionEventAllowed({ record, current: record, prompt: null }), true);
+  record.closed = true;
+  assert.equal(sessionEventAllowed({ record, current: record, prompt: null }), false);
+  const oldRecord = { id: "session-2", closed: false, activePrompt: null };
+  const current = oldRecord;
+  assert.equal(sessionEventAllowed({ record: oldRecord, current, prompt: null }), true);
+  const replacement = { id: "session-2", closed: false, activePrompt: null };
+  assert.equal(sessionEventAllowed({ record: oldRecord, current: replacement, prompt: null }), false);
+  const prompt = { finished: false };
+  const waiting = { id: "session-3", closed: false, activePrompt: prompt };
+  assert.equal(sessionEventAllowed({ record: waiting, current: waiting, prompt }), true);
+  waiting.activePrompt = { finished: false };
+  assert.equal(sessionEventAllowed({ record: waiting, current: waiting, prompt }), false);
 });

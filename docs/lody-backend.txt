@@ -188,7 +188,7 @@ ACP 协议分发、MCP、回合与原生工具分别由 ACP / TURN / TOOLS 组�
   · 取消与关闭沿用既有规则：请求前 signal 已 abort 报 ALMA_ABORTED，会话关闭后报 ALMA_SESSION_CLOSED。
   · 首轮限制：Lody 首回合会追加固定尾注（两个 LF + 289 字符提醒），/subagents 不在首回合只读白名单里，
     整段因换行/尾注被判 invalid 并只回中文拒绝，不会读快照也不送模型；先发一条普通消息建立线程后再用。
-  · 已有线程的非空读数需要真实 Alma 线程，本轮未验；空线程、参数拒绝与取消/关闭是真实 backend.openSession 断言。
+  · R8 真机已核实已有线程空快照与带参数拒绝；已有线程的非空读数尚未验；无线程提示、取消与关闭是真实 backend.openSession 断言。
 - /subagent：仅 CLI 入口（independentSubagent 开启）生效的显式任务发起命令（单数），与 /subagents 只读快照并存。
   · 解析只接受直接、单一纯 text 块、裸单行的普通纯文本：命令与任务之间只允许普通 ASCII 空格（0x20），
     首尾仅允许普通 ASCII 空格，任务非空且整段不含任何其它空白/行分隔/控制字符（TAB、LF、CR、U+2028/2029、
@@ -294,6 +294,7 @@ ACP 协议分发、MCP、回合与原生工具分别由 ACP / TURN / TOOLS 组�
 ----------------------------------------
 - ACP（7e7742d0 已接）：projectLodyExtensions 已投影 goal/sessionHistory；handleHistoryRead 已分发
   _lody/session/history/read（逐条 session/update 后返回 {}）；handleGoal 已分发 _lody/session/goal；
+  ACP 对已关闭/已移除/同 ID 换记录与旧 prompt 的迟到输出在入队和写入前统一丢弃，见 docs/lody-acp.txt 第三节；
   available_commands_update 已在 session/new 与通知里合并 availableCommands；session_info_update 已透出并
   保留 _meta.lody.goal（经 normalizeGoalSnapshot）。
   已决：本组不再声明 sessionCapabilities.additionalDirectories（无力真正消费），ACP 对非空输入直接拒绝；
@@ -338,7 +339,10 @@ ACP 的 normalizeGoalSnapshot、createUpdateFilter，覆盖真实 Alma 字段、
   四者都只给明确错误与替代（在 Alma 自己界面里操作），并列为上游限制。
 - additionalDirectories 按 realpath 判定，但仍只做校验（Alma 线程是单工作区），
   不把目录字符串当作已授予的访问权；本组已撤销该能力宣告，ACP 对非空输入明确拒绝。
-- 额外目录与 systemPrompt 的宿主侧真实传参形态、goal/compact/history 在真实 Lody 界面的可见结果，均未真机验证。
+- 额外目录与 systemPrompt 的宿主侧真实传参形态、goal/compact 在真实 Lody 界面的可见结果均未真机验证；
+  history/load 的 R7 实测只限归档恢复同 ACP 后回放 2 条并续聊，不代表其余界面表现。
+- R11 真机已核实内置 HTTP 工具列表、deny 不执行、ask 超时、取消等待与清除；人工拒绝、真实执行中取消与
+  带会话头的外部 HTTP 仍未验，仅限该轮产品/宿主版本与范围。
 - 目标实时状态与用量的真实 Lody 实聊观察（同线程目标更新、清空、跨会话隔离、实际型号显示）尚未验证，
   待第二段真机验收；仅现有活动连接收到的目标事件可转发，空闲时与回合结束、连接关闭后的评估结果收不到，
   已有目标可用 /goal show 查询。
@@ -355,8 +359,9 @@ ACP 的 normalizeGoalSnapshot、createUpdateFilter，覆盖真实 Alma 字段、
   CLI 入口本身不传 turnCapabilities，因此不存在“CLI 入口已开启 steering”的接线；cancelSubagent 仍为 false，
   因为原生 Task 停用，不凭方法存在宣称可发起或可读子任务。CLI 新入口的 /subagent 独立子任务与
   subagents lifecycle/cancel 已在代码与纯数据/空线程断言接线；R9 真机已核实启动、独立回答与主线程分开、
-  运行中取消后可继续，但首次可见文本后取消尚未核实，R10 隔离改动仍待独立放行者真机验收，
-  不得宣称真机通过；/subagent 首轮尾注会被拒绝，首次对话限制与主历史不含子答复见第四节。
+  运行中取消后可继续；R10 真机已核实隐身隔离读回、首段正文后停止并续聊成功（同一次观测 Lody 2535 字、
+  Alma 2551 字，前缀一致；不承诺两端逐字同步或无留存）；其余范围仍未验，不得扩张宣称真机通过；
+  /subagent 首轮尾注会被拒绝，首次对话限制与主历史不含子答复见第四节。
 - 首次标题通知需要额外一次只读线程查询：成功后不再重复；线程标题为空时下一轮还会再查一次（只读）。
   若该查询持续失败，标题仍由 Alma 的既有事件兜底。
 - 压缩摘要模型、Alma 自动标题模型都由 Alma 自己的全局设置决定，本适配器只能拒绝在未核实/deny 时触发，

@@ -383,6 +383,16 @@ export function toolCallStopNotice(reason, lodyHost) {
   return label + ": stopped waiting locally; the MCP server may still be executing the tool.";
 }
 
+export function sessionEventAllowed(input) {
+  if (!isPlainObject(input)) throw new TypeError("sessionEventAllowed requires an object");
+  const record = input.record;
+  if (record === undefined || record === null) return true;
+  if (input.current !== record || record.closed === true) return false;
+  const prompt = input.prompt;
+  if (prompt && (prompt.finished === true || record.activePrompt !== prompt)) return false;
+  return true;
+}
+
 export function effectivePermissionMode(sessionObject) {
   const options = sessionObject && Array.isArray(sessionObject.configOptions) ? sessionObject.configOptions : null;
   if (!options) return "ask";
@@ -575,6 +585,11 @@ export function serveAcp(options) {
     try {
       while (outputQueue.length > 0) {
         const item = outputQueue[0];
+        if (item.owner && !sessionOutputAllowed(item.owner)) {
+          outputQueue.shift();
+          resolveQueueItem(item);
+          continue;
+        }
         if (outputClosed) {
           outputQueue.shift();
           rejectQueueItem(item, new Error("Output closed"));
@@ -606,7 +621,16 @@ export function serveAcp(options) {
     }
   }
 
-  function sendFrame(obj) {
+  function sessionOutputAllowed(owner) {
+    return sessionEventAllowed({
+      record: owner.record,
+      current: sessions.get(owner.record.id),
+      prompt: owner.prompt,
+    });
+  }
+
+  function sendFrame(obj, owner = null) {
+    if (owner && !sessionOutputAllowed(owner)) return Promise.resolve();
     if (outputClosed) return Promise.reject(new Error("Output closed"));
     let line;
     try {
@@ -615,7 +639,7 @@ export function serveAcp(options) {
       return Promise.reject(err);
     }
     return new Promise((resolve, reject) => {
-      outputQueue.push({ line, resolve, reject, settled: false });
+      outputQueue.push({ line, resolve, reject, settled: false, owner });
       pumpOutput().catch(() => {});
     });
   }
@@ -630,8 +654,11 @@ export function serveAcp(options) {
     return sendFrame({ jsonrpc: "2.0", id, error }).catch(() => {});
   }
 
-  function sendSessionUpdate(session, update) {
-    return sendFrame({ jsonrpc: "2.0", method: "session/update", params: { sessionId: session.id, update } });
+  function sendSessionUpdate(session, update, prompt = null) {
+    return sendFrame(
+      { jsonrpc: "2.0", method: "session/update", params: { sessionId: session.id, update } },
+      { record: session, prompt }
+    );
   }
 
   function respondError(id, err) {
@@ -1374,7 +1401,7 @@ export function serveAcp(options) {
         if (!isPlainObject(update) || typeof update.sessionUpdate !== "string") {
           throw new TypeError("Invalid session update");
         }
-        await sendSessionUpdate(session, update);
+        await sendSessionUpdate(session, update, active);
       });
       active.updateChain.catch(() => {});
       return active.updateChain;
@@ -1407,7 +1434,7 @@ export function serveAcp(options) {
                 const clean = filter(update);
                 return clean ? emit(clean) : Promise.resolve();
               },
-              onNotification: (method, notifyParams) => sendLodyNotification(session, method, notifyParams),
+              onNotification: (method, notifyParams) => sendLodyNotification(session, method, notifyParams, active),
             };
             if (lodySupport.client) promptArgs.client = createClientBridge(session, active);
             result = await session.session.prompt(promptArgs);
@@ -1447,7 +1474,8 @@ export function serveAcp(options) {
     return { stopReason };
   }
 
-  function sendLodyNotification(session, method, params) {
+  function sendLodyNotification(session, method, params, prompt = null) {
+    if (!sessionOutputAllowed({ record: session, prompt })) return Promise.resolve();
     if (!session.backend || !isPlainObject(params) || params.sessionId !== session.id) return Promise.resolve();
     const capability = LODY_NOTIFICATIONS.get(method);
     if (!capability) return Promise.resolve();
@@ -1499,7 +1527,7 @@ export function serveAcp(options) {
       if (!Array.isArray(params.rateLimits)) return Promise.resolve();
       sanitized = { sessionId: session.id, rateLimits: params.rateLimits };
     }
-    return sendFrame({ jsonrpc: "2.0", method, params: sanitized }).catch(() => {});
+    return sendFrame({ jsonrpc: "2.0", method, params: sanitized }, { record: session, prompt }).catch(() => {});
   }
 
   async function handleOpenSession(action, params, requestId, op) {
