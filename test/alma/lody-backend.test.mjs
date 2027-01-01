@@ -25,7 +25,9 @@ import {
 import { buildHistoryResult } from '../../src/alma/history.mjs';
 import * as historyModule from '../../src/alma/history.mjs';
 import { createAlmaSession } from '../../src/alma/session.mjs';
+import * as sessionModule from '../../src/alma/session.mjs';
 import { createSubagentTaskRegistry, independentTaskText, taskSubagentSupport } from '../../src/alma/subagents.mjs';
+import * as subagentsModule from '../../src/alma/subagents.mjs';
 import { distillTitle, shouldForwardTitleUpdate, stripHostWrappers } from '../../src/alma/titles.mjs';
 import * as commandsModule from '../../src/alma/commands.mjs';
 import {
@@ -841,6 +843,7 @@ test('independent subagent selection is explicit and its child session is tool-f
     timeouts: { requestMs: 1000, connectMs: 1000, idleMs: 1000, cancelMs: 1000 },
     selection: { model: 'prov-1:model-a', reasoningEffort: 'high' },
     expectedWorkspaceId: 'workspace-1',
+    parentThreadId: 'parent-1',
   });
   assert.deepEqual(plan.selection, { model: 'prov-1:model-a', reasoningEffort: 'high' });
   assert.deepEqual(plan.prompt, { text: '/subagents' });
@@ -848,6 +851,7 @@ test('independent subagent selection is explicit and its child session is tool-f
   assert.equal(plan.session.cwd, REPO_ROOT);
   assert.equal(plan.session.baseUrl, ENDPOINT);
   assert.equal(plan.session.expectedWorkspaceId, 'workspace-1');
+  assert.equal(plan.session.isolatedParentThreadId, 'parent-1');
   assert.equal(plan.session.requireExplicitSelection, true);
   for (const key of ['threadId', 'workspaceId', 'ensureRecord', 'usageLedger', 'initialTitle', 'signal']) {
     assert.equal(Object.hasOwn(plan.session, key), false, key);
@@ -869,6 +873,7 @@ test('independent subagent selection is explicit and its child session is tool-f
         cwd: REPO_ROOT,
         baseUrl: ENDPOINT,
         expectedWorkspaceId: 'workspace-1',
+        parentThreadId: 'parent-1',
         selection: { model: null, reasoningEffort: null },
       }),
     (err) => err.code === 'ALMA_MODEL_REQUIRED'
@@ -880,6 +885,7 @@ test('independent subagent selection is explicit and its child session is tool-f
         cwd: REPO_ROOT,
         baseUrl: ENDPOINT,
         expectedWorkspaceId: 'workspace-1',
+        parentThreadId: 'parent-1',
         selection: { model: 'prov-1:model-a', reasoningEffort: null },
       }),
     (err) => err.code === 'ALMA_INVALID_PARAMS'
@@ -960,6 +966,8 @@ test('independent task runs have unique bound ids, one terminal snapshot and per
   assert.equal(registry.settle(run.runId, 'completed'), null);
   assert.equal(registry.cancel(run.runId), null);
   assert.equal(registry.runningEvent(run.runId), null);
+  assert.equal(registry.get(run.runId), null);
+  assert.equal(registry.owns(run.runId), false);
   assert.equal(registry.active(), null);
 
   const successor = registry.start({ modelId: 'prov-1:model-a', reasoningEffort: null });
@@ -1041,4 +1049,244 @@ test('a failing visible send still settles the task registry and clears the acti
   assert.equal(successor.runId, 'task-send-2');
   assert.equal(registry.active(), successor);
   await registry.settle(successor.runId, 'completed');
+});
+
+
+test('isolated subagent child ownership, isolation update and readback fail closed', async () => {
+  const creationExpected = { parentThreadId: 'parent-1', workspaceId: 'workspace-1', model: 'prov-1:model-a' };
+  const created = { id: 'child-1', workspaceId: 'workspace-1', model: 'prov-1:model-a' };
+  assert.equal(sessionModule.childThreadMatchesOwnership(created, creationExpected), true);
+  for (const bad of [
+    { ...created, id: 'parent-1' },
+    { ...created, id: '' },
+    { ...created, id: undefined },
+    { ...created, workspaceId: 'workspace-2' },
+    { ...created, workspaceId: undefined },
+    { ...created, model: 'prov-1:model-b' },
+    { ...created, model: null },
+    { ...created, model: undefined },
+    null,
+    [],
+  ]) {
+    assert.equal(sessionModule.childThreadMatchesOwnership(bad, creationExpected), false, JSON.stringify(bad));
+  }
+  for (const badExpected of [
+    { ...creationExpected, parentThreadId: '' },
+    { ...creationExpected, parentThreadId: undefined },
+    { ...creationExpected, workspaceId: '' },
+    { ...creationExpected, workspaceId: undefined },
+    { ...creationExpected, model: '' },
+    { ...creationExpected, model: undefined },
+    null,
+  ]) {
+    assert.equal(sessionModule.childThreadMatchesOwnership(created, badExpected), false);
+  }
+
+  const expected = { parentThreadId: 'parent-1', threadId: 'child-1', workspaceId: 'workspace-1', model: 'prov-1:model-a' };
+  const readback = {
+    id: 'child-1',
+    workspaceId: 'workspace-1',
+    model: 'prov-1:model-a',
+    isIncognito: true,
+    metadata: { isolated: true },
+    skillIds: [],
+    messages: [],
+    isGenerating: false,
+  };
+  assert.equal(sessionModule.isIsolatedChildThread(readback, expected), true);
+  const invalid = [
+    null,
+    [],
+    { ...readback, id: 'parent-1' },
+    { ...readback, id: 'child-2' },
+    { ...readback, id: undefined },
+    { ...readback, workspaceId: 'workspace-2' },
+    { ...readback, workspaceId: undefined },
+    { ...readback, model: 'prov-1:model-b' },
+    { ...readback, model: null },
+    { ...readback, model: undefined },
+    { ...readback, isIncognito: false },
+    { ...readback, isIncognito: 'true' },
+    { ...readback, isIncognito: undefined },
+    { ...readback, metadata: {} },
+    { ...readback, metadata: { isolated: false } },
+    { ...readback, metadata: { isolated: 'true' } },
+    { ...readback, metadata: null },
+    { ...readback, metadata: undefined },
+    { ...readback, skillIds: ['skill-1'] },
+    { ...readback, skillIds: null },
+    { ...readback, skillIds: undefined },
+    { ...readback, messages: [{ id: 'message-1' }] },
+    { ...readback, messages: null },
+    { ...readback, messages: undefined },
+    { ...readback, isGenerating: true },
+    { ...readback, isGenerating: undefined },
+  ];
+  for (const bad of invalid) {
+    assert.equal(sessionModule.isIsolatedChildThread(bad, expected), false, JSON.stringify(bad));
+  }
+  for (const badExpected of [
+    { ...expected, parentThreadId: '' },
+    { ...expected, threadId: '' },
+    { ...expected, workspaceId: '' },
+    { ...expected, model: '' },
+    null,
+  ]) {
+    assert.equal(sessionModule.isIsolatedChildThread(readback, badExpected), false);
+  }
+
+  assert.deepEqual(sessionModule.isolatedThreadUpdate(), { isIncognito: true, metadata: { isolated: true }, skillIds: [] });
+  const firstUpdate = sessionModule.isolatedThreadUpdate();
+  firstUpdate.skillIds.push('mutated');
+  assert.deepEqual(sessionModule.isolatedThreadUpdate().skillIds, []);
+  assert.equal(typeof sessionModule.ISOLATED_THREAD_TITLE, 'string');
+  assert.ok(sessionModule.ISOLATED_THREAD_TITLE.trim().length > 0);
+  assert.equal(sessionModule.threadCreationTitle(true, 'pending-title', '机密任务'), sessionModule.ISOLATED_THREAD_TITLE);
+  assert.equal(sessionModule.threadCreationTitle(true, null, '机密任务'), sessionModule.ISOLATED_THREAD_TITLE);
+  assert.equal(sessionModule.threadCreationTitle(true, null, '机密任务').includes('机密任务'), false);
+  assert.equal(sessionModule.threadCreationTitle(false, 'pending-title', '机密任务'), 'pending-title');
+  assert.equal(sessionModule.threadCreationTitle(false, null, '任务文本'), '任务文本');
+
+  assert.throws(
+    () =>
+      buildIndependentSubagentPlan({
+        task: '机密任务',
+        cwd: REPO_ROOT,
+        baseUrl: ENDPOINT,
+        expectedWorkspaceId: 'workspace-1',
+        selection: { model: 'prov-1:model-a', reasoningEffort: 'high' },
+      }),
+    (err) => err.code === 'ALMA_INVALID_PARAMS' && !err.message.includes('workspace-1')
+  );
+  assert.throws(
+    () =>
+      buildIndependentSubagentPlan({
+        task: '机密任务',
+        cwd: REPO_ROOT,
+        baseUrl: ENDPOINT,
+        expectedWorkspaceId: 'workspace-1',
+        parentThreadId: '',
+        selection: { model: 'prov-1:model-a', reasoningEffort: 'high' },
+      }),
+    (err) => err.code === 'ALMA_INVALID_PARAMS' && !err.message.includes('机密任务')
+  );
+  const plan = buildIndependentSubagentPlan({
+    task: '机密任务',
+    cwd: REPO_ROOT,
+    baseUrl: ENDPOINT,
+    expectedWorkspaceId: 'workspace-1',
+    parentThreadId: 'parent-1',
+    selection: { model: 'prov-1:model-a', reasoningEffort: 'high' },
+  });
+  assert.equal(plan.session.isolatedParentThreadId, 'parent-1');
+  assert.equal(plan.session.expectedWorkspaceId, 'workspace-1');
+  assert.deepEqual(plan.prompt, { text: '机密任务' });
+  for (const key of ['threadId', 'workspaceId', 'ensureRecord', 'usageLedger', 'initialTitle', 'signal']) {
+    assert.equal(Object.hasOwn(plan.session, key), false, key);
+  }
+
+  assert.throws(
+    () =>
+      createAlmaSession({
+        sessionId: 'x',
+        cwd: REPO_ROOT,
+        baseUrl: ENDPOINT,
+        isolatedParentThreadId: 'parent-1',
+        threadId: 'thread-1',
+        workspaceId: 'workspace-1',
+      }),
+    (err) => err.code === 'ALMA_INVALID_ARGUMENT' && !err.message.includes('parent-1') && !err.message.includes('thread-1')
+  );
+  assert.throws(
+    () => createAlmaSession({ sessionId: 'x', cwd: REPO_ROOT, baseUrl: ENDPOINT, isolatedParentThreadId: 'parent-1' }),
+    (err) => err.code === 'ALMA_INVALID_ARGUMENT' && !err.message.includes('parent-1')
+  );
+  assert.throws(
+    () => createAlmaSession({ sessionId: 'x', cwd: REPO_ROOT, baseUrl: ENDPOINT, isolatedParentThreadId: '' }),
+    (err) => err.code === 'ALMA_INVALID_ARGUMENT'
+  );
+  assert.throws(
+    () => createAlmaSession({ sessionId: 'x', cwd: REPO_ROOT, baseUrl: ENDPOINT, isolatedParentThreadId: 7, expectedWorkspaceId: 'workspace-1' }),
+    (err) => err.code === 'ALMA_INVALID_ARGUMENT'
+  );
+  const normal = createAlmaSession({
+    sessionId: 'normal',
+    cwd: REPO_ROOT,
+    baseUrl: ENDPOINT,
+    threadId: 'thread-1',
+    workspaceId: 'workspace-1',
+    expectedWorkspaceId: 'workspace-1',
+  });
+  await normal.close();
+  const isolated = createAlmaSession({
+    sessionId: 'isolated',
+    cwd: REPO_ROOT,
+    baseUrl: ENDPOINT,
+    expectedWorkspaceId: 'workspace-1',
+    isolatedParentThreadId: 'parent-1',
+  });
+  await isolated.close();
+});
+
+test('settled task runs release state, old ids stay inert and blank text is not an answer', async () => {
+  let ids = 0;
+  const now = () => 1700000000000;
+  const registry = createSubagentTaskRegistry({ sessionId: 'session-release', now, makeId: () => 'release-' + ++ids });
+  const finished = registry.start({});
+  assert.equal(finished.runId, 'task-release-1');
+  registry.settle(finished.runId, 'completed');
+  assert.equal(registry.cancel('task-unknown'), null);
+  assert.equal(registry.settle('task-unknown', 'cancelled'), null);
+  assert.equal(registry.owns('task-unknown'), false);
+  assert.equal(registry.get('task-unknown'), null);
+  assert.equal(registry.runningEvent('task-unknown'), null);
+  assert.equal(registry.active(), null);
+
+  const cancelledRun = registry.start({ modelId: 'prov-1:model-a' });
+  assert.equal(cancelledRun.runId, 'task-release-2');
+  const cancelled = registry.cancel(cancelledRun.runId);
+  assert.equal(cancelled.fresh, true);
+  assert.equal(cancelledRun.abort.signal.aborted, true);
+  const cancelledEvent = registry.settle(cancelledRun.runId, 'cancelled');
+  assert.equal(cancelledEvent.event.snapshot.state, 'cancelled');
+  assert.equal(registry.get(cancelledRun.runId), null);
+  assert.equal(registry.owns(cancelledRun.runId), false);
+  assert.equal(registry.cancel(cancelledRun.runId), null);
+  assert.equal(registry.settle(cancelledRun.runId, 'completed'), null);
+  assert.equal(registry.active(), null);
+
+  const successor = registry.start({ modelId: 'prov-1:model-a' });
+  assert.equal(successor.runId, 'task-release-3');
+  assert.equal(registry.settle(cancelledRun.runId, 'failed', 'error'), null);
+  assert.equal(registry.cancel(cancelledRun.runId), null);
+  assert.equal(registry.active(), successor);
+  const releasedSuccessor = await settleIndependentSubagentRun({
+    registry,
+    runId: successor.runId,
+    state: 'failed',
+    reasonCode: 'error',
+    onFailure: async () => {
+      throw new Error('failure notice exploded');
+    },
+    announce: async () => {
+      throw new Error('announce exploded');
+    },
+  });
+  assert.equal(releasedSuccessor.snapshot.state, 'failed');
+  assert.equal(registry.get(successor.runId), null);
+  assert.equal(registry.active(), null);
+  const afterFailure = registry.start({});
+  assert.equal(afterFailure.runId, 'task-release-4');
+  registry.settle(afterFailure.runId, 'completed');
+  assert.equal(registry.active(), null);
+  assert.equal(registry.get(afterFailure.runId), null);
+
+  const spaced = independentTaskText({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '  \n\t ' } });
+  assert.equal(spaced, '  \n\t ');
+  assert.equal(subagentsModule.hasIndependentTaskText(spaced), false);
+  assert.equal(subagentsModule.hasIndependentTaskText('   '), false);
+  assert.equal(subagentsModule.hasIndependentTaskText('\u00a0\u3000'), false);
+  assert.equal(subagentsModule.hasIndependentTaskText(' 可见回答 '), true);
+  assert.equal(subagentsModule.hasIndependentTaskText(''), false);
+  assert.equal(subagentsModule.hasIndependentTaskText(null), false);
 });

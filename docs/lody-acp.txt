@@ -232,7 +232,11 @@ Lody 代发只读命令识别（仅宿主为 Lody）：
   /subagents 只是本地只读命令，数的是 GET /api/threads/:id/subagents/live 里本线程可观察快照的
   不同 taskId 个数，不是 _lody/subagents 的 lifecycle/cancel 契约，也不等于启动、停止或读取子任务结果。
   CLI 的 /subagent 才接入 _lody/subagents/event 的 running/唯一终态快照与 _lody/subagents/cancel 匹配取消，
-  且不宣告 subagents.list/output、不开放 steer 或原生 Task。
+  且不宣告 subagents.list/output、不开放 steer 或原生 Task。仅 /subagent 新建的子线程启用严格隔离：
+  固定中性标题建线程并在发送前核对归属、PUT isIncognito/metadata.isolated/skillIds:[] 后 GET 独立回读校验，
+  失败安全停止且不改其他线程；主线程技能、记忆与删除语义不变。该隐身模式可能不可搜索、手动删除不入回收站、
+  消息仍可在本机保存；不宣称云端无留存、完全匿名或所有隐式调用不可发生。
+  R9 真机已核实启动、独立回答与主线程分开、运行中取消后可继续；首次可见文本后取消尚未核实，R10 实机待验。
 - 已接线待真机确认（不计为实现完成）：Streamable HTTP 的 MCP 链路只做过纯数据解析、
   帧边界与投影断言，没有真机 Lody 内置服务、外部 HTTP 服务或真实审批的端到端证据；
   该真机确认留给独立验收。

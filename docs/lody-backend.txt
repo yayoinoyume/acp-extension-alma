@@ -204,10 +204,20 @@ ACP 协议分发、MCP、回合与原生工具分别由 ACP / TURN / TOOLS 组�
     父线程工作区（不一致在建线程前以 ALMA_WORKSPACE 失败）；只传本次任务文本，不传父消息、附件、历史、密钥、
     审批回调、client 或 MCP；每次强制 cliNativeToolHandoff 的 noTools:true、tools:[]、enabledMCPServerIds:[]，
     子会话 permissionMode 固定 deny，任何父会话模式（含 deny）都不能调用工具，只做一轮无工具问答。
+  · 仅 /subagent 创建的全新子线程启用严格隔离：建线程请求只用固定中性标题（ISOLATED_THREAD_TITLE），
+    不用任务正文作临时标题，正文与任何父信息都不进建线程请求；建线程响应先核对子 id 非空且不等于父 id、
+    workspaceId 等于父工作区、model 等于显式型号，任一不符在建线程后、任何 PUT 前停下（返回父 id 时也绝不 PUT）。
+    通过后仅对该新建子线程 PUT /api/threads/:id 设置 isIncognito:true、metadata.isolated:true、skillIds:[]；
+    再用正式 GET /api/threads/:id 独立回读（详情顶层含 messages），核实同一子 id、同工作区、同型号、
+    isIncognito 与 metadata.isolated 都严格为 true、skillIds 为空数组、messages 为空数组、isGenerating 严格为 false，
+    否则绝不发送任务。任何网络错误、闭合、取消、上游不支持、归属缺失或设定未被保留都安全停止，错误文案固定
+    且不回显 id、URL、请求或正文；不降级成普通 prompt、不重试、不清理或删除 Alma 线程，也不写其他线程或全局项。
+    主线程的技能、记忆与删除语义不变；只有新子线程用隐身模式，可能不可搜索、手动删除不入回收站，
+    消息仍可在本机保存；不宣称云端无留存、完全匿名或所有隐式调用不可发生。
   · 父线程映射、标题、历史、目标均不改写；子任务不分配父 session 状态文件（无 ensureRecord/usageLedger），
     独立线程由 Alma 保留，不删除。子任务可见回答只把文本 chunk 经父会话 onUpdate 显示在当前 Lody 聊天：
-    不透传思考、工具、标题、messageId、turnId 或原始错误，不重复正文；空回答按 failed 终态并回一句中文，
-    不把空结果当成功。
+    不透传思考、工具、标题、messageId、turnId 或原始错误，不重复正文；空白 chunk 不计有效回答但原文照转，
+    空回答按 failed 终态并回一句中文，不把空结果当成功。
   · 事件：经父会话 onNotification 发 _lody/subagents/event v1 快照。开始时一条 running（state=running，
     support={stream:[],progress:false,outputRead:"none",cancel:true}，带 modelId/reasoningEffort 与开始时间），
     结束时唯一一条终态（completed / failed / cancelled，cancelled 带 reason.code=cancelled，failed 只带
@@ -216,7 +226,9 @@ ACP 协议分发、MCP、回合与原生工具分别由 ACP / TURN / TOOLS 组�
   · 取消/关闭：父 session/cancel、session.close、父 prompt 的 AbortSignal 与匹配 taskId 的 _lody/subagents/cancel
     都只中止本父会话当前这个独立子任务（abort 子会话 socket/回合并等待其收敛，关闭时释放子会话资源）；
     不中止其它线程。taskId 不匹配或不属于本会话时取消请求以 ALMA_NOT_FOUND 拒绝，绝不清后继任务、不传全局 stop。
-    并发重复启动在 registry 层拒绝；取消发生在建线程前不建线程、取消后不再转发子任务文本、不产生重复终态。
+    并发重复启动在 registry 层拒绝；任务进入任一终态后 registry 立即释放该任务记录，只保留当前唯一任务，
+    旧/未知 taskId 的取消与 settle 一律无效果，不误伤后继任务；任务期间错误与取消都经 finally settle 释放。
+    取消发生在建线程前不建线程、取消后不再转发子任务文本、不产生重复终态。
     取消只表示本适配器发出中止并收敛自己的子任务回合，不声称已证实 Alma 服务端停止；主会话在该命令结束后
     可继续正常对话。不开放 steer 或原生 Task。
 - 命令执行前没有线程（还没发过消息）时明确报错，不会为了命令去建线程或调用模型。
@@ -299,8 +311,10 @@ node --test --test-concurrency=1 --test-reporter=spec test/alma/lody-stop-status
 测试只用工作树内 .work/ 的真实目录与纯数据边界：标题剥离/提炼/锁定、命令路由与输出、生成门禁、
 历史重放形状与拒绝、能力与 lodySupport 投影、工厂缺钩子的退化、归属拒绝、额外目录规则、
 permission_mode 与 goal 快照映射、/subagents 的命令边界与快照计数校验、/subagent 的命令边界与首轮尾注拒绝、
-独立任务型号冻结与强制无工具选项、_lody/subagents/event 快照与同/异会话取消归属、能力投影（CLI 宣告 subagents，
-库层默认不宣告且 opt-in 保持）；不启动假服务、不建线程、不调用模型。
+独立任务型号冻结与强制无工具选项、子线程隔离更新与回读失败关闭（父子 ID、工作区、型号、布尔、技能、消息、忙）、
+建线程标题固定中性、正常会话保持原样、已结束任务释放与旧/未知 ID 无效、空白 chunk 判定、
+_lody/subagents/event 快照与同/异会话取消归属、能力投影（CLI 宣告 subagents，库层默认不宣告且 opt-in 保持）；
+不启动假服务、不建线程、不调用模型。
 /title 的原文本边界（前后 LF、TAB 当分隔与尾随 TAB、C0/DEL/C1、U+2028/U+2029、首回合尾注、多块与附件、
 归档标记、工作区不匹配、空线程、取消与关闭）与 /status 的打开方式、权限模式、load 回放计数，
 都只用纯数据加上真实 backend.openSession（还没有线程，不发请求）断言。
@@ -338,8 +352,9 @@ ACP 的 normalizeGoalSnapshot、createUpdateFilter，覆盖真实 Alma 字段、
   只对直接调用方生效。原因见 docs/lody-turn.txt 第四节的竞态、两类回退与工具权限丢失。
   CLI 入口本身不传 turnCapabilities，因此不存在“CLI 入口已开启 steering”的接线；cancelSubagent 仍为 false，
   因为原生 Task 停用，不凭方法存在宣称可发起或可读子任务。CLI 新入口的 /subagent 独立子任务与
-  subagents lifecycle/cancel 已在代码与纯数据/空线程断言接线，但真机 Lody 的启动、可见回答、取消与终态快照
-  尚未实测，不得宣称真机通过；/subagent 首轮尾注会被拒绝，首次对话限制与主历史不含子答复见第四节。
+  subagents lifecycle/cancel 已在代码与纯数据/空线程断言接线；R9 真机已核实启动、独立回答与主线程分开、
+  运行中取消后可继续，但首次可见文本后取消尚未核实，R10 隔离改动仍待独立放行者真机验收，
+  不得宣称真机通过；/subagent 首轮尾注会被拒绝，首次对话限制与主历史不含子答复见第四节。
 - 首次标题通知需要额外一次只读线程查询：成功后不再重复；线程标题为空时下一轮还会再查一次（只读）。
   若该查询持续失败，标题仍由 Alma 的既有事件兜底。
 - 压缩摘要模型、Alma 自动标题模型都由 Alma 自己的全局设置决定，本适配器只能拒绝在未核实/deny 时触发，

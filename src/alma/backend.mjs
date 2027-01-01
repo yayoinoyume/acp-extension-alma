@@ -12,7 +12,7 @@ import {
 import { createAlmaSession } from './session.mjs';
 import { orderActiveMessages as getActiveMessages, buildHistoryReplay as buildReplay, buildHistoryResult, buildHistoryResponse } from './history.mjs';
 import { distillTitle, shouldForwardTitleUpdate } from './titles.mjs';
-import { createSubagentTaskRegistry, independentTaskText } from './subagents.mjs';
+import { createSubagentTaskRegistry, hasIndependentTaskText, independentTaskText } from './subagents.mjs';
 import {
   AVAILABLE_COMMANDS,
   planLocalCommand,
@@ -809,6 +809,9 @@ export function buildIndependentSubagentPlan(input) {
   if (typeof args.expectedWorkspaceId !== 'string' || !args.expectedWorkspaceId) {
     throw almaError('Subagent expectedWorkspaceId must be a non-empty string', 'ALMA_INVALID_PARAMS');
   }
+  if (typeof args.parentThreadId !== 'string' || !args.parentThreadId) {
+    throw almaError('Subagent parentThreadId must be a non-empty string', 'ALMA_INVALID_PARAMS');
+  }
   const selection = freezeTurnSelection(
     {
       model: args.selection && args.selection.model,
@@ -830,6 +833,7 @@ export function buildIndependentSubagentPlan(input) {
     }),
     requireExplicitSelection: true,
     expectedWorkspaceId: args.expectedWorkspaceId,
+    isolatedParentThreadId: args.parentThreadId,
     openNativeTools: () => cliNativeToolHandoff(),
   };
   if (args.timeouts !== undefined) session.timeouts = args.timeouts;
@@ -1187,6 +1191,7 @@ export function createAlmaBackend(options = {}) {
             timeouts,
             selection,
             expectedWorkspaceId: parentThread.workspaceId,
+            parentThreadId: parentThread.id,
           });
           child = createAlmaSession(plan.session);
           activeTask.child = child;
@@ -1197,7 +1202,7 @@ export function createAlmaBackend(options = {}) {
               if (closed || run.cancelRequested || run.state !== 'running') return;
               const text = independentTaskText(update);
               if (text === null) return;
-              visibleText = true;
+              if (hasIndependentTaskText(text)) visibleText = true;
               return emit(text);
             },
           });

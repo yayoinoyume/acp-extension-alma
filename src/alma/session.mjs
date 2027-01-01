@@ -34,6 +34,44 @@ const PERMISSION_MODES = new Set(['ask', 'auto', 'deny']);
 const STEER_PART_TYPES = new Set(['text', 'image']);
 const DEFAULT_TOOL_WAIT_MS = 300000;
 
+export const ISOLATED_THREAD_TITLE = 'ACP subagent task';
+
+export function isolatedThreadUpdate() {
+  return { isIncognito: true, metadata: { isolated: true }, skillIds: [] };
+}
+
+export function threadCreationTitle(isolated, pendingTitle, text) {
+  if (isolated) return ISOLATED_THREAD_TITLE;
+  return pendingTitle || makeTitle(text || '');
+}
+
+export function childThreadMatchesOwnership(thread, expected) {
+  if (!thread || typeof thread !== 'object' || Array.isArray(thread)) return false;
+  if (!expected || typeof expected !== 'object' || Array.isArray(expected)) return false;
+  if (typeof expected.parentThreadId !== 'string' || !expected.parentThreadId) return false;
+  if (typeof expected.workspaceId !== 'string' || !expected.workspaceId) return false;
+  if (typeof expected.model !== 'string' || !expected.model) return false;
+  if (typeof thread.id !== 'string' || !thread.id) return false;
+  if (thread.id === expected.parentThreadId) return false;
+  if (thread.workspaceId !== expected.workspaceId) return false;
+  if (thread.model !== expected.model) return false;
+  return true;
+}
+
+export function isIsolatedChildThread(thread, expected) {
+  if (!expected || typeof expected !== 'object' || Array.isArray(expected)) return false;
+  if (typeof expected.threadId !== 'string' || !expected.threadId) return false;
+  if (!childThreadMatchesOwnership(thread, expected)) return false;
+  if (thread.id !== expected.threadId) return false;
+  if (thread.isIncognito !== true) return false;
+  if (!thread.metadata || typeof thread.metadata !== 'object' || Array.isArray(thread.metadata)) return false;
+  if (thread.metadata.isolated !== true) return false;
+  if (!Array.isArray(thread.skillIds) || thread.skillIds.length !== 0) return false;
+  if (!Array.isArray(thread.messages) || thread.messages.length !== 0) return false;
+  if (thread.isGenerating !== false) return false;
+  return true;
+}
+
 export function filterNativeToolFields(raw) {
   if (raw === undefined || raw === null) return { fields: { noTools: true }, rejected: [] };
   if (typeof raw !== 'object' || Array.isArray(raw)) throw almaError('Alma native tool fields must be an object', 'ALMA_INVALID_PARAMS');
@@ -238,6 +276,18 @@ export function createAlmaSession(options = {}) {
       throw almaError('createAlmaSession expectedWorkspaceId must match workspaceId', 'ALMA_INVALID_ARGUMENT');
     }
   }
+  const isolatedParentThreadId = options.isolatedParentThreadId;
+  if (isolatedParentThreadId !== undefined) {
+    if (typeof isolatedParentThreadId !== 'string' || !isolatedParentThreadId) {
+      throw almaError('createAlmaSession isolatedParentThreadId must be a non-empty string', 'ALMA_INVALID_ARGUMENT');
+    }
+    if (hasInitialThread) {
+      throw almaError('createAlmaSession isolation is only available for a new thread', 'ALMA_INVALID_ARGUMENT');
+    }
+    if (options.expectedWorkspaceId === undefined) {
+      throw almaError('createAlmaSession isolation requires expectedWorkspaceId', 'ALMA_INVALID_ARGUMENT');
+    }
+  }
   if (options.getTurnOptions !== undefined && typeof options.getTurnOptions !== 'function') {
     throw almaError('getTurnOptions must be a function', 'ALMA_INVALID_ARGUMENT');
   }
@@ -255,6 +305,7 @@ export function createAlmaSession(options = {}) {
   const wsUrl = toWebSocketUrl(baseUrl);
   const toolWaitMs = resolveToolWaitMs(options);
 
+  const isolated = typeof isolatedParentThreadId === 'string';
   let workspaceId = hasInitialThread ? options.workspaceId : null;
   let workspacePath = hasInitialThread && typeof options.workspacePath === 'string' ? path.resolve(options.workspacePath) : null;
   let threadId = hasInitialThread ? options.threadId : null;
@@ -268,6 +319,11 @@ export function createAlmaSession(options = {}) {
   let turnSequence = 0;
   const subagents = createSubagentRegistry({ threadId });
   const subagentMarks = new Map();
+
+  function isolationFailure(err) {
+    if (err && err.code === 'ALMA_ABORTED') return err;
+    return almaError('Alma child thread isolation could not be confirmed', 'ALMA_THREAD_ISOLATION');
+  }
 
   function messageState(turn, messageId) {
     let state = turn.messages.get(messageId);
@@ -1036,6 +1092,9 @@ export function createAlmaSession(options = {}) {
 
   async function runTurn(turn) {
     if (turn.cancelRequested) return;
+    if (isolated && (typeof turn.selection.model !== 'string' || !turn.selection.model)) {
+      throw almaError('No Alma model has been selected for this session; choose a model and retry', 'ALMA_MODEL_REQUIRED');
+    }
     if (!workspaceId) {
       const workspace = await requestJson(
         baseUrl,
@@ -1060,25 +1119,38 @@ export function createAlmaSession(options = {}) {
       }
     }
     if (!threadId) {
-      const desiredTitle = pendingTitle || makeTitle(turn.titleText || '');
-      const thread = await requestJson(
-        baseUrl,
-        'POST',
-        '/api/threads',
-        { title: desiredTitle, workspaceId, ...turnSelectionFields(turn.selection) },
-        { timeoutMs: timeouts.requestMs, signal: turn.abort.signal }
-      );
-      if (turn.cancelRequested) return;
-      if (!thread || typeof thread.id !== 'string' || !thread.id) {
-        throw almaError('Alma did not return a thread id', 'ALMA_THREAD');
+      const desiredTitle = threadCreationTitle(isolated, pendingTitle, turn.titleText);
+      let thread;
+      try {
+        thread = await requestJson(
+          baseUrl,
+          'POST',
+          '/api/threads',
+          { title: desiredTitle, workspaceId, ...turnSelectionFields(turn.selection) },
+          { timeoutMs: timeouts.requestMs, signal: turn.abort.signal }
+        );
+      } catch (err) {
+        if (turn.cancelRequested) return;
+        if (isolated) throw isolationFailure(err);
+        throw err;
       }
-      if (thread.workspaceId !== workspaceId) {
-        workspaceId = null;
-        throw almaError('Alma created the thread in a different workspace', 'ALMA_WORKSPACE');
+      if (turn.cancelRequested) return;
+      if (isolated) {
+        if (!childThreadMatchesOwnership(thread, { parentThreadId: isolatedParentThreadId, workspaceId, model: turn.selection.model })) {
+          throw almaError('Alma child thread isolation could not be confirmed', 'ALMA_THREAD_ISOLATION');
+        }
+      } else {
+        if (!thread || typeof thread.id !== 'string' || !thread.id) {
+          throw almaError('Alma did not return a thread id', 'ALMA_THREAD');
+        }
+        if (thread.workspaceId !== workspaceId) {
+          workspaceId = null;
+          throw almaError('Alma created the thread in a different workspace', 'ALMA_WORKSPACE');
+        }
       }
       threadId = thread.id;
       if (typeof thread.title === 'string') lastTitle = thread.title;
-      if (pendingTitle && pendingTitle !== thread.title) {
+      if (!isolated && pendingTitle && pendingTitle !== thread.title) {
         const updated = await requestJson(
           baseUrl,
           'PUT',
@@ -1090,6 +1162,38 @@ export function createAlmaSession(options = {}) {
         lastTitle = updated && typeof updated.title === 'string' && updated.title ? updated.title : pendingTitle;
       }
       pendingTitle = null;
+      if (isolated) {
+        let detail;
+        try {
+          await requestJson(
+            baseUrl,
+            'PUT',
+            '/api/threads/' + encodeURIComponent(threadId),
+            isolatedThreadUpdate(),
+            { timeoutMs: timeouts.requestMs, signal: turn.abort.signal }
+          );
+          if (turn.cancelRequested) return;
+          detail = await requestJson(
+            baseUrl,
+            'GET',
+            '/api/threads/' + encodeURIComponent(threadId),
+            undefined,
+            { timeoutMs: timeouts.requestMs, signal: turn.abort.signal }
+          );
+        } catch (err) {
+          if (turn.cancelRequested) return;
+          throw isolationFailure(err);
+        }
+        if (turn.cancelRequested) return;
+        if (!isIsolatedChildThread(detail, {
+          parentThreadId: isolatedParentThreadId,
+          threadId,
+          workspaceId,
+          model: turn.selection.model,
+        })) {
+          throw almaError('Alma child thread isolation could not be confirmed', 'ALMA_THREAD_ISOLATION');
+        }
+      }
     }
     if (!recordEnsured && options.ensureRecord) {
       await options.ensureRecord({ threadId, workspaceId, workspacePath, cwd });

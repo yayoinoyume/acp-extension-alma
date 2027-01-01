@@ -275,6 +275,10 @@ export function taskSubagentSupport() {
   return { stream: [], progress: false, outputRead: 'none', cancel: true };
 }
 
+export function hasIndependentTaskText(text) {
+  return typeof text === 'string' && text.trim().length > 0;
+}
+
 export function independentTaskText(update) {
   if (!update || typeof update !== 'object' || Array.isArray(update)) return null;
   if (update.sessionUpdate !== 'agent_message_chunk') return null;
@@ -383,6 +387,7 @@ export function createSubagentTaskRegistry(options = {}) {
       run.reason = null;
     }
     if (activeRunId === runId) activeRunId = null;
+    runs.delete(runId);
     return { run, event: eventOf(run) };
   }
 
