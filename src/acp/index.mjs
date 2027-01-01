@@ -377,6 +377,12 @@ export function manualToolGate(input) {
   return { allowed: true, reason: null };
 }
 
+export function toolCallStopNotice(reason, lodyHost) {
+  const label = reason === "timeout" ? "Tool call timed out" : "Tool call cancelled";
+  if (!lodyHost) return label;
+  return label + ": stopped waiting locally; the MCP server may still be executing the tool.";
+}
+
 export function effectivePermissionMode(sessionObject) {
   const options = sessionObject && Array.isArray(sessionObject.configOptions) ? sessionObject.configOptions : null;
   if (!options) return "ask";
@@ -1277,10 +1283,10 @@ export function serveAcp(options) {
       result = await session.mcp.callTool(tool, args, { timeoutMs: timeouts.toolMs, signal: active.controller.signal });
     } catch (err) {
       if (active.cancelled || active.controller.signal.aborted || (err && (err.name === "AbortError" || err.code === "cancelled" || err.rpcCode === ERROR_CODES.cancelled))) {
-        await emit({ sessionUpdate: "tool_call_update", toolCallId, status: "failed", content: [toolTextContent("Tool call cancelled")] });
+        await emit({ sessionUpdate: "tool_call_update", toolCallId, status: "failed", content: [toolTextContent(toolCallStopNotice("cancelled", lodyHost))] });
         return "cancelled";
       }
-      const message = err && err.code === "timeout" ? "Tool call timed out" : safeErrorMessage(err, "Tool call failed");
+      const message = err && err.code === "timeout" ? toolCallStopNotice("timeout", lodyHost) : safeErrorMessage(err, "Tool call failed");
       await emit({ sessionUpdate: "tool_call_update", toolCallId, status: "failed", content: [toolTextContent(message)] });
       await emit({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Tool " + tool.qualifiedName + " failed: " + message } });
       return active.cancelled ? "cancelled" : "end_turn";

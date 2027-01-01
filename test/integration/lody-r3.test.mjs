@@ -8,7 +8,7 @@ import { freezeTurnSelection } from "../../src/alma/shared.mjs";
 import { createSubagentRegistry, selectFinalEntries, selectFinalParts } from "../../src/alma/subagents.mjs";
 import { createHandoffState, buildQuestionResponse } from "../../src/alma/handoff.mjs";
 import { shouldOfferQuestions, selectNativeToolFields } from "../../src/alma/native-tools.mjs";
-import { backendCapabilities, effectivePermissionMode, manualToolGate, permissionRevisionOf } from "../../src/acp/index.mjs";
+import { backendCapabilities, effectivePermissionMode, manualToolGate, permissionRevisionOf, toolCallStopNotice } from "../../src/acp/index.mjs";
 import { readLodySupport } from "../../src/acp/extensions.mjs";
 import { parseLocalCommand, planLocalCommand } from "../../src/alma/commands.mjs";
 import { distillTitle, shouldForwardTitleUpdate } from "../../src/alma/titles.mjs";
@@ -265,4 +265,25 @@ test("a real session refuses steer and subagent cancellation outside an active t
   const cancel = await errorOf(session.cancelSubagent({ taskId: "task-x" }));
   assert.equal(cancel && cancel.code, "ALMA_NOT_FOUND");
   await session.close();
+});
+
+test("a started tool call stopped locally reports only local waiting for Lody and keeps other wording unchanged", () => {
+  assert.equal(
+    toolCallStopNotice("cancelled", true),
+    "Tool call cancelled: stopped waiting locally; the MCP server may still be executing the tool.",
+  );
+  assert.equal(
+    toolCallStopNotice("timeout", true),
+    "Tool call timed out: stopped waiting locally; the MCP server may still be executing the tool.",
+  );
+  assert.equal(toolCallStopNotice("cancelled", false), "Tool call cancelled");
+  assert.equal(toolCallStopNotice("timeout", false), "Tool call timed out");
+  for (const reason of ["cancelled", "timeout"]) {
+    const notice = toolCallStopNotice(reason, true);
+    assert.match(notice, /stopped waiting locally/);
+    assert.match(notice, /may still be executing/);
+    assert.equal(/was not executed/i.test(notice), false);
+    assert.equal(/server (cancelled|stopped|aborted|terminated)/i.test(notice), false);
+    assert.equal(["marker", "127.0.0.1", "http://", "mcp-session-id", "authorization", "session"].some((secret) => notice.toLowerCase().includes(secret)), false);
+  }
 });

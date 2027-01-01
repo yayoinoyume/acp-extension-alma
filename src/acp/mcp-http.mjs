@@ -3,6 +3,7 @@ import { McpError, handshake, isObject } from "./mcp.mjs";
 
 export const HTTP_MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 export const HTTP_MAX_EVENT_BYTES = 1024 * 1024;
+export const CANCEL_NOTIFY_TIMEOUT_MS = 2000;
 const HTTP_PROTOCOL_VERSION = "2025-06-18";
 const DEFAULT_TIMEOUT_MS = 10000;
 const CLOSE_TIMEOUT_MS = 2000;
@@ -113,6 +114,73 @@ export async function readSessionIdOrRelease(response) {
 
 export function handshakeNotifyOptions(signal, handshakeTimeoutMs) {
   return { signal, timeoutMs: handshakeTimeoutMs };
+}
+
+function validCancelSession(value) {
+  return typeof value === "string" && value.length > 0 && value.length <= MAX_SESSION_ID && SESSION_ID_VALUE.test(value);
+}
+
+function validCancelProtocol(value) {
+  return typeof value === "string" && value.length > 0;
+}
+
+export function createToolCallCancellation(input = {}) {
+  const eligible = isObject(input)
+    && input.method === "tools/call"
+    && input.expectResponse === true
+    && input.isHandshake !== true
+    && (typeof input.id === "number" || typeof input.id === "string");
+  let started = false;
+  let settled = false;
+  let closed = false;
+  let triggered = false;
+  let boundSessionId = null;
+  let boundProtocolVersion = null;
+
+  function snapshot(current) {
+    const source = isObject(current) ? current : {};
+    return {
+      sessionId: validCancelSession(source.sessionId) ? source.sessionId : null,
+      protocolVersion: validCancelProtocol(source.protocolVersion) ? source.protocolVersion : null,
+      closed: source.closed === true,
+    };
+  }
+
+  function notificationFor(reason, current) {
+    if (!eligible || !started || settled || closed) return null;
+    if (!boundSessionId || !boundProtocolVersion) return null;
+    const view = snapshot(current);
+    if (view.closed) return null;
+    if (view.sessionId !== boundSessionId || view.protocolVersion !== boundProtocolVersion) return null;
+    return {
+      jsonrpc: "2.0",
+      method: "notifications/cancelled",
+      params: { requestId: input.id, reason },
+    };
+  }
+
+  return {
+    start(current) {
+      if (started || settled || closed) return;
+      const view = snapshot(current);
+      started = true;
+      boundSessionId = view.sessionId;
+      boundProtocolVersion = view.protocolVersion;
+    },
+    settle() {
+      settled = true;
+    },
+    close() {
+      closed = true;
+    },
+    trigger(reason, current) {
+      if (triggered || settled || closed) return null;
+      if (reason !== "cancelled" && reason !== "timeout") return null;
+      const notification = notificationFor(reason, current);
+      triggered = true;
+      return { reason, notification };
+    },
+  };
 }
 
 function utf8ByteLength(text) {
@@ -398,14 +466,38 @@ export function createHttpConnection(config, options = {}) {
   function send(message, sendOptions) {
     const controller = new AbortController();
     const external = sendOptions.signal;
+    const cancellation = createToolCallCancellation({
+      id: message.id,
+      method: message.method,
+      expectResponse: sendOptions.expectResponse,
+      isHandshake: sendOptions.isHandshake,
+    });
     let timer = null;
     let reason = null;
+    const current = () => ({
+      sessionId: state.sessionId,
+      protocolVersion: state.protocolVersion,
+      closed,
+    });
+    const sendCancellation = (notification) => {
+      if (!notification) return;
+      notify(notification.method, notification.params, { timeoutMs: CANCEL_NOTIFY_TIMEOUT_MS }).catch(() => {});
+    };
+    const trigger = (nextReason) => {
+      const outcome = cancellation.trigger(nextReason, current());
+      if (!outcome) return null;
+      reason = outcome.reason;
+      return outcome;
+    };
     const onExternalAbort = () => {
-      reason = "cancelled";
+      const outcome = trigger("cancelled");
+      if (!outcome) return;
       controller.abort();
+      sendCancellation(outcome.notification);
     };
     const cancel = () => {
-      reason = "closed";
+      cancellation.close();
+      if (reason === null) reason = "closed";
       controller.abort();
     };
     if (external) {
@@ -413,6 +505,7 @@ export function createHttpConnection(config, options = {}) {
       external.addEventListener("abort", onExternalAbort, { once: true });
     }
     inflight.add(cancel);
+    cancellation.start(current());
     const exec = async () => {
       let response;
       try {
@@ -469,12 +562,15 @@ export function createHttpConnection(config, options = {}) {
     };
     const timeout = new Promise((resolve, reject) => {
       timer = setTimeout(() => {
-        reason = "timeout";
+        const outcome = trigger("timeout");
+        if (!outcome) return;
         controller.abort();
         reject(new McpError("Timed out", "timeout"));
+        sendCancellation(outcome.notification);
       }, sendOptions.timeoutMs);
     });
     return Promise.race([exec(), timeout]).finally(() => {
+      cancellation.settle();
       if (timer) clearTimeout(timer);
       if (external) external.removeEventListener("abort", onExternalAbort);
       inflight.delete(cancel);

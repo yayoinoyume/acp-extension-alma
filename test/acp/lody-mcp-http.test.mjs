@@ -7,10 +7,12 @@ import { backendCapabilities, renderMcpToolListing } from "../../src/acp/index.m
 import { readLodySupport } from "../../src/acp/extensions.mjs";
 import { readClientCapabilities } from "../../src/acp/updates.mjs";
 import {
+  CANCEL_NOTIFY_TIMEOUT_MS,
   HTTP_MAX_EVENT_BYTES,
   buildHttpHeaders,
   createHttpConnection,
   createSseDecoder,
+  createToolCallCancellation,
   handshakeNotifyOptions,
   readHttpMcpResponse,
   readSessionIdOrRelease,
@@ -670,4 +672,135 @@ test("two empty sessions keep independent transport copies and listings", async 
   } finally {
     await Promise.allSettled([first.close(), second.close()]);
   }
+});
+
+test("an in-flight tools/call cancel notification uses one exact fixed body and the first terminal reason", () => {
+  assert.ok(Number.isInteger(CANCEL_NOTIFY_TIMEOUT_MS) && CANCEL_NOTIFY_TIMEOUT_MS > 0 && CANCEL_NOTIFY_TIMEOUT_MS <= 2000);
+  const binding = { sessionId: "marker-session", protocolVersion: "2025-06-18" };
+  const cancelled = createToolCallCancellation({ id: 7, method: "tools/call", expectResponse: true });
+  cancelled.start(binding);
+  const first = cancelled.trigger("cancelled", { ...binding });
+  assert.deepEqual(first, {
+    reason: "cancelled",
+    notification: {
+      jsonrpc: "2.0",
+      method: "notifications/cancelled",
+      params: { requestId: 7, reason: "cancelled" },
+    },
+  });
+  assert.equal(Object.prototype.hasOwnProperty.call(first.notification, "id"), false);
+  assert.deepEqual(Object.keys(first.notification).sort(), ["jsonrpc", "method", "params"]);
+  assert.deepEqual(Object.keys(first.notification.params).sort(), ["reason", "requestId"]);
+  assert.equal(cancelled.trigger("timeout", { ...binding }), null);
+  assert.equal(cancelled.trigger("cancelled", { ...binding }), null);
+
+  const timedOut = createToolCallCancellation({ id: "marker-request", method: "tools/call", expectResponse: true });
+  timedOut.start(binding);
+  const timeout = timedOut.trigger("timeout", { ...binding });
+  assert.deepEqual(timeout.notification, {
+    jsonrpc: "2.0",
+    method: "notifications/cancelled",
+    params: { requestId: "marker-request", reason: "timeout" },
+  });
+  assert.equal(typeof timeout.notification.params.requestId, "string");
+  assert.equal(timeout.reason, "timeout");
+  assert.equal(timedOut.trigger("cancelled", { ...binding }), null);
+});
+
+test("an in-flight tools/call cancel notification keeps silent outside an unchanged valid started session", () => {
+  const binding = { sessionId: "marker-session", protocolVersion: "2025-06-18" };
+  for (const input of [
+    { id: 1, method: "tools/list", expectResponse: true },
+    { id: 1, method: "initialize", expectResponse: true, isHandshake: true },
+    { id: 1, method: "notifications/initialized", expectResponse: false },
+    { method: "tools/call", expectResponse: true },
+    { id: 1, method: "tools/call", expectResponse: false },
+    { id: 1, method: "tools/call", expectResponse: true, isHandshake: true },
+  ]) {
+    const state = createToolCallCancellation(input);
+    state.start(binding);
+    const outcome = state.trigger("cancelled", binding);
+    assert.notEqual(outcome, null, JSON.stringify(input));
+    assert.equal(outcome.notification, null, JSON.stringify(input));
+  }
+
+  const unstarted = createToolCallCancellation({ id: 1, method: "tools/call", expectResponse: true });
+  assert.equal(unstarted.trigger("cancelled", binding).notification, null);
+
+  const settled = createToolCallCancellation({ id: 1, method: "tools/call", expectResponse: true });
+  settled.start(binding);
+  settled.settle();
+  assert.equal(settled.trigger("cancelled", binding), null);
+
+  const closed = createToolCallCancellation({ id: 1, method: "tools/call", expectResponse: true });
+  closed.start(binding);
+  closed.close();
+  assert.equal(closed.trigger("timeout", binding), null);
+
+  const closing = createToolCallCancellation({ id: 1, method: "tools/call", expectResponse: true });
+  closing.start(binding);
+  assert.equal(closing.trigger("cancelled", { ...binding, closed: true }).notification, null);
+
+  for (const current of [
+    { sessionId: null, protocolVersion: "2025-06-18" },
+    { sessionId: "", protocolVersion: "2025-06-18" },
+    { sessionId: "has space", protocolVersion: "2025-06-18" },
+    { sessionId: "marker-session", protocolVersion: null },
+    { sessionId: "marker-session", protocolVersion: "" },
+    { sessionId: "marker-session", protocolVersion: 7 },
+  ]) {
+    const state = createToolCallCancellation({ id: 1, method: "tools/call", expectResponse: true });
+    state.start(current);
+    assert.equal(state.trigger("timeout", current).notification, null, JSON.stringify(current));
+  }
+
+  const changed = createToolCallCancellation({ id: 1, method: "tools/call", expectResponse: true });
+  changed.start(binding);
+  assert.equal(changed.trigger("cancelled", { ...binding, sessionId: "marker-other" }).notification, null);
+
+  const changedProtocol = createToolCallCancellation({ id: 1, method: "tools/call", expectResponse: true });
+  changedProtocol.start(binding);
+  assert.equal(changedProtocol.trigger("cancelled", { ...binding, protocolVersion: "2024-11-05" }).notification, null);
+
+  const oddReason = createToolCallCancellation({ id: 1, method: "tools/call", expectResponse: true });
+  oddReason.start(binding);
+  assert.equal(oddReason.trigger("marker-reason", binding), null);
+  assert.equal(oddReason.trigger("cancelled", binding).notification.params.reason, "cancelled");
+});
+
+test("an in-flight tools/call cancel notification stays on its own connection and leaks no business data", () => {
+  const stateA = { sessionId: "session-a", protocolVersion: "2025-06-18" };
+  const stateB = { sessionId: "session-b", protocolVersion: "2025-06-18" };
+  const connectionA = createToolCallCancellation({ id: 1, method: "tools/call", expectResponse: true });
+  const connectionB = createToolCallCancellation({ id: 1, method: "tools/call", expectResponse: true });
+  connectionA.start(stateA);
+  connectionB.start(stateB);
+  const fromA = connectionA.trigger("cancelled", stateA);
+  const fromB = connectionB.trigger("timeout", stateB);
+  assert.equal(fromA.notification.params.requestId, 1);
+  assert.equal(fromA.notification.params.reason, "cancelled");
+  assert.equal(fromB.notification.params.requestId, 1);
+  assert.equal(fromB.notification.params.reason, "timeout");
+  assert.notEqual(fromA.notification, fromB.notification);
+
+  const cross = createToolCallCancellation({ id: 1, method: "tools/call", expectResponse: true });
+  cross.start(stateA);
+  assert.equal(cross.trigger("cancelled", stateB).notification, null);
+
+  const leaky = createToolCallCancellation({
+    id: 9,
+    method: "tools/call",
+    expectResponse: true,
+    isHandshake: false,
+    arguments: { marker: "marker-business" },
+    url: "https://marker.example.test/marker-path",
+    headers: [{ name: "Authorization", value: "marker-credential" }],
+  });
+  leaky.start({ sessionId: "marker-session", protocolVersion: "2025-06-18" });
+  const outcome = leaky.trigger("cancelled", { sessionId: "marker-session", protocolVersion: "2025-06-18" });
+  const serialized = JSON.stringify(outcome.notification);
+  for (const secret of ["marker-business", "marker.example.test", "marker-path", "marker-credential", "marker-session"]) {
+    assert.equal(serialized.includes(secret), false, secret);
+  }
+  assert.equal(serialized, '{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":9,"reason":"cancelled"}}');
 });
